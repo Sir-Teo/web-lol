@@ -1,27 +1,99 @@
 # Development status
 
-Last updated: November 22, 2026.
+Last updated: November 26, 2026.
 
 **Goal remains active:** continuously develop the highest-quality, visually authentic League-like browser game, without an application backend, through small commits. The required final state is a verified production-level full match experience. This file describes progress toward that goal; it does not reduce its scope.
 
 ## Current authoritative state
 
-**Roadmap Milestone 8 (original roster and audiovisual validation) is complete.**
-The 15-champion roster uses schema 187. Two original-lineup matches reached
-natural victory with 53 exact checkpoint restores and 51 matching
-continuations. Chrome, Firefox, and WebKit passed release play, save, replay,
-and exact offline restoration. REA captured the release flow and audited the
-shipped build.
+**Roadmap Milestone 9 (runtime performance, memory budget, and scale hardening) is complete**
+at save schema **188**, ruleset
+`878d8aaf2b241c5b515b21c68ee3efb33e35ceeae4b5e442240e2deb1c6e76a2`, and
+production offline pack `efec8baf7ea13b73be2961874ce3b9eec976c00430f44d4564894a6ca633ca2c`
+(`1,554` files / `582,828,680` bytes, worker policy `41e26572…`):
+
+- **Performance & JS Heap Budgets (`M7-D013` Resolved):** Bit-exact simulation
+  hot-path optimizations (`NavGrid.reachable` expanding rings, zero-closure
+  `vision.seenFrom`, step-scoped `World.unitLookup`) cut minute-20 10-champion
+  simulation p95 from `4.18 ms/tick` to **`1.3656 ms/tick`** (`<= 4.0 ms`,
+  `-67.3%`, mean `0.8722 ms/tick`). Map geometry transport release, skipping 17
+  hidden-only DDS downloads, bounded Blob/LRU `.dds.gz` caching (`24 MiB` in
+  gameplay), and post-upload `texture.mipmaps = []` release cut production 5v5
+  post-GC JS heap from `524.17 MiB` to **`194.08 MiB`** (`<= 280 MiB`, `-63.0%`)
+  while holding draw calls p95 at **`72`** (`<= 250`) with `0` page errors and
+  `developmentHookPresent: false`.
+- **16-Seed Scale Cohorts & Leona Snapshot Fix:** Passed **`12/12` natural
+  public-roster victories** (`1,532,412` checked ticks, `433` exact minute
+  round-trips, `421` saved-future checks, `0` failures, exact tick parity on all
+  6 Milestone 7 baseline seeds) and **`4/4` calibrated original-lineup
+  victories** (`377,246` checked ticks, `107` round-trips, `103` future checks,
+  `0` failures). The expanded cohort uncovered and fixed a pre-existing Leona
+  Zenith Blade dash attack-presentation snapshot bug on seed `8` (`World.beginLeonaDash`),
+  covered by a dedicated regression test (`tests/milestone9-performance-and-memory.test.ts`,
+  `5/5` passing) and backwards-compatible schema 187 migration.
+- **Production Subpath, Offline Pack, Lifecycle & REA 6.10.1 Certification:**
+  Passed nested subpath (`/nested/rift/`, `recordings: 313`, `0` unrequested
+  preloads), full offline pack (`1,472` SW responses, `16/16` checks, `0`
+  production errors), Chrome `157.0.8103.78` acceptance including 10 sequential
+  restarts and WebGL context-loss recovery (`2/2`; Firefox/WebKit executables
+  absent on container, schema 187 receipts retained), pinned `rea-agents@6.10.1`
+  certification (`12/12` runtime scripts matched, `0` exposures, bundle SHA-256
+  `6056c50b…`, `2` records, `0` unknowns), and fail-closed
+  `tools/qa/verify-milestone9.mjs` + tamper tests. External native Riot
+  captures, physical integrated-GPU/macOS Safari hardware benchmarks, the
+  100-seed cohort, and 20 human-input full matches remain explicitly tracked as
+  `blocked-external`. See [Milestone 9](MILESTONE-9.md) and the
+  [Milestone 9 verification ledger](reference/milestone9-verification.json).
+
+### Milestone 8 (original roster and audiovisual validation — schema 187)
+
+The 15-champion roster uses schema 187 (upgraded cleanly by schema 188). Two
+original-lineup matches reached natural victory with 53 exact checkpoint
+restores and 51 matching continuations. Chrome, Firefox, and WebKit passed
+release play, save, replay, and exact offline restoration. REA captured the
+release flow and audited the shipped build.
 See the [Milestone 8 report](MILESTONE-8.md).
 
-### Milestone 7 baseline (schema 186 / ruleset `3627a2c1…`)
+### Milestone 7 release-calibration delivery (schema 187 / ruleset `bf0a46c…`)
 
-**The Milestone 7 two-seed match reliability check is complete.** Schema 186
-fixes saves around Empowered Recall and tenacity-shortened Charm, and restores
-projectile angles across Node and Chrome. Milestone 6 match files upgrade on
-load. Both public 5v5 seeds reached natural victory with 55 exact restores and
-53 continuation checks. Production Chrome imported, replayed, reloaded, and
-exported a genuine result offline. See the [Milestone 7 report](MILESTONE-7.md).
+**Milestone 7 Increments 7.0–7.5 are complete** at save schema **187**, ruleset
+`bf0a46cff65fb8997c4f7ad5846dffd9c308118612f39111125d1929a30ca869`, and
+production offline pack `91432688c428a5cf9abce0a0182f651838b35c7167f8f9a5b2ecbd3042915ab3`
+(`1,554` files / `582,816,032` bytes, worker policy `41e26572…`):
+
+- **Split Reference Evidence & Discrepancy Register (7.0–7.1):** All `158` entries
+  in `src/content/reference-coverage.ts` carry separate `implementationEvidence`,
+  `referenceEvidence`, and `presentationEvidence` classifications (`0` unimplemented,
+  `0` approximations missing deviation notes), surfaced in **Pause → Reference &
+  patch 26.18**. Registered all 8 comparison packets in
+  `docs/reference/milestone7-capture-packets.json` and verified `34/34` Milestone 7
+  unit, calibration-fixture, 10-champion matrix, and gameplay tests.
+- **Gameplay & Presentation Calibration (7.2–7.3):** Fixed all `10` tracked
+  implementation discrepancies (`0` open P0/P1), including exact `growthAtLevel`
+  base AD / item bonus AD & AP scaling (`M7-D002`), Darius R rank 1–2 `20 s` reset
+  expiry (`M7-D003`), Vi Q CC cancellation & R knockaside (`M7-D004`), dynamic
+  Mountain Drake defense & Cloud Drake slow resist (`M7-D005`, `M7-D008`), Voidgrub
+  Voidmites & summonable lane-charging Rift Herald with Eye of the Herald `4`
+  hotkey/HUD badge (`M7-D006`), First Strike combat-lock cooldown & item-aware
+  Adaptive Force (`M7-D007`), and level-19/20 clamping fixing Top-quest P0 NaN HP
+  crash `M7-D011`. Added shared `expectedModelAsset` rig helper, `1440p` HUD layout,
+  and 5-still browser presentation acceptance passing on **Chrome 157, Firefox 155,
+  and WebKit 26.6**.
+- **Full-Match Cohort, Offline Closure, Performance Profile & REA Certification (7.4–7.5):**
+  Verified **6/6 natural Nexus victories** (`0` failures, `757,842` checked ticks,
+  `214` exact minute round-trips, `208` saved-future checks) on the live 10-champion
+  public roster, passed nested subpath (`/nested/rift/`, `developmentHook: false`),
+  offline UI (`12/12`), full offline pack (`1,522` SW responses), and offline
+  completed-match restore (`2,295` SW responses, `0` offline origin requests),
+  profiled late-match simulation (`2.70 ms/tick` mean, `4.18 ms/tick` p95 on 2 vCPUs)
+  and production Chrome (`72` p95 draw calls `< 250`, `524.17 MiB` post-GC heap),
+  exported an authenticated `rea-agents@6.10.1` Evidence bundle (`12/12` runtime
+  scripts matched, `0` release exposures, SHA-256 `d0117f97…`), and added fail-closed
+  `tools/qa/verify-milestone7.mjs` + `tools/qa/verify-milestone7.test.mjs`. External
+  native Riot captures, physical integrated-GPU / macOS Safari hardware benchmarks,
+  the 100-seed scale run, and 20 human-input full matches remain explicitly tracked as
+  `blocked-external`. See [Milestone 7](MILESTONE-7.md) and the
+  [Milestone 7 verification ledger](reference/milestone7-verification.json).
 
 ### Milestone 6 baseline (schema 185 / ruleset `e5e3cc7f…`)
 
