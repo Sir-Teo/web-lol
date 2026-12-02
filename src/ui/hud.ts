@@ -112,7 +112,12 @@ import {
 import { DEFAULT_SOUND_MIX, type SoundMixPreferences } from '../storage/sound-preference';
 import type { PreparedMatchImport } from '../storage/match-files';
 import { ScoreboardItemTooltip } from './scoreboard-item-tooltip';
-import { drawMinimapCampMarkers, minimapCampMarkers } from './minimap-camp-timers';
+import {
+  dragonCountdownTick,
+  drawMinimapCampMarkers,
+  drawMinimapDragonTimer,
+  minimapCampMarkers,
+} from './minimap-camp-timers';
 import { ABILITIES, ITEMS, TICK_RATE, crystalArrowDescription } from '../content/rules';
 import { ASHE_E } from '../content/ashe-e';
 import { ASHE_Q } from '../content/ashe-q';
@@ -2925,14 +2930,15 @@ export class Hud {
     if (!obj) return;
     const parts: string[] = [];
     const drakeUnit = obj.dragon.unitId === null ? undefined : w.unit(obj.dragon.unitId);
+    const dragonReady = dragonCountdownTick(w);
     const elem = obj.dragon.nextElement;
     if (obj.dragon.soulTeam && obj.dragon.soulElement) {
       const soulLabel = `${obj.dragon.soulTeam === 'blue' ? 'Blue' : 'Red'} ${DRAGON_SOUL_NAMES[obj.dragon.soulElement]}`;
       parts.push(soulLabel);
       if (drakeUnit && w.alive(drakeUnit) && w.visible(drakeUnit, w.hero.team)) {
         parts.push('Elder Dragon in sight');
-      } else if (w.tick < obj.dragon.nextReadyTick) {
-        parts.push(`Elder Dragon in ${this.objectiveTimeLeft(obj.dragon.nextReadyTick)}`);
+      } else if (dragonReady !== null) {
+        parts.push(`Elder Dragon in ${this.objectiveTimeLeft(dragonReady)}`);
       } else {
         parts.push('Scout bottom pit for Elder Dragon');
       }
@@ -2942,9 +2948,9 @@ export class Hud {
       );
     } else if (drakeUnit && w.alive(drakeUnit) && w.visible(drakeUnit, w.hero.team)) {
       parts.push(`${DRAGON_ELEMENT_NAMES[elem]} in sight`);
-    } else if (w.tick < obj.dragon.nextReadyTick) {
+    } else if (dragonReady !== null) {
       parts.push(
-        `${DRAGON_ELEMENT_NAMES[elem]} in ${this.objectiveTimeLeft(obj.dragon.nextReadyTick)}`
+        `${DRAGON_ELEMENT_NAMES[elem]} in ${this.objectiveTimeLeft(dragonReady)}`
       );
     } else {
       parts.push(`Scout bottom pit for ${DRAGON_ELEMENT_NAMES[elem]}`);
@@ -3820,5 +3826,6 @@ export class Hud {
     }
     ctx.closePath();
     ctx.stroke();
+    if (settings.showNeutralCamps) drawMinimapDragonTimer(ctx, w, xy, palette.player);
   }
 }

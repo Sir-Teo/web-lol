@@ -83,6 +83,42 @@ test('known camp timers switch between held scoreboard and persistent text mode'
   expect(errors).toEqual([]);
 });
 
+test('the Dragon pit countdown is visible on the minimap without Tab', async ({ page }) => {
+  const timers = await observeCampTimers(page);
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  const ready = () => page.locator('#loading').waitFor({ state: 'detached' });
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+
+  await page.goto('/');
+  await ready();
+  await expect.poll(timers).toEqual([]);
+  await page.locator('#pause-button').click();
+  await button('New match').click();
+  await Promise.all([page.waitForEvent('load'), button('Start 5v5 match').click()]);
+  await ready();
+  await expect(button('Return to the Rift')).toBeVisible();
+  await expect.poll(timers).toEqual(['2m+']);
+  await button('Return to the Rift').click();
+
+  const canvas = page.locator('#battlefield');
+  await canvas.focus();
+  await page.keyboard.down('Tab');
+  await expect(page.locator('.scoreboard')).toBeVisible();
+  await expect.poll(timers).toHaveLength(13);
+  await page.keyboard.up('Tab');
+  await expect(page.locator('.scoreboard')).toBeHidden();
+  await expect.poll(timers).toEqual(['2m+']);
+  await page.locator('#pause-button').click();
+  await button('Controls & accessibility').click();
+  await expect(button('Enable All Camp Timers')).toHaveAttribute('aria-pressed', 'false');
+  await button('Show Neutral Camps').click();
+  await expect.poll(timers).toEqual([]);
+  await button('Show Neutral Camps').click();
+  await expect.poll(timers).toEqual(['2m+']);
+  expect(errors).toEqual([]);
+});
+
 test('a witnessed clear shows the timer immediately and retains it on reload', async ({
   page,
 }, info) => {
