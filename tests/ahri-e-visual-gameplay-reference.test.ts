@@ -5,6 +5,7 @@ import { World } from '../src/simulation/world';
 import { PRACTICE_FIXTURE } from '../src/content/practice-fixture';
 import reference from '../docs/reference/ahri/e-visual-gameplay-reference.json';
 import { E_VISUAL_GAMEPLAY_CASES, eVisualGameplaySamples } from './helpers/ahri-e-visual-gameplay';
+import { withFlashFacing } from './helpers/flash-facing-archive';
 const hash = (raw: string | Buffer) => createHash('sha256').update(raw).digest('hex');
 test('E gameplay baseline keeps its frozen helper and producer identities', () => {
   expect(hash(readFileSync('tests/helpers/ahri-e-visual-gameplay.ts'))).toBe(
@@ -18,9 +19,8 @@ test('E gameplay baseline keeps its frozen helper and producer identities', () =
 for (const scenario of E_VISUAL_GAMEPLAY_CASES)
   test('E observer preserves complete archived state and exact restore: ' + scenario, () => {
     const samples = eVisualGameplaySamples(World, PRACTICE_FIXTURE, scenario);
-    expect(samples.map(({ tick, state }) => ({ tick, sha256: hash(state) }))).toEqual(
-      reference.cases.find((c) => c.scenario === scenario)!.samples
-    );
+    const expected = withFlashFacing(reference.cases.find((c) => c.scenario === scenario)!.samples);
+    expect(samples.map(({ tick, state }) => ({ tick, sha256: hash(state) }))).toEqual(expected);
     const field = (tick: number) => ({
       ...PRACTICE_FIXTURE,
       initialUnits: [],
@@ -46,7 +46,6 @@ for (const scenario of E_VISUAL_GAMEPLAY_CASES)
       )
     )
       pairs.push([1, 15], [16, 17], [20, 30], [35, 40], [40, 45], [45, 60], [60, 90]);
-    const expected = reference.cases.find((c) => c.scenario === scenario)!.samples;
     for (const [start, end] of pairs) {
       const sample = samples.find((s) => s.tick === start);
       if (!sample) continue;

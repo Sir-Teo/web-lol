@@ -96,4 +96,6 @@ xvfb-run -a npx playwright test -c tools/qa/milestone11-multibrowser.playwright.
 xvfb-run -a node tools/qa/run-milestone11-rea.mjs
 ```
 
+A later build can ship a different offline pack even if the simulation ruleset is unchanged. The verifier audits a current `dist/` when present, including after a schema upgrade, but reports `packVerified: true` only for the recorded release pack. To require that exact pack, use `node tools/qa/verify-milestone11.mjs --release-pack /path/to/archived/dist`.
+
 See the machine-verifiable [Milestone 11 verification ledger](reference/milestone11-verification.json) and the [100-seed cohort ledger](reference/578c93-public-milestone11-hundred-ledger.json).

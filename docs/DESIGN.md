@@ -147,6 +147,58 @@ Expiry, equal-timestamp lethal hits, resets, and posthumous projectiles need exp
 
 Provide normal cast, quick cast, quick cast with indicator, self-cast, attack-move target preference, target-champions-only, edge-pan sensitivity, and camera-lock preferences. Treat these as explicit settings; verify exact reference interactions instead of conflating target-champions-only with all attack-move behavior.
 
+In **Controls & accessibility**, set a default cast mode and optionally override the champion and summoner spell slots (Q/W/E/R/D/F). Overrides follow the slots across key rebinds and are saved per browser, not in match files. Spells that do not need aiming still cast immediately. Spirit Rush and Flash always quick-cast toward the cursor. Their slots display a locked mode without overwriting the override for a different champion or summoner spell.
+
+Targeted inventory actives and the trinket have their own slot overrides. They keep Quick + indicator as their default regardless of the default spell mode. When enabled, clicking the HUD opens manual targeting for these actives; point-free actives such as Oracle Lens still fire immediately.
+
+**Disable HUD spell click** turns off activation from spell, item, and trinket icons. Hotkeys, tooltips, and clicking an ability's upgrade button still work. It is a global browser preference, off by default.
+
+**Show spell costs** controls the resource numbers on spell icons and defaults on. Hiding them does not change ability tooltips, cooldowns, or resource requirements.
+
+**Ability Cooldown Display** is a global browser preference for champion and summoner spell icons. Seconds preserves the default. Minutes + Seconds uses a clock readout, Minutes rounds up to whole minutes, and None leaves the radial sweep without numbers. Ready recast cues, tooltips, and casting rules are unchanged.
+
+**Show Target Frame on attack** is a global browser preference, off by default. It opens the target frame when an attack order resolves to a specific unit. Ground orders and targets acquired automatically do not change the selection, and left-click inspection works either way.
+
+**Show Health Bars** defaults on. Turn it off to hide overhead health and resource bars and their attached names and statuses. The bottom HUD, target frame, and unit targeting are unaffected.
+
+**Show Loss of Control UI** defaults on. Turn it off to hide crowd-control labels above champions without hiding other statuses or changing the effects themselves.
+
+**Enable HUD Animations** defaults on. Turn it off to make the bottom HUD health and mana fills update without a transition. It does not change resource values or overhead bars, and reduced motion still takes precedence.
+
+**Screen flash on damage** defaults on and briefly tints the screen edges red in a live match when your champion receives positive damage feedback, including shielded hits. It is independent of HUD resource animation. In-app or browser reduced motion suppresses the flash. Pausing, replay, and practice time skips do not play accumulated flashes.
+
+**Screen flash on loss of control** defaults on and uses a white vignette when your champion enters a stun, root, or charm. Slows, silence, and voluntary stasis do not trigger it. It is independent of overhead control labels and the damage option. The two notifications share one fade: loss of control takes precedence when both start in the same HUD update, and an active fade does not stack or restart.
+
+**Show Names Above Health Bar** offers Champion Name (default), Summoner Name, and None. Because the web match has no Riot accounts, Summoner Name uses `You`, local team-and-role labels for 5v5 bots, and an authored name for practice opponents. None hides only champion names: their bars and status labels, names on non-champions, and the scoreboard are unchanged.
+
+**Show FPS and Latency** toggles the measured frame rate under the top-right score strip and defaults on. Ctrl+F on the battlefield toggles the same preference. Text controls and modal dialogs retain browser shortcuts, and a conflicting spell-learning binding takes priority. The local simulation reports no server latency.
+
+**Show Neutral Camps** defaults on and draws status markers for the twelve ordinary Rift camps. Their first spawn times are public. A team learns the next deadline immediately when it sees the last monster die. If the clear was unseen, scouting the camp's location only grants the timer in its final 60 seconds for buffs or 10 seconds for other ordinary camps. Until then an unseen clear looks like an assumed available camp. Observations last until the camp respawns and survive saves and replay seeks. Epic and river minimap timers are separate.
+
+**Enable All Camp Timers** shows those known countdowns as text without opening the scoreboard. It defaults off: hold Tab for text, or use the standard hourglass in the last 30 seconds. Turning off camp markers does not reset the text preference or change minimap input, visible unit dots, or spawn rules.
+
+**Enable Line Missile display** defaults on. Turn it off to replace finite directional line guides with a circle at their modeled maximum reach. Global, cone, ground-area, ward, and other targeting guides keep their existing shapes. This only changes the guide, not the cast.
+
+**Show Spell Recommendation** defaults on. It highlights one legal upgrade when you have an unspent skill point and a [pinned recommendation](SPELL-RANKS.md#player-upgrade-recommendations) applies. Other legal upgrades remain available. Reduced motion keeps the highlight static.
+
+In a match, switch **Control settings scope** from All champions to the current champion to set their own bindings, cast modes, and cast handoff. Unchanged controls follow the global settings. If a global key conflicts with a champion's override, the champion binding wins and the other action gets the displaced key. Reset that champion's controls to go back to global bindings and casting without affecting other profiles. Accessibility controls and replay controls stay global.
+
+Under **All champions**, expand **Dedicated spell cast keys** or **Dedicated item and trinket cast keys** to add one separate key per cast mode for champion spells, summoner spells, the six standard inventory slots, or the trinket. These optional keys leave the main bindings and their cast modes alone. Each needs an unused, unmodified key; click a binding and press Backspace or Delete to clear it. A held indicator only releases on its initiating key unless cast handoff is enabled.
+
+The optional **Cast held spell on next cast key** setting releases a keyboard-held indicator at the current pointer before processing the next cast key. It is off by default and does not auto-confirm normal casts or item and trinket previews opened by clicking the HUD.
+
+**Attack move on cursor** is off by default. Enable it to prefer an in-range enemy near a battlefield ground click. It works with key + click, quick attack-move, and Shift + right-click. Clicking an enemy directly still selects it; when no enemy qualifies, attack-move searches from the champion as before.
+
+**Show Attack Range** defaults on. It draws the current basic-attack reach during click-confirmed attack-move and when holding Shift or Ctrl+C. Ctrl+C shows a compact advanced-stat readout even if the ring is off. Quick attack-move still submits immediately, and the ring does not change order targeting or reach.
+
+**Allow minimap movement** is on by default. Turn it off to prevent movement and attack-move orders from the minimap without disabling left-click camera navigation, minimap spell targeting, or battlefield movement.
+
+**Show Minimap on left** moves the minimap and its controls to the lower left. It defaults off and does not rotate the map or change navigation, movement, or spell targeting.
+
+**Show Team Frames on Left** stacks the 5v5 teammate portraits vertically along the left edge instead of following the minimap as a horizontal row. It defaults off. The portraits retain their health, death timers, click-to-view action, and F2–F5 camera shortcuts in either position.
+
+**Mirror Scoreboard Layout** reverses the blue column so both sides' champion portraits face the middle of the scoreboard. It defaults off and does not change player order, displayed knowledge, or item inspection.
+
 Suppress browser context menus only over the game surface. Prevent default Tab/Space scrolling while combat owns focus. Ignore combat bindings while typing or interacting with modal UI. Fullscreen is optional. Camera movement must never leak through a shop drag or minimap gesture.
 
 ## 7. Map, camera, navigation, and vision
@@ -171,6 +223,22 @@ Keep game coordinates in one consistent unit system. Convert to smaller render u
 ### Camera
 
 Use a fixed yaw and pitch with limited zoom, edge pan, minimap navigation, and optional champion follow. Start with a perspective camera and a provisional 40–50° downward pitch, then fit it to matched reference screenshots. Orthographic projection is a comparison candidate; do not assume that “isometric” proves an orthographic camera.
+
+**Default camera mode** is Free unless set to Locked. It applies when a match loads, including from a save, and does not change the live camera lock when edited. Toggling the live lock does not change the saved default.
+
+**Camera lock mode** controls framing only while the live lock is on. Fixed Offset preserves the centered view. Per-Side Offset leads toward the opposing fountain on the Rift. Semi-Locked follows the champion at a manually adjusted offset; the camera bounds that offset against the champion's projected position, including after zoom or resize. Held focus overrides the framing without discarding the offset, and unlocking or changing modes does not issue gameplay commands. Locking again starts from the mode's default framing. Minimap navigation still unlocks the camera.
+
+**Move camera on revive** is off by default. When enabled, the free camera recenters once when the player's champion respawns during live play, without taking camera control away afterward. Replay playback does not use this preference.
+
+**Zoom camera on mouse wheel** is on by default. Turning it off leaves the current zoom in place and does not disable camera panning. The setting is saved per browser.
+
+Hold the arrow keys to scroll an unlocked camera, or rebind the four directions in Controls & accessibility. Held scroll keys take priority over mouse edge pan, while recentering or following a teammate takes priority over both.
+
+**Camera move speed** has separate 0–100 sliders for mouse edge scrolling and keyboard panning. Both default to 50, preserving the existing speed. Each scales only its own input from 25% to 175% of that rate, without changing minimap navigation or zoom.
+
+**Enable smooth camera** is off by default. When enabled, mouse edge scrolling and keyboard panning ramp up to their configured speeds over 240 ms. Changing direction or input restarts the ramp; stopping does not coast. Camera jumps and champion follow are not eased.
+
+**Mouse button drag scroll** changes how the middle mouse button pans the free or semi-locked camera. Off scrolls in the direction the cursor is held from the press point, using the mouse speed slider. On drags the ground with each pointer movement, without smoothing or continued motion when the cursor stops. Only a press that starts on the battlefield begins a drag. Held focus takes priority over dragging; an active drag takes priority over other panning. This browser preference does not change wheel zoom or issue champion orders.
 
 Calibrate projected champion height, attack-range circles, lane width, visible world area, and HUD size together. Fix camera orientation during normal play. Test both team sides. Keep visual elevation separate from planar aim to avoid river-height skillshot confusion.
 

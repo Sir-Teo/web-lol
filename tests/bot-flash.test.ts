@@ -33,6 +33,7 @@ for (const team of ['blue', 'red'] as const) {
       world.step();
       const own = world.unit(bot.id)!;
       expect(Math.hypot(own.x - enemy.x, own.y - enemy.y)).toBeCloseTo(600);
+      expect(own.facing).toBeCloseTo((team === 'red' ? 1 : -1) * (Math.PI / 2));
       expect(world.championState(bot.id)!.cooldowns.d).toBe(world.tick + 18000);
       world.step(18);
       expect(own.order.type).toBe('move');
@@ -43,6 +44,24 @@ for (const team of ['blue', 'red'] as const) {
     expect(restored.snapshot()).toBe(w.snapshot());
   });
 }
+
+test('Flash faces the resolved displacement, retaining facing if the landing cannot move', () => {
+  const { w } = danger();
+  const { hero } = w;
+  Object.assign(hero, { x: 0, y: 0, facing: 1 });
+  w.units = [hero];
+  w.battlefield.reachable = () => ({ x: 120, y: 160 });
+  w.enqueue({ type: 'cast', unit: hero.id, ability: 'd', point: { x: 200, y: 0 } });
+  w.step();
+  expect(hero).toMatchObject({ x: 120, y: 160 });
+  expect(hero.facing).toBeCloseTo(Math.atan2(120, 160), 12);
+
+  w.player.cooldowns.d = 0;
+  w.enqueue({ type: 'cast', unit: hero.id, ability: 'd', point: { x: 0, y: 0 } });
+  w.step();
+  expect(hero).toMatchObject({ x: 120, y: 160 });
+  expect(hero.facing).toBeCloseTo(Math.atan2(120, 160), 12);
+});
 
 test('Flash is not wasted without critical health, a visible close threat or useful terrain clearance', () => {
   for (const reason of ['healthy', 'hidden', 'far', 'cooldown', 'terrain', 'home']) {

@@ -5,6 +5,7 @@ import { World } from '../src/simulation/world';
 import { PRACTICE_FIXTURE } from '../src/content/practice-fixture';
 import reference from '../docs/reference/ahri-orb-gameplay-reference-v2.json';
 import { ORB_GAMEPLAY_CASES, orbGameplaySamples } from './helpers/ahri-orb-gameplay-v2';
+import { withFlashFacing } from './helpers/flash-facing-archive';
 
 // Normalize only the new lifecycle presentation field on the current side.
 // Frozen gameplay helper, producer and expected hashes remain unchanged.
@@ -41,6 +42,6 @@ test('Orb audio work preserves eighty-one complete archived gameplay projections
       tick,
       sha256: createHash('sha256').update(state).digest('hex'),
     }));
-    expect(actual, scenario).toEqual(expected.samples);
+    expect(actual, scenario).toEqual(withFlashFacing(expected.samples));
   }
 });

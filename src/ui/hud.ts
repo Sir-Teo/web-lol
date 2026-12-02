@@ -51,7 +51,7 @@ import {
   type SecondaryRuneId,
 } from '../content/runes';
 import { defaultRuneLoadoutForRole } from '../simulation/runes';
-import { getExpandedItem } from '../simulation/item-effects';
+import { getExpandedItem, itemLethality, itemLifesteal, itemMagicPen } from '../simulation/item-effects';
 import { FARSIGHT_POLICY, FAELIGHT_NODES } from '../content/faelights';
 import {
   DRAGON_ELEMENT_NAMES,
@@ -91,6 +91,8 @@ import {
   leonaPreviewResources,
 } from './leona-spells';
 import {
+  effectiveSpellCastMode,
+  fixedSpellCastMode,
   instantSpell,
   targetedSpell,
   targetInstruction,
@@ -110,9 +112,11 @@ import {
 import { DEFAULT_SOUND_MIX, type SoundMixPreferences } from '../storage/sound-preference';
 import type { PreparedMatchImport } from '../storage/match-files';
 import { ScoreboardItemTooltip } from './scoreboard-item-tooltip';
+import { drawMinimapCampMarkers, minimapCampMarkers } from './minimap-camp-timers';
 import { ABILITIES, ITEMS, TICK_RATE, crystalArrowDescription } from '../content/rules';
 import { ASHE_E } from '../content/ashe-e';
 import { ASHE_Q } from '../content/ashe-q';
+import { GAREN_E_RECAST_TICKS } from '../simulation/garen-e';
 import {
   redBuffActive,
   redBuffHealingPerSecond,
@@ -153,19 +157,42 @@ import { experienceToNextLevel, growthAtLevel, statPrecision } from '../simulati
 import { isStructureKind, type Ability, type ChampionIdentity } from '../simulation/types';
 import type { World } from '../simulation/world';
 import type { GameView } from '../render/view';
+import { recommendedSpellUpgrade } from './spell-recommendation';
 import {
+  ABILITY_COOLDOWN_DISPLAYS,
+  ABILITY_COOLDOWN_DISPLAY_LABELS,
+  NAMEPLATE_MODES,
+  NAMEPLATE_MODE_LABELS,
+  BONUS_ITEM_KEY,
+  CAMERA_LOCK_MODES,
+  CAMERA_LOCK_MODE_LABELS,
+  CAMERA_PAN_ACTIONS,
+  CAST_MODES,
   COLOR_VISION_LABELS,
   COLOR_VISION_MODES,
+  DEFAULT_CAMERA_MODES,
+  DEDICATED_CAST_SLOTS,
+  DEDICATED_POINT_CAST_SLOTS,
   HUD_SCALES,
+  ITEM_CAST_SLOTS,
+  ITEM_HOTKEY_SLOTS,
+  POINT_CAST_SLOTS,
   REBINDABLE_ACTION_LABELS,
   REBINDABLE_ACTIONS,
+  SPELL_CAST_SLOTS,
   TEXT_SCALES,
   defaultPlayerSettings,
   formatKeyLabel as formatKeybinding,
   normalizeBindKey as normalizeBindingKey,
+  pointCastMode,
+  primaryBindingOwnsKey,
   rebindAction,
+  settingsForChampion,
+  type AbilityCooldownDisplay,
   type AttackMoveMode,
+  type CastKey,
   type CastMode,
+  type ChampionControlOverrides,
   type ColorVisionMode,
   type HudScale,
   type PlayerSettings,
@@ -173,6 +200,26 @@ import {
   type TargetChampionsOnlyMode,
   type TextScale,
 } from '../storage/player-settings';
+
+const CAMERA_SPEED_CONTROLS = [
+  ['mouseCameraSpeed', 'Camera move speed (Mouse)'],
+  ['keyboardCameraSpeed', 'Camera move speed (Keyboard)'],
+] as const;
+
+function abilityCooldownText(cd: number, mode: AbilityCooldownDisplay): string {
+  if (cd <= 0 || mode === 'none') return '';
+  if (mode === 'minutes') return `${Math.ceil(cd / 60)}m`;
+  const seconds = Math.ceil(cd);
+  if (mode === 'minutes-seconds')
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  return String(seconds);
+}
+
+function pointCastInstruction(key: string, mode: CastMode, location: string): string {
+  if (mode === 'quick') return `Point at ${location}, then press ${key}.`;
+  if (mode === 'normal') return `Press ${key}, then click ${location}.`;
+  return `Hold ${key}, point at ${location}, then release.`;
+}
 
 const MINIMAP_PALETTES: Record<
   ColorVisionMode,
@@ -282,19 +329,29 @@ export class Hud {
   root: HTMLDivElement;
   /** A HUD instant spell can replace an active targeting gesture. */
   onInstantCast?: () => void;
+  onMinimapCast?: (point: { x: number; y: number }) => boolean;
   modal: string | null = null;
-  paused = false;
+  private isPaused = false;
+  get paused(): boolean {
+    return this.isPaused;
+  }
+  set paused(value: boolean) {
+    this.isPaused = value;
+    if (value) this.clearScreenFlash();
+  }
   replaying = false;
-  capturingKeybind: RebindableAction | null = null;
+  capturingKeybind = false;
   graphicsState: 'lost' | 'restoring' | 'failed' | null = null;
   sound = true;
   private readonly abort = new AbortController();
   private renderedHeroKey = '';
   private offlineCleanup: (() => void) | null = null;
   private keybindCleanup: (() => void) | null = null;
+  private editChampionControls = false;
   private replacingMatch = false;
   private importError = '';
   private mini: HTMLCanvasElement;
+  private scoreboardOpen = false;
   private minimapPointer: number | null = null;
   private allyCameraGroup: HTMLDivElement;
   private allyCameraButtons: HTMLButtonElement[];
@@ -304,6 +361,9 @@ export class Hud {
   private hoveredAbility: HTMLButtonElement | null = null;
   private focusedAbility: HTMLButtonElement | null = null;
   private floating: HTMLDivElement;
+  private readonly screenFlash: HTMLDivElement;
+  private readonly screenFlashReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  private playerImmobilized = false;
   private lastEventId = 0;
   private lastSecond = -1;
   private lastWelcomeTick = -1;
@@ -324,8 +384,12 @@ export class Hud {
     this.root = document.createElement('div');
     this.root.className = 'hud';
     this.root.innerHTML = `
+      <div class="screen-flash" aria-hidden="true"></div>
       <div class="match-identity"><span class="rift-emblem">◈</span><div><strong>SUMMONER’S RIFT</strong><span>${world.matchMode === 'lanes' ? '5V5 MATCH' : 'PRACTICE TOOL'} <i>•</i> ${this.rosterPlaytest ? 'ROSTER PLAYTEST' : 'LOCAL MATCH'}</span></div></div>
-      <div class="match-top"><span class="team-score"><b class="blue-number" id="kills">0</b><i>⚔</i><b class="red-number" id="deaths">0</b></span><span class="personal-score" id="personal">0 / 0 / 0</span><span title="Creep score"><i class="gold-symbol">♜</i> <b id="cs">0</b></span><time id="clock">00:00</time><button class="icon-button" id="pause-button" title="Pause (Esc)" aria-label="Pause game">Ⅱ</button></div>
+      <div class="match-corner">
+        <div class="match-top"><span class="team-score"><b class="blue-number" id="kills">0</b><i>⚔</i><b class="red-number" id="deaths">0</b></span><span class="personal-score" id="personal">0 / 0 / 0</span><span title="Creep score"><i class="gold-symbol">♜</i> <b id="cs">0</b></span><time id="clock">00:00</time><button class="icon-button" id="pause-button" title="Pause (Esc)" aria-label="Pause game">Ⅱ</button></div>
+        <span id="fps" title="Frames per second. Local matches have no server latency.">— FPS</span>
+      </div>
       <section class="replay-bar" id="replay-bar" role="region" aria-label="Match replay controls" hidden>
         <span class="replay-badge">REPLAY</span>
         <span class="replay-verify" id="replay-verify">✓ Verified</span>
@@ -346,6 +410,14 @@ export class Hud {
       <div class="targeting-mode" role="status">Champions only</div>
       <div class="target-panel" id="target-panel" hidden><span class="target-label">SELECTED TARGET</span><strong id="target-name"></strong><div class="target-health"><i></i></div><span id="target-hp"></span></div>
       <div class="practice-corner"><button class="quiet-button" id="practice-button">◇ <span>Practice tools</span></button><button class="quiet-button" id="help-button">? <span>Controls</span></button><small>REFERENCE BUILD 0.1</small></div>
+      <dl class="advanced-player-stats" aria-label="Advanced player stats" hidden>
+        <div><dt>Attack range</dt><dd id="player-attack-range"></dd></div>
+        <div><dt>Ability haste</dt><dd id="player-ability-haste"></dd></div>
+        <div><dt>Critical strike chance</dt><dd id="player-critical-chance"></dd></div>
+        <div><dt>Life steal</dt><dd id="player-life-steal"></dd></div>
+        <div><dt>Lethality</dt><dd id="player-lethality"></dd></div>
+        <div><dt>Magic penetration</dt><dd id="player-magic-pen"></dd></div>
+      </dl>
       <section class="champion-hud" aria-label="Champion controls">
         <div class="champion-portrait"><img src="assets/icons/${world.hero.champion}.png" alt="${championProfile(world.hero.champion!).name}"><span id="level">1</span><div class="portrait-frame"></div></div>
         <div class="champion-stats"><span title="Attack damage" aria-label="Attack damage"><i class="stat-icon stat-ad" aria-hidden="true"></i><b id="ad">59</b></span><span title="Ability power" aria-label="Ability power"><i class="stat-icon stat-ap" aria-hidden="true"></i><b id="ap">0</b></span><span title="Armor" aria-label="Armor"><i class="stat-icon stat-armor" aria-hidden="true"></i><b id="armor">26</b></span><span title="Magic resistance" aria-label="Magic resistance"><i class="stat-icon stat-mr" aria-hidden="true"></i><b id="mr">33</b></span><span title="Attack speed" aria-label="Attack speed"><i class="stat-icon stat-as" aria-hidden="true"></i><b id="as">0.66</b></span><span title="Movement speed" aria-label="Movement speed"><i class="stat-icon stat-ms" aria-hidden="true"></i><b id="ms">325</b></span></div>
@@ -358,7 +430,7 @@ export class Hud {
         </div>
         <div class="inventory-panel"><div class="inventory-tools"><div class="inventory-grid" id="inventory">${Array.from({ length: 6 }, (_, i) => `<div class="item-slot"><span>${[1, 2, 3, 5, 6, 7][i]}</span></div>`).join('')}</div><button id="trinket" class="item-slot trinket-slot" aria-label="Stealth Ward"><img src="assets/icons/3340.png" alt="Stealth Ward"><b class="trinket-charges"></b><time class="trinket-cooldown"></time><span>4</span></button></div><button id="shop-button" class="gold-button" title="Open shop (P)" aria-keyshortcuts="P"><span>◆</span><b id="gold">500</b><kbd>P</kbd></button></div>
       </section>
-      <div class="minimap-shell"><div class="ally-portraits" role="group" aria-label="Teammate cameras" hidden>${[2, 3, 4, 5].map((slot) => `<button class="ally-portrait" data-ally-camera="f${slot}" type="button"><img alt=""><kbd>F${slot}</kbd><span class="ally-respawn"></span><span class="ally-health"><i></i></span></button>`).join('')}</div><div class="map-controls"><button id="camera-button" aria-label="Toggle camera lock" aria-pressed="${view.locked}" title="${view.locked ? 'Unlock' : 'Lock'} camera (Y)">▣</button><button id="sound-button" aria-label="Toggle sound" aria-pressed="${this.sound}" title="${this.sound ? 'Mute' : 'Unmute'} sound">♫</button><span id="fps">— FPS</span></div><canvas id="minimap" width="256" height="256" aria-label="Minimap. Left-click or drag to move the camera; right-click to move your champion."></canvas><span class="map-caption">SUMMONER’S RIFT</span></div>
+      <div class="minimap-shell"><div class="ally-portraits" role="group" aria-label="Teammate cameras" hidden>${[2, 3, 4, 5].map((slot) => `<button class="ally-portrait" data-ally-camera="f${slot}" type="button"><img alt=""><kbd>F${slot}</kbd><span class="ally-respawn"></span><span class="ally-health"><i></i></span></button>`).join('')}</div><div class="map-controls"><button id="camera-button" aria-label="Toggle camera lock" aria-pressed="${view.locked}" title="${view.locked ? 'Unlock' : 'Lock'} camera (Y)">▣</button><button id="sound-button" aria-label="Toggle sound" aria-pressed="${this.sound}" title="${this.sound ? 'Mute' : 'Unmute'} sound">♫</button></div><canvas id="minimap" width="256" height="256" aria-label="Minimap. Left-click or drag to move the camera; right-click to move your champion."></canvas><span class="map-caption">SUMMONER’S RIFT</span></div>
       <div class="recall-progress" hidden><span>RECALLING</span><div><i></i></div><small>Taking damage or moving cancels recall</small></div>
       <div class="death-overlay" hidden><span>You have been slain</span><strong id="respawn-count"></strong></div>
       <div class="modal-backdrop" id="modal" hidden></div>
@@ -370,6 +442,15 @@ export class Hud {
         '<span class="blue-buff baron-buff" id="baron-buff" tabindex="0" role="img" hidden><b>Hand of Baron</b><time id="baron-buff-time"></time></span><span class="blue-buff elder-buff" id="elder-buff" tabindex="0" role="img" hidden><b>Aspect of the Dragon</b><time id="elder-buff-time"></time></span>'
       );
     host.append(this.root);
+    this.screenFlash = this.root.querySelector<HTMLDivElement>('.screen-flash')!;
+    this.playerImmobilized = this.isPlayerImmobilized();
+    this.screenFlashReducedMotion.addEventListener(
+      'change',
+      (event) => {
+        if (event.matches) this.clearScreenFlash();
+      },
+      { signal: this.abort.signal }
+    );
     this.allyCameraGroup = this.root.querySelector<HTMLDivElement>('.ally-portraits')!;
     this.allyCameraButtons = [
       ...this.allyCameraGroup.querySelectorAll<HTMLButtonElement>('button'),
@@ -446,6 +527,8 @@ export class Hud {
     return '';
   }
   setWorld(world: World, replaying = false): void {
+    const controlsChanged =
+      this.world.hero.champion !== world.hero.champion || this.replaying !== replaying;
     this.world = world;
     this.replaying = replaying;
     this.attackStatTooltip.setWorld(world);
@@ -453,12 +536,7 @@ export class Hud {
     this.focusedAbility = null;
     this.refreshTooltip();
     this.itemTooltip.clear();
-    this.floating.replaceChildren();
-    this.lastEventId = Math.max(0, ...world.events.map((event) => event.id));
-    this.lastSecond = -1;
-    this.lastWelcomeTick = -1;
-    this.lastInventory = '';
-    this.lastScoreboard = '';
+    this.syncEventsToCurrentTick();
     const identitySpan = this.root.querySelector<HTMLElement>('.match-identity div > span')!;
     const modeText = world.matchMode === 'lanes' ? '5V5 MATCH' : 'PRACTICE TOOL';
     const tagText = replaying ? 'REPLAY' : this.rosterPlaytest ? 'ROSTER PLAYTEST' : 'LOCAL MATCH';
@@ -485,6 +563,7 @@ export class Hud {
         `${(['q', 'w', 'e', 'r'] as Ability[]).map((a) => this.abilityMarkup(a)).join('')}<div class="summoners">${(['d', 'f'] as Ability[]).map((a) => this.abilityMarkup(a)).join('')}</div>`;
       this.bindAbilityButtons();
     }
+    if (controlsChanged) this.applySettingsToHud(this.currentSettings());
   }
   syncEventsToCurrentTick(): void {
     this.lastEventId = Math.max(0, ...this.world.events.map((event) => event.id));
@@ -493,6 +572,16 @@ export class Hud {
     this.lastInventory = '';
     this.lastScoreboard = '';
     this.floating.replaceChildren();
+    this.playerImmobilized = this.isPlayerImmobilized();
+    this.clearScreenFlash();
+  }
+  private clearScreenFlash(): void {
+    for (const animation of this.screenFlash.getAnimations()) animation.cancel();
+  }
+  private isPlayerImmobilized(): boolean {
+    const { hero, tick } = this.world;
+    return this.world.alive(hero) &&
+      (hero.stunUntil > tick || hero.rootUntil > tick || (hero.charm?.endTick ?? 0) > tick);
   }
   setReplayState(state: ReplayHudState | null): void {
     const bar = this.root.querySelector<HTMLElement>('#replay-bar')!;
@@ -612,7 +701,28 @@ export class Hud {
   private currentSettings(): PlayerSettings {
     return this.actions.playerSettings?.() ?? defaultPlayerSettings(false);
   }
+  canCastFromHud(): boolean {
+    return (
+      !this.replaying && !this.paused && !this.modal && !this.currentSettings().disableHudSpellClick
+    );
+  }
+  private controlsSettings(settings = this.currentSettings()): PlayerSettings {
+    return this.replaying ? settings : settingsForChampion(settings, this.world.hero.champion);
+  }
+  private editingChampion(): ChampionIdentity | null {
+    return this.editChampionControls && !this.replaying ? (this.world.hero.champion ?? 'ashe') : null;
+  }
+  private saveSettings(next: PlayerSettings): PlayerSettings {
+    const saved = this.actions.updatePlayerSettings?.(next) ?? next;
+    this.applySettingsToHud(saved);
+    return saved;
+  }
+  toggleFpsDisplay(): boolean {
+    const settings = this.currentSettings();
+    return this.saveSettings({ ...settings, showFpsDisplay: !settings.showFpsDisplay }).showFpsDisplay;
+  }
   applySettingsToHud(settings: PlayerSettings): void {
+    settings = this.controlsSettings(settings);
     const doc = document.documentElement;
     if (settings.colorVision === 'default') delete doc.dataset.colorVision;
     else doc.dataset.colorVision = settings.colorVision;
@@ -622,7 +732,33 @@ export class Hud {
     doc.style.setProperty('--text-scale', String(settings.textScale));
     this.root.dataset.colorVision = settings.colorVision;
     this.root.dataset.reducedMotion = String(settings.reducedMotion);
-    for (const slot of ['q', 'w', 'e', 'r', 'd', 'f'] as Ability[]) {
+    this.root.dataset.hudAnimations = String(settings.hudAnimations);
+    this.root.querySelector<HTMLElement>('#fps')!.hidden = !settings.showFpsDisplay;
+    const lastFlash = this.screenFlash.dataset.kind;
+    if (
+      settings.reducedMotion ||
+      (lastFlash === 'damage' && !settings.screenFlashOnDamage) ||
+      (lastFlash === 'loss-of-control' && !settings.screenFlashOnLossOfControl)
+    ) this.clearScreenFlash();
+    this.root.dataset.spellCosts = String(settings.showSpellCosts);
+    this.root.dataset.cooldownDisplay = settings.abilityCooldownDisplay;
+    this.root.dataset.minimapSide = settings.showMinimapOnLeft ? 'left' : 'right';
+    this.root.dataset.scoreboardMirrored = String(settings.mirrorScoreboardLayout);
+    const teamFramesParent = settings.showTeamFramesOnLeft ? this.root : this.mini.parentElement!;
+    if (this.allyCameraGroup.parentElement !== teamFramesParent)
+      teamFramesParent.prepend(this.allyCameraGroup);
+    this.view.showHealthBars = settings.showHealthBars;
+    this.view.nameplateMode = settings.nameplateMode;
+    this.view.showLossOfControlUi = settings.showLossOfControlUi;
+    this.view.showAttackRange = settings.showAttackRange;
+    this.view.lineMissileDisplay = settings.lineMissileDisplay;
+    this.mini.setAttribute(
+      'aria-label',
+      this.replaying || !settings.allowMinimapMovement
+        ? 'Minimap. Left-click or drag to move the camera.'
+        : 'Minimap. Left-click or drag to move the camera; right-click to move your champion.'
+    );
+    for (const slot of SPELL_CAST_SLOTS) {
       const label = formatKeybinding(settings.keybindings[slot]);
       const kbd = this.root.querySelector<HTMLElement>(`button[data-ability="${slot}"] kbd`);
       if (kbd) kbd.textContent = label;
@@ -648,7 +784,7 @@ export class Hud {
   }
   private abilityMarkup(a: Ability): string {
     const spec = this.spellSpec(a);
-    const label = formatKeybinding(this.currentSettings().keybindings[a]);
+    const label = formatKeybinding(this.controlsSettings().keybindings[a]);
     const button = `<button class="ability ${a === 'd' || a === 'f' ? 'summoner' : ''}" data-ability="${a}" aria-label="${spec.name}"><img src="assets/icons/${spec.icon}.png" alt=""><span class="cooldown-shade"></span><span class="cooldown-text"></span><kbd>${label}</kbd><span class="ability-cost">${spec.cost || ''}</span>${(a === 'e' && this.world.hero.champion === 'ashe') || (a === 'r' && this.world.hero.champion === 'ahri') || this.world.summonerSpell(a) === 'smite' ? '<span class="ability-charges" aria-hidden="true"></span><span class="ability-recharge" aria-hidden="true"><i></i></span>' : ''}</button>`;
     if (a === 'd' || a === 'f') return button;
     return `<div class="ability-slot">${button}<button class="spell-learn" data-learn="${a}" aria-label="Upgrade ${spec.name}" title="Upgrade ${label} (Ctrl+${label})" hidden></button><span class="spell-ranks" aria-hidden="true">${Array.from({ length: a === 'r' ? 3 : 5 }, () => '<i></i>').join('')}</span></div>`;
@@ -751,10 +887,18 @@ export class Hud {
       return garenRecastLockTicks(this.world)
         ? 'Press E again after the first second to end Judgment.'
         : 'Press E to end Judgment. Its full cooldown then starts.';
-    if (targetedSpell(this.world, ability)) return targetInstruction(this.world, ability);
-    return instantSpell(this.world, ability)
-      ? 'Press to cast'
-      : 'Hold the key to aim. Release to cast.';
+    return this.spellInputInstruction(ability);
+  }
+  private spellInputInstruction(ability: Ability): string {
+    const settings = this.controlsSettings();
+    const key = formatKeybinding(settings.keybindings[ability]);
+    if (instantSpell(this.world, ability))
+      return settings.disableHudSpellClick ? `Press ${key} to cast.` : 'Press to cast';
+    if (targetedSpell(this.world, ability)) return targetInstruction(this.world, ability, settings);
+    const mode = effectiveSpellCastMode(this.world, ability, settings);
+    if (mode === 'quick') return `Aim, then press ${key} to cast.`;
+    if (mode === 'normal') return `Press ${key} to aim, then click to cast.`;
+    return 'Hold the key to aim. Release to cast.';
   }
   private updateShopPurchases(): void {
     if (this.modal !== 'shop') return;
@@ -927,17 +1071,20 @@ export class Hud {
     this.mini.addEventListener('contextmenu', (e) => e.preventDefault());
     this.mini.addEventListener('pointerdown', (e) => {
       if (this.modal || (this.paused && !this.replaying)) return;
-      const point = this.minimapPoint(e.clientX, e.clientY);
-      if (!point) return;
-      if (e.button === 2 && !this.replaying && !this.paused)
+      if (e.button === 2) {
+        const point = this.minimapMovementPoint(e.clientX, e.clientY);
+        if (!point) return;
         this.world.enqueue({
           type: 'order',
           unit: this.world.player.id,
           order: { type: e.shiftKey ? 'attackMove' : 'move', point },
         });
-      else if (e.button === 0 && e.isPrimary && this.minimapPointer === null) {
+      } else if (e.button === 0 && e.isPrimary && this.minimapPointer === null) {
+        const point = this.minimapPoint(e.clientX, e.clientY);
+        if (!point) return;
         e.preventDefault();
         this.view.renderer.domElement.focus({ preventScroll: true });
+        if (this.onMinimapCast?.(point)) return;
         this.minimapPointer = e.pointerId;
         this.mini.setPointerCapture(e.pointerId);
         this.view.locked = false;
@@ -998,7 +1145,7 @@ export class Hud {
         this.refreshTooltip();
       });
       button.addEventListener('click', () => {
-        if (this.replaying || this.paused || this.modal) return;
+        if (!this.canCastFromHud()) return;
         if (instantSpell(this.world, ability)) {
           this.onInstantCast?.();
           this.world.enqueue({
@@ -1007,12 +1154,7 @@ export class Hud {
             ability,
             point: this.world.hero,
           });
-        } else
-          this.toast(
-            targetedSpell(this.world, ability)
-              ? targetInstruction(this.world, ability)
-              : `Hold ${ability.toUpperCase()} to aim, then release to cast`
-          );
+        } else this.toast(this.spellInputInstruction(ability));
       });
     });
   }
@@ -1042,7 +1184,7 @@ export class Hud {
   }
   toggleCamera(): void {
     this.view.locked = !this.view.locked;
-    if (this.view.locked) this.view.recenter(this.world.hero);
+    if (this.view.locked) this.view.recenterLockedCamera(this.world.hero);
     this.updateCameraButton();
   }
   private updateSoundButton(): void {
@@ -1074,7 +1216,8 @@ export class Hud {
     const button = this.root.querySelector<HTMLButtonElement>('#camera-button')!;
     button.classList.toggle('active', this.view.locked);
     button.setAttribute('aria-pressed', String(this.view.locked));
-    button.title = `${this.view.locked ? 'Unlock' : 'Lock'} camera (Y)`;
+    const key = formatKeybinding(this.controlsSettings().keybindings.cameraLock);
+    button.title = `${this.view.locked ? 'Unlock' : 'Lock'} camera (${key})`;
   }
   setGraphicsState(state: Hud['graphicsState']): void {
     this.graphicsState = state;
@@ -1107,7 +1250,7 @@ export class Hud {
     this.offlineCleanup = null;
     this.keybindCleanup?.();
     this.keybindCleanup = null;
-    this.capturingKeybind = null;
+    this.capturingKeybind = false;
     this.modal = which;
     this.itemTooltip.clear();
     this.hoveredAbility = null;
@@ -1202,7 +1345,14 @@ export class Hud {
         ? '<button class="primary-button" data-action="resume">Return to replay</button><button class="menu-button" data-action="replay">Replay files</button><button class="menu-button" data-action="settings">Controls &amp; accessibility</button><button class="menu-button" data-action="audio">Sound & mix</button><button class="menu-button" data-action="reference-audit">Reference &amp; patch 26.18</button><button class="menu-button" data-action="help">Controls & keybindings</button><button class="menu-button" data-action="exit-replay">Exit replay</button>'
         : `<button class="primary-button" data-action="resume">Return to the Rift</button><button class="menu-button" data-action="save">Save match</button><button class="menu-button" data-action="files">Match files</button><button class="menu-button" data-action="replay">Replay</button><button class="menu-button" data-action="settings">Controls &amp; accessibility</button><button class="menu-button" data-action="audio">Sound & mix</button><button class="menu-button" data-action="offline">Offline files</button><button class="menu-button" data-action="reference-audit">Reference &amp; patch 26.18</button>${this.world.battlefield.id === 'rift' ? '<button class="menu-button" data-action="new-match">New match</button>' : ''}<button class="menu-button" data-action="help">Controls & keybindings</button><button class="menu-button" data-action="reset">${this.world.matchMode === 'lanes' ? 'Restart 5v5 match' : 'Restart practice'}</button>`;
     } else if (which === 'settings') {
-      const s = this.currentSettings();
+      const base = this.currentSettings();
+      const champion = this.editingChampion();
+      const championName = championProfile(this.world.hero.champion ?? 'ashe').name;
+      const s = champion ? this.controlsSettings(base) : base;
+      const profile = champion ? base.championControls[champion] : undefined;
+      const defaultMode = champion ? profile?.castMode : base.castMode;
+      const slotModes = champion ? profile?.castModeOverrides : base.castModeOverrides;
+      const scopeLabel = champion ? 'Inherit' : 'Use default';
       title = 'Controls & accessibility';
       subtitle = 'Tailor casting, keybindings, scaling, and color clarity for this browser.';
       const castOptions: Array<[CastMode, string]> = [
@@ -1210,6 +1360,32 @@ export class Hud {
         ['quick', 'Quick cast'],
         ['normal', 'Normal cast'],
       ];
+      const castSelect = (
+        slot: (typeof SPELL_CAST_SLOTS)[number] | (typeof POINT_CAST_SLOTS)[number],
+        fixed?: CastMode
+      ) => {
+        const mode = fixed ?? slotModes?.[slot];
+        const label = slot === 'item6' ? `Bonus item slot (${BONUS_ITEM_KEY})` : REBINDABLE_ACTION_LABELS[slot];
+        return `<label class="keybind-row"><span>${label}</span><select class="menu-button keybind-btn cast-mode-select" data-slot-cast="${slot}"${fixed ? ' disabled aria-describedby="fixed-cast-mode-note"' : ''}>
+          <option value="">${scopeLabel}</option>${castOptions.map(([id, name]) => `<option value="${id}"${mode === id ? ' selected' : ''}>${name}</option>`).join('')}
+        </select></label>`;
+      };
+      const dedicatedCastSection = (title: string, slots: readonly CastKey['slot'][]) =>
+        champion || this.replaying
+          ? ''
+          : `<details class="mix-group keybind-section dedicated-cast-keys">
+          <summary class="mix-label">${title}</summary>
+          <p class="practice-note">Add optional keys without changing the main bindings. These keys apply to all champions; forced quick casts and instant actions still fire immediately.</p>
+          <p class="practice-note keybind-status" role="status">Select a binding, then press a key. Press Backspace or Delete to clear it, or Esc to cancel.</p>
+          ${castOptions.map(([mode, label]) => `<div class="mix-group" role="group" aria-label="${label}">
+            <span class="mix-label">${label}</span>
+            <div class="keybind-grid">${slots.map((slot) => {
+              const binding = s.dedicatedCastKeys.find((key) => key.slot === slot && key.mode === mode);
+              const id = `dedicated-cast-key-${slot}-${mode}`;
+              return `<div class="keybind-row"><span>${REBINDABLE_ACTION_LABELS[slot]}</span><button type="button" class="menu-button keybind-btn" data-cast-key-slot="${slot}" data-cast-key-mode="${mode}" aria-label="Bind ${REBINDABLE_ACTION_LABELS[slot]} for ${label}" aria-describedby="${id}"><kbd id="${id}">${binding ? formatKeybinding(binding.key) : 'Unbound'}</kbd></button></div>`;
+            }).join('')}</div>
+          </div>`).join('')}
+        </details>`;
       const attackMoveOptions: Array<[AttackMoveMode, string]> = [
         ['click', 'Key + click'],
         ['quick', 'Quick attack-move'],
@@ -1219,17 +1395,102 @@ export class Hud {
         ['toggle', 'Toggle'],
       ];
       content = `<div class="settings-scroll">
-        <div class="mix-group" role="group" aria-label="Ability cast mode"><span class="mix-label">Ability cast mode</span><div class="mix-presets">${castOptions.map(([id, label]) => `<button type="button" class="menu-button mix-preset" data-setting-cast="${id}" aria-pressed="${s.castMode === id}">${label}</button>`).join('')}</div></div>
-        <div class="mix-group" role="group" aria-label="Attack-move input"><span class="mix-label">Attack-move input</span><div class="mix-presets">${attackMoveOptions.map(([id, label]) => `<button type="button" class="menu-button mix-preset" data-setting-attack-move="${id}" aria-pressed="${s.attackMoveMode === id}">${label}</button>`).join('')}</div></div>
+        ${this.replaying ? '' : `<label class="keybind-row"><span>Control settings scope</span><select class="menu-button keybind-btn cast-mode-select" data-controls-scope><option value="global">All champions</option><option value="champion"${champion ? ' selected' : ''}>${championName} only</option></select></label>${champion ? '<p class="practice-note">Bindings and casting can override global controls for this champion. Other settings are always global.</p>' : ''}`}
+        <div class="mix-group" role="group" aria-label="Default spell cast mode"><span class="mix-label">Default spell cast mode</span><div class="mix-presets">${champion ? `<button type="button" class="menu-button mix-preset" data-setting-cast="" aria-pressed="${!defaultMode}">Use global</button>` : ''}${castOptions.map(([id, label]) => `<button type="button" class="menu-button mix-preset" data-setting-cast="${id}" aria-pressed="${defaultMode === id}">${label}</button>`).join('')}</div></div>
+        <div class="mix-group" role="group" aria-label="Per-slot spell cast modes">
+          <span class="mix-label">Per-slot spell cast modes</span>
+          <p class="practice-note">Overrides follow the spell slot, not its key. Spells that do not need aiming still cast immediately.</p>
+          ${SPELL_CAST_SLOTS.some((slot) => fixedSpellCastMode(this.world, slot)) ? '<p class="practice-note" id="fixed-cast-mode-note">Locked slots always use Quick cast for the current spell.</p>' : ''}
+          <div class="keybind-grid">${SPELL_CAST_SLOTS.map((slot) => castSelect(slot, fixedSpellCastMode(this.world, slot))).join('')}</div>
+        </div>
+        ${dedicatedCastSection('Dedicated spell cast keys', SPELL_CAST_SLOTS)}
+        <div class="mix-group" role="group" aria-label="Item and trinket cast modes">
+          <span class="mix-label">Item and trinket cast modes</span>
+          <p class="practice-note">These keys use Quick + indicator by default. Point-free actives still cast immediately. When HUD spell clicks are enabled, click an item or trinket in the HUD to aim it manually.</p>
+          <div class="keybind-grid">${POINT_CAST_SLOTS.map((slot) => castSelect(slot)).join('')}</div>
+          <button type="button" class="menu-button" data-action="toggle-cast-handoff" aria-pressed="${s.castHeldOnNextInput}" aria-describedby="cast-handoff-note">Cast held spell on next cast key</button>
+          ${champion ? `<button type="button" class="menu-button" data-action="inherit-cast-handoff" aria-pressed="${profile?.castHeldOnNextInput === undefined}">Use global cast handoff</button>` : ''}
+          <p class="practice-note" id="cast-handoff-note">Press another ability, summoner, item active or trinket key to release a held indicator at the current pointer. Normal casts still require a click.</p>
+        </div>
+        ${dedicatedCastSection('Dedicated item and trinket cast keys', DEDICATED_POINT_CAST_SLOTS)}
+        <div class="mix-group" role="group" aria-label="Attack-move input"><span class="mix-label">Attack-move input</span><div class="mix-presets">${attackMoveOptions.map(([id, label]) => `<button type="button" class="menu-button mix-preset" data-setting-attack-move="${id}" aria-pressed="${s.attackMoveMode === id}">${label}</button>`).join('')}</div><button type="button" class="menu-button" data-action="toggle-attack-move-cursor" aria-pressed="${s.attackMoveOnCursor}" aria-describedby="attack-move-cursor-note">Attack move on cursor</button><p class="practice-note" id="attack-move-cursor-note">When attack-moving onto the battlefield, prefer an enemy near the cursor if it is in attack range.</p></div>
+        <div class="mix-group" role="group" aria-label="Minimap">
+          <button type="button" class="menu-button" data-action="toggle-minimap-movement" aria-pressed="${s.allowMinimapMovement}" aria-describedby="minimap-movement-note">Allow minimap movement</button>
+          <p class="practice-note" id="minimap-movement-note">Allow movement and attack-move orders from the minimap. Camera navigation and spell targeting are unaffected.</p>
+          <button type="button" class="menu-button" data-action="toggle-minimap-side" aria-pressed="${s.showMinimapOnLeft}">Show Minimap on left</button>
+          <button type="button" class="menu-button" data-action="toggle-neutral-camps" aria-pressed="${s.showNeutralCamps}">Show Neutral Camps</button>
+          <button type="button" class="menu-button" data-action="toggle-camp-timers" aria-pressed="${s.enableAllCampTimers}" aria-describedby="camp-timers-note">Enable All Camp Timers</button>
+          <p class="practice-note" id="camp-timers-note">Show known jungle respawn times as text without opening the scoreboard.</p>
+        </div>
+        <div class="mix-group" role="group" aria-label="Team frames">
+          <button type="button" class="menu-button" data-action="toggle-team-frames" aria-pressed="${s.showTeamFramesOnLeft}" aria-describedby="team-frames-note">Show Team Frames on Left</button>
+          <p class="practice-note" id="team-frames-note">Stack teammate portraits along the left edge in 5v5 matches instead of above the minimap.</p>
+        </div>
+        <div class="mix-group" role="group" aria-label="Scoreboard">
+          <button type="button" class="menu-button" data-action="toggle-mirror-scoreboard" aria-pressed="${s.mirrorScoreboardLayout}" aria-describedby="mirror-scoreboard-note">Mirror Scoreboard Layout</button>
+          <p class="practice-note" id="mirror-scoreboard-note">Reverse the left team's layout so both sets of champion portraits face the center.</p>
+        </div>
+        <div class="mix-group" role="group" aria-label="Camera input">
+          <label class="keybind-row"><span>Default camera mode</span><select class="menu-button keybind-btn cast-mode-select" data-setting-default-camera aria-describedby="default-camera-note">${DEFAULT_CAMERA_MODES.map((mode) => `<option value="${mode}"${s.defaultCameraMode === mode ? ' selected' : ''}>${mode === 'free' ? 'Free' : 'Locked'}</option>`).join('')}</select></label>
+          <p class="practice-note" id="default-camera-note">Applies the next time a match loads. The live camera lock can still be toggled separately.</p>
+          <label class="keybind-row"><span>Camera lock mode</span><select class="menu-button keybind-btn cast-mode-select" data-setting-camera-lock-mode aria-describedby="lock-mode-note">${CAMERA_LOCK_MODES.map((mode) => `<option value="${mode}"${s.cameraLockMode === mode ? ' selected' : ''}>${CAMERA_LOCK_MODE_LABELS[mode]}</option>`).join('')}</select></label>
+          <p class="practice-note" id="lock-mode-note">Fixed centers your champion. Per-Side shows more of the Rift toward the enemy base. Semi-Locked lets you pan while keeping your champion in view.</p>
+          ${CAMERA_SPEED_CONTROLS.map(([key, label]) => `<label class="keybind-row camera-speed-row"><span>${label}</span><input type="range" min="0" max="100" step="1" value="${s[key]}" aria-valuetext="${s[key]}%" data-camera-speed="${key}"><span aria-hidden="true">${s[key]}%</span></label>`).join('')}
+          <button type="button" class="menu-button" data-action="toggle-smooth-camera" aria-pressed="${s.smoothCamera}" aria-describedby="smooth-camera-note">Enable smooth camera</button>
+          <p class="practice-note" id="smooth-camera-note">Ease into mouse edge scrolling and keyboard panning. The camera stops when input ends.</p>
+          <button type="button" class="menu-button" data-action="toggle-drag-scroll" aria-pressed="${s.mouseButtonDragScroll}" aria-describedby="drag-scroll-note">Mouse button drag scroll</button>
+          <p class="practice-note" id="drag-scroll-note">Hold the middle mouse button on the battlefield. On: drag the ground with the cursor. Off: pan away from where you pressed.</p>
+          <button type="button" class="menu-button" data-action="toggle-revive-camera" aria-pressed="${s.moveCameraOnRevive}" aria-describedby="revive-camera-note">Move camera on revive</button>
+          <p class="practice-note" id="revive-camera-note">Recenter an unlocked camera when your champion respawns in a live match.</p>
+          <button type="button" class="menu-button" data-action="toggle-wheel-zoom" aria-pressed="${s.zoomCameraOnWheel}">Zoom camera on mouse wheel</button>
+        </div>
         <div class="mix-group" role="group" aria-label="Target champions only"><span class="mix-label">Target champions only</span><div class="mix-presets">${tcoOptions.map(([id, label]) => `<button type="button" class="menu-button mix-preset" data-setting-tco="${id}" aria-pressed="${s.targetChampionsOnlyMode === id}">${label}</button>`).join('')}</div></div>
         <button type="button" class="menu-button" data-action="toggle-self-cast" aria-pressed="${s.selfCastModifier}">${s.selfCastModifier ? 'Alt + ability self-cast: On' : 'Alt + ability self-cast: Off'}</button>
+        <div class="mix-group" role="group" aria-label="HUD abilities">
+          <button type="button" class="menu-button" data-action="toggle-attack-range" aria-pressed="${s.showAttackRange}" aria-describedby="attack-range-note">Show Attack Range</button>
+          <p class="practice-note" id="attack-range-note">Draw the range ring during attack-move aiming, while holding Shift, or while holding Ctrl+C for advanced statistics.</p>
+          <button type="button" class="menu-button" data-action="disable-hud-spell-click" aria-pressed="${s.disableHudSpellClick}" aria-describedby="hud-spell-click-note">Disable HUD spell click</button>
+          <p class="practice-note" id="hud-spell-click-note">Cast spells, item actives and trinkets with hotkeys instead of HUD clicks. Ability upgrades still work with a click.</p>
+          <button type="button" class="menu-button" data-action="toggle-spell-costs" aria-pressed="${s.showSpellCosts}" aria-describedby="spell-costs-note">Show spell costs</button>
+          <p class="practice-note" id="spell-costs-note">Show resource costs on spell icons. Ability tooltips always include the cost.</p>
+          <button type="button" class="menu-button" data-action="toggle-line-missile-display" aria-pressed="${s.lineMissileDisplay}" aria-describedby="line-missile-note">Enable Line Missile display</button>
+          <p class="practice-note" id="line-missile-note">Turn off to show a maximum-range circle instead of a directional guide for finite line spells.</p>
+          <button type="button" class="menu-button" data-action="toggle-spell-recommendation" aria-pressed="${s.showSpellRecommendation}" aria-describedby="spell-recommendation-note">Show Spell Recommendation</button>
+          <p class="practice-note" id="spell-recommendation-note">Highlight a suggested spell when you have an unspent skill point. You can still choose any available upgrade.</p>
+          <label class="keybind-row"><span>Ability Cooldown Display</span><select class="menu-button keybind-btn cast-mode-select" data-setting-cooldown-display aria-describedby="cooldown-display-note">${ABILITY_COOLDOWN_DISPLAYS.map((mode) => `<option value="${mode}"${s.abilityCooldownDisplay === mode ? ' selected' : ''}>${ABILITY_COOLDOWN_DISPLAY_LABELS[mode]}</option>`).join('')}</select></label>
+          <p class="practice-note" id="cooldown-display-note">Choose the countdown format for spell icons, or None for just the radial timer.</p>
+        </div>
+        <div class="mix-group" role="group" aria-label="Target frame">
+          <button type="button" class="menu-button" data-action="toggle-target-frame" aria-pressed="${s.showTargetFrameOnAttack}" aria-describedby="target-frame-note">Show Target Frame on attack</button>
+          <p class="practice-note" id="target-frame-note">Inspect the target when you issue an attack order against a specific unit.</p>
+        </div>
+        <div class="mix-group" role="group" aria-label="Health and resource bars">
+          <button type="button" class="menu-button" data-action="toggle-health-bars" aria-pressed="${s.showHealthBars}" aria-describedby="health-bars-note">Show Health Bars</button>
+          <p class="practice-note" id="health-bars-note">Show health bars and their attached labels above units. Your bottom HUD and target frame are unaffected.</p>
+          <label class="keybind-row"><span>Show Names Above Health Bar</span><select class="menu-button keybind-btn cast-mode-select" data-setting-nameplate aria-describedby="nameplate-note">${NAMEPLATE_MODES.map((mode) => `<option value="${mode}"${s.nameplateMode === mode ? ' selected' : ''}>${NAMEPLATE_MODE_LABELS[mode]}</option>`).join('')}</select></label>
+          <p class="practice-note" id="nameplate-note">Change champion names above health bars without hiding the bars or status labels. Summoner Name uses local player and bot labels.</p>
+          <button type="button" class="menu-button" data-action="toggle-loss-of-control-ui" aria-pressed="${s.showLossOfControlUi}" aria-describedby="loss-of-control-note">Show Loss of Control UI</button>
+          <p class="practice-note" id="loss-of-control-note">Show crowd-control labels above champions. Other statuses and health bars are unaffected.</p>
+          <button type="button" class="menu-button" data-action="toggle-hud-animations" aria-pressed="${s.hudAnimations}" aria-describedby="hud-animations-note">Enable HUD Animations</button>
+          <p class="practice-note" id="hud-animations-note">Animate changes in the bottom HUD health and mana bars unless reduced motion is enabled.</p>
+        </div>
+        <div class="mix-group" role="group" aria-label="Notifications">
+          <button type="button" class="menu-button" data-action="toggle-damage-flash" aria-pressed="${s.screenFlashOnDamage}" aria-describedby="damage-flash-note">Screen flash on damage</button>
+          <p class="practice-note" id="damage-flash-note">Briefly tint the screen edges red when your champion takes damage. Reduced motion disables the flash.</p>
+          <button type="button" class="menu-button" data-action="toggle-control-flash" aria-pressed="${s.screenFlashOnLossOfControl}" aria-describedby="control-flash-note">Screen flash on loss of control</button>
+          <p class="practice-note" id="control-flash-note">Briefly tint the screen edges white when your champion becomes immobilized. Reduced motion disables the flash.</p>
+        </div>
+        <div class="mix-group" role="group" aria-label="Performance display">
+          <button type="button" class="menu-button" data-action="toggle-fps" aria-pressed="${s.showFpsDisplay}" aria-describedby="fps-display-note" aria-keyshortcuts="Control+F">Show FPS and Latency</button>
+          <p class="practice-note" id="fps-display-note">Show measured frame rate in the top-right corner, or press Ctrl+F on the battlefield. Local matches have no server latency to display.</p>
+        </div>
         <div class="mix-group" role="group" aria-label="Color vision palette"><span class="mix-label">Color vision palette</span><div class="mix-presets">${COLOR_VISION_MODES.map((mode) => `<button type="button" class="menu-button mix-preset" data-setting-color="${mode}" aria-pressed="${s.colorVision === mode}">${COLOR_VISION_LABELS[mode]}</button>`).join('')}</div></div>
         <div class="mix-group" role="group" aria-label="HUD scale"><span class="mix-label">HUD scale</span><div class="mix-presets">${HUD_SCALES.map((scale) => `<button type="button" class="menu-button mix-preset" data-setting-hud-scale="${scale}" aria-pressed="${s.hudScale === scale}">${Math.round(scale * 100)}%</button>`).join('')}</div></div>
         <div class="mix-group" role="group" aria-label="Text scale"><span class="mix-label">Text scale</span><div class="mix-presets">${TEXT_SCALES.map((scale) => `<button type="button" class="menu-button mix-preset" data-setting-text-scale="${scale}" aria-pressed="${s.textScale === scale}">${Math.round(scale * 100)}%</button>`).join('')}</div></div>
         <button type="button" class="menu-button" data-action="toggle-reduced-motion" aria-pressed="${s.reducedMotion}">${s.reducedMotion ? 'Reduced motion: On' : 'Reduced motion: Off'}</button>
         <div class="mix-group keybind-section"><span class="mix-label">Keybindings (click a binding, then press a new key; Esc cancels)</span><p class="practice-note keybind-status" role="status">Saved per browser. Assigning an in-use key swaps bindings cleanly.</p><div class="keybind-grid">${REBINDABLE_ACTIONS.map((act) => `<div class="keybind-row"><span>${REBINDABLE_ACTION_LABELS[act]}</span><button type="button" class="menu-button keybind-btn" data-rebind="${act}" aria-label="Rebind ${REBINDABLE_ACTION_LABELS[act]}"><kbd>${formatKeybinding(s.keybindings[act])}</kbd></button></div>`).join('')}</div></div>
       </div>
-      <div class="settings-footer"><button type="button" class="menu-button" data-action="reset-settings">Reset defaults</button><button type="button" class="menu-button" data-action="back">Back to pause menu</button></div>`;
+      <div class="settings-footer"><button type="button" class="menu-button" data-action="reset-settings">${champion ? `Reset ${championName} controls` : 'Reset defaults'}</button><button type="button" class="menu-button" data-action="back">Back to pause menu</button></div>`;
     } else if (which === 'reference-audit') {
       const summary = summarizeReferenceCoverage();
       title = 'Reference & Patch 26.18';
@@ -1282,6 +1543,7 @@ export class Hud {
     } else if (which === 'help') {
       title = 'Master the Rift';
       subtitle = 'Every movement begins with a decision.';
+      const { keybindings } = this.controlsSettings();
       const controls = [
         ['Right-click', 'Move / attack target'],
         ['Hold right-click', 'Follow cursor movement / target changes'],
@@ -1361,7 +1623,22 @@ export class Hud {
         ['4', 'Stealth Ward / Farsight Alteration (aim) or Oracle Lens (instant)'],
         ['P', 'Open item shop'],
         ['Space / Y', 'Recenter / lock camera'],
-        ['Drag minimap', 'Move camera; right-click to move your champion'],
+        [
+          CAMERA_PAN_ACTIONS.map((action) => formatKeybinding(keybindings[action])).join(' / '),
+          'Pan the free or semi-locked camera',
+        ],
+        [
+          'Hold middle mouse',
+          this.currentSettings().mouseButtonDragScroll
+            ? 'Drag the ground under the cursor'
+            : 'Scroll away from the press point',
+        ],
+        [
+          'Drag minimap',
+          this.replaying || !this.currentSettings().allowMinimapMovement
+            ? 'Move camera'
+            : 'Move camera; right-click to move your champion',
+        ],
         ['F1', 'Hold to follow your champion'],
         ...(this.world.matchMode === 'lanes'
           ? [
@@ -1369,7 +1646,8 @@ export class Hud {
               ['Ally portraits', 'Click above the minimap to view a teammate'],
             ]
           : []),
-        ['Shift', 'Show attack range'],
+        ['Shift', 'Hold to preview attack range when enabled'],
+        ['Ctrl+C', 'Hold to show advanced player stats and attack range when enabled'],
         ['Tab', 'Hold scoreboard'],
         ['Esc', 'Cancel aiming / pause'],
       ];
@@ -1433,19 +1711,27 @@ export class Hud {
       backdrop.querySelector<HTMLButtonElement>('.close-button')!.hidden = true;
     backdrop.querySelector('.close-button')!.addEventListener('click', () => this.closeModal());
     backdrop.onkeydown = (event) => {
+      if (event.key === 'Escape' && event.target instanceof HTMLSelectElement) {
+        event.preventDefault();
+        this.closeModal();
+        return;
+      }
       if (event.key !== 'Tab') return;
-      const buttons = Array.from(
-        backdrop.querySelectorAll<HTMLButtonElement>('button:not([disabled]):not([hidden])')
+      const controls = Array.from(
+        backdrop.querySelectorAll<HTMLElement>(
+          'button:not([disabled]):not([hidden]), select:not([disabled]):not([hidden])'
+        )
       );
-      const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+      const active = document.activeElement;
+      const index = controls.findIndex((control) => control === active);
       const next =
         index < 0
           ? event.shiftKey
-            ? buttons.length - 1
+            ? controls.length - 1
             : 0
-          : (index + (event.shiftKey ? -1 : 1) + buttons.length) % buttons.length;
+          : (index + (event.shiftKey ? -1 : 1) + controls.length) % controls.length;
       event.preventDefault();
-      buttons[next]?.focus();
+      controls[next]?.focus();
     };
     backdrop.querySelectorAll<HTMLButtonElement>('[data-action]').forEach((button) =>
       button.addEventListener('click', () => {
@@ -1743,17 +2029,33 @@ export class Hud {
       })
     );
     if (which === 'settings') {
-      const commitSettings = (next: PlayerSettings): PlayerSettings => {
-        const saved = this.actions.updatePlayerSettings?.(next) ?? next;
-        this.applySettingsToHud(saved);
-        return saved;
+      const champion = this.editingChampion();
+      const commitSettings = (next: PlayerSettings) => this.saveSettings(next);
+      const profileFor = (settings: PlayerSettings, id: ChampionIdentity) =>
+        settings.championControls[id] ?? { keybindings: {}, castModeOverrides: {} };
+      const commitProfile = (id: ChampionIdentity, profile: ChampionControlOverrides) => {
+        const settings = this.currentSettings();
+        return commitSettings({
+          ...settings,
+          championControls: { ...settings.championControls, [id]: profile },
+        });
       };
+      const redrawSettings = () => {
+        this.modal = null;
+        this.toggleModal('settings');
+        this.root.querySelector<HTMLSelectElement>('[data-controls-scope]')?.focus();
+      };
+      const scope = backdrop.querySelector<HTMLSelectElement>('[data-controls-scope]');
+      scope?.addEventListener('change', () => {
+        this.editChampionControls = scope.value === 'champion';
+        redrawSettings();
+      });
       const stopCapture = () => {
         this.keybindCleanup?.();
         this.keybindCleanup = null;
-        this.capturingKeybind = null;
+        this.capturingKeybind = false;
         backdrop
-          .querySelectorAll<HTMLButtonElement>('[data-rebind]')
+          .querySelectorAll<HTMLButtonElement>('.keybind-btn.capturing')
           .forEach((b) => b.classList.remove('capturing'));
       };
       const syncKeybindButtons = (settings: PlayerSettings) => {
@@ -1766,12 +2068,48 @@ export class Hud {
       backdrop.querySelectorAll<HTMLButtonElement>('[data-setting-cast]').forEach((btn) => {
         btn.addEventListener('click', () => {
           stopCapture();
-          const mode = btn.dataset.settingCast as CastMode;
-          const updated = commitSettings({ ...this.currentSettings(), castMode: mode });
+          const settings = this.currentSettings();
+          const mode = CAST_MODES.find((candidate) => btn.dataset.settingCast === candidate);
+          if (champion) commitProfile(champion, { ...profileFor(settings, champion), castMode: mode });
+          else if (mode) commitSettings({ ...settings, castMode: mode });
           backdrop
             .querySelectorAll<HTMLButtonElement>('[data-setting-cast]')
-            .forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.settingCast === updated.castMode)));
+            .forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.settingCast === (mode ?? ''))));
         });
+      });
+      for (const slot of [...SPELL_CAST_SLOTS, ...POINT_CAST_SLOTS]) {
+        const select = backdrop.querySelector<HTMLSelectElement>(`[data-slot-cast="${slot}"]`);
+        if (!select || select.disabled) continue;
+        select.addEventListener('focus', stopCapture);
+        select.addEventListener('change', () => {
+          const settings = this.currentSettings();
+          const profile = champion ? profileFor(settings, champion) : undefined;
+          const overrides = { ...(profile ? profile.castModeOverrides : settings.castModeOverrides) };
+          const mode = CAST_MODES.find((candidate) => select.value === candidate);
+          if (mode) overrides[slot] = mode;
+          else delete overrides[slot];
+          if (champion && profile) commitProfile(champion, { ...profile, castModeOverrides: overrides });
+          else commitSettings({ ...settings, castModeOverrides: overrides });
+        });
+      }
+      const castHandoff = backdrop.querySelector<HTMLButtonElement>('[data-action="toggle-cast-handoff"]');
+      const inheritHandoff = backdrop.querySelector<HTMLButtonElement>('[data-action="inherit-cast-handoff"]');
+      castHandoff?.addEventListener('click', () => {
+        stopCapture();
+        const settings = this.currentSettings();
+        const enabled = !(champion ? this.controlsSettings(settings) : settings).castHeldOnNextInput;
+        if (champion) commitProfile(champion, { ...profileFor(settings, champion), castHeldOnNextInput: enabled });
+        else commitSettings({ ...settings, castHeldOnNextInput: enabled });
+        inheritHandoff?.setAttribute('aria-pressed', 'false');
+        castHandoff.setAttribute('aria-pressed', String(enabled));
+      });
+      inheritHandoff?.addEventListener('click', () => {
+        if (!champion) return;
+        stopCapture();
+        const settings = this.currentSettings();
+        commitProfile(champion, { ...profileFor(settings, champion), castHeldOnNextInput: undefined });
+        inheritHandoff.setAttribute('aria-pressed', 'true');
+        castHandoff?.setAttribute('aria-pressed', String(settings.castHeldOnNextInput));
       });
       backdrop.querySelectorAll<HTMLButtonElement>('[data-setting-attack-move]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -1784,6 +2122,125 @@ export class Hud {
               b.setAttribute('aria-pressed', String(b.dataset.settingAttackMove === updated.attackMoveMode))
             );
         });
+      });
+      const attackMoveCursor = backdrop.querySelector<HTMLButtonElement>(
+        '[data-action="toggle-attack-move-cursor"]'
+      );
+      attackMoveCursor?.addEventListener('click', () => {
+        stopCapture();
+        const settings = this.currentSettings();
+        const updated = commitSettings({ ...settings, attackMoveOnCursor: !settings.attackMoveOnCursor });
+        attackMoveCursor.setAttribute('aria-pressed', String(updated.attackMoveOnCursor));
+      });
+      const minimapMovement = backdrop.querySelector<HTMLButtonElement>(
+        '[data-action="toggle-minimap-movement"]'
+      );
+      minimapMovement?.addEventListener('click', () => {
+        stopCapture();
+        const settings = this.currentSettings();
+        const updated = commitSettings({
+          ...settings,
+          allowMinimapMovement: !settings.allowMinimapMovement,
+        });
+        minimapMovement.setAttribute('aria-pressed', String(updated.allowMinimapMovement));
+      });
+      const minimapSide = backdrop.querySelector<HTMLButtonElement>(
+        '[data-action="toggle-minimap-side"]'
+      );
+      minimapSide?.addEventListener('click', () => {
+        stopCapture();
+        const settings = this.currentSettings();
+        const updated = commitSettings({ ...settings, showMinimapOnLeft: !settings.showMinimapOnLeft });
+        minimapSide.setAttribute('aria-pressed', String(updated.showMinimapOnLeft));
+      });
+      for (const [action, setting] of [
+        ['toggle-neutral-camps', 'showNeutralCamps'],
+        ['toggle-camp-timers', 'enableAllCampTimers'],
+      ] as const) {
+        const button = backdrop.querySelector<HTMLButtonElement>(`[data-action="${action}"]`);
+        button?.addEventListener('click', () => {
+          stopCapture();
+          const settings = this.currentSettings();
+          const updated = commitSettings({ ...settings, [setting]: !settings[setting] });
+          button.setAttribute('aria-pressed', String(updated[setting]));
+        });
+      }
+      backdrop.querySelector<HTMLButtonElement>('[data-action="toggle-team-frames"]')?.addEventListener('click', (ev) => {
+        stopCapture();
+        const btn = ev.currentTarget as HTMLButtonElement;
+        const cur = this.currentSettings();
+        const updated = commitSettings({ ...cur, showTeamFramesOnLeft: !cur.showTeamFramesOnLeft });
+        btn.setAttribute('aria-pressed', String(updated.showTeamFramesOnLeft));
+      });
+      backdrop.querySelector<HTMLButtonElement>('[data-action="toggle-mirror-scoreboard"]')?.addEventListener('click', (ev) => {
+        stopCapture();
+        const btn = ev.currentTarget as HTMLButtonElement;
+        const cur = this.currentSettings();
+        const updated = commitSettings({ ...cur, mirrorScoreboardLayout: !cur.mirrorScoreboardLayout });
+        btn.setAttribute('aria-pressed', String(updated.mirrorScoreboardLayout));
+      });
+      const defaultCamera = backdrop.querySelector<HTMLSelectElement>('[data-setting-default-camera]');
+      defaultCamera?.addEventListener('focus', stopCapture);
+      defaultCamera?.addEventListener('change', () => {
+        const mode = DEFAULT_CAMERA_MODES.find((value) => value === defaultCamera.value);
+        if (mode) commitSettings({ ...this.currentSettings(), defaultCameraMode: mode });
+      });
+      const cameraLockMode = backdrop.querySelector<HTMLSelectElement>(
+        '[data-setting-camera-lock-mode]'
+      );
+      cameraLockMode?.addEventListener('focus', stopCapture);
+      cameraLockMode?.addEventListener('change', () => {
+        const mode = CAMERA_LOCK_MODES.find((value) => value === cameraLockMode.value);
+        if (mode) commitSettings({ ...this.currentSettings(), cameraLockMode: mode });
+      });
+      for (const [key] of CAMERA_SPEED_CONTROLS) {
+        const slider = backdrop.querySelector<HTMLInputElement>(`[data-camera-speed="${key}"]`);
+        if (!slider) continue;
+        const readout = slider.nextElementSibling;
+        slider.addEventListener('focus', stopCapture);
+        slider.addEventListener('input', () => {
+          const value = `${slider.value}%`;
+          slider.setAttribute('aria-valuetext', value);
+          if (readout) readout.textContent = value;
+        });
+        slider.addEventListener('change', () => {
+          commitSettings({ ...this.currentSettings(), [key]: slider.valueAsNumber });
+        });
+      }
+      const smoothCamera = backdrop.querySelector<HTMLButtonElement>(
+        '[data-action="toggle-smooth-camera"]'
+      );
+      smoothCamera?.addEventListener('click', () => {
+        stopCapture();
+        const settings = this.currentSettings();
+        const updated = commitSettings({ ...settings, smoothCamera: !settings.smoothCamera });
+        smoothCamera.setAttribute('aria-pressed', String(updated.smoothCamera));
+      });
+      const dragScroll = backdrop.querySelector<HTMLButtonElement>(
+        '[data-action="toggle-drag-scroll"]'
+      );
+      dragScroll?.addEventListener('click', () => {
+        stopCapture();
+        const settings = this.currentSettings();
+        const updated = commitSettings({
+          ...settings,
+          mouseButtonDragScroll: !settings.mouseButtonDragScroll,
+        });
+        dragScroll.setAttribute('aria-pressed', String(updated.mouseButtonDragScroll));
+      });
+      const reviveCamera = backdrop.querySelector<HTMLButtonElement>('[data-action="toggle-revive-camera"]');
+      reviveCamera?.addEventListener('click', () => {
+        stopCapture();
+        const settings = this.currentSettings();
+        const updated = commitSettings({ ...settings, moveCameraOnRevive: !settings.moveCameraOnRevive });
+        reviveCamera.setAttribute('aria-pressed', String(updated.moveCameraOnRevive));
+      });
+      const wheelZoom = backdrop.querySelector<HTMLButtonElement>('[data-action="toggle-wheel-zoom"]');
+      wheelZoom?.addEventListener('click', () => {
+        stopCapture();
+        const settings = this.currentSettings();
+        const updated = commitSettings({ ...settings, zoomCameraOnWheel: !settings.zoomCameraOnWheel });
+        wheelZoom.setAttribute('aria-pressed', String(updated.zoomCameraOnWheel));
       });
       backdrop.querySelectorAll<HTMLButtonElement>('[data-setting-tco]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -1809,6 +2266,112 @@ export class Hud {
         btn.textContent = updated.selfCastModifier
           ? 'Alt + ability self-cast: On'
           : 'Alt + ability self-cast: Off';
+      });
+      backdrop.querySelector<HTMLButtonElement>('[data-action="disable-hud-spell-click"]')?.addEventListener('click', (ev) => {
+        stopCapture();
+        const btn = ev.currentTarget as HTMLButtonElement;
+        const cur = this.currentSettings();
+        const updated = commitSettings({ ...cur, disableHudSpellClick: !cur.disableHudSpellClick });
+        btn.setAttribute('aria-pressed', String(updated.disableHudSpellClick));
+      });
+      backdrop.querySelector<HTMLButtonElement>('[data-action="toggle-spell-costs"]')?.addEventListener('click', (ev) => {
+        stopCapture();
+        const btn = ev.currentTarget as HTMLButtonElement;
+        const cur = this.currentSettings();
+        const updated = commitSettings({ ...cur, showSpellCosts: !cur.showSpellCosts });
+        btn.setAttribute('aria-pressed', String(updated.showSpellCosts));
+      });
+      backdrop.querySelector<HTMLButtonElement>('[data-action="toggle-attack-range"]')?.addEventListener('click', (ev) => {
+        stopCapture();
+        const btn = ev.currentTarget as HTMLButtonElement;
+        const cur = this.currentSettings();
+        const updated = commitSettings({ ...cur, showAttackRange: !cur.showAttackRange });
+        btn.setAttribute('aria-pressed', String(updated.showAttackRange));
+      });
+      backdrop.querySelector<HTMLButtonElement>('[data-action="toggle-line-missile-display"]')?.addEventListener('click', (ev) => {
+        stopCapture();
+        const btn = ev.currentTarget as HTMLButtonElement;
+        const cur = this.currentSettings();
+        const updated = commitSettings({ ...cur, lineMissileDisplay: !cur.lineMissileDisplay });
+        btn.setAttribute('aria-pressed', String(updated.lineMissileDisplay));
+      });
+      backdrop.querySelector<HTMLButtonElement>('[data-action="toggle-spell-recommendation"]')?.addEventListener('click', (ev) => {
+        stopCapture();
+        const btn = ev.currentTarget as HTMLButtonElement;
+        const cur = this.currentSettings();
+        const updated = commitSettings({ ...cur, showSpellRecommendation: !cur.showSpellRecommendation });
+        btn.setAttribute('aria-pressed', String(updated.showSpellRecommendation));
+      });
+      const cooldownDisplay = backdrop.querySelector<HTMLSelectElement>(
+        '[data-setting-cooldown-display]'
+      );
+      cooldownDisplay?.addEventListener('focus', stopCapture);
+      cooldownDisplay?.addEventListener('change', () => {
+        const mode = ABILITY_COOLDOWN_DISPLAYS.find((value) => value === cooldownDisplay.value);
+        if (mode) commitSettings({ ...this.currentSettings(), abilityCooldownDisplay: mode });
+      });
+      backdrop.querySelector<HTMLButtonElement>('[data-action="toggle-target-frame"]')?.addEventListener('click', (ev) => {
+        stopCapture();
+        const btn = ev.currentTarget as HTMLButtonElement;
+        const cur = this.currentSettings();
+        const updated = commitSettings({ ...cur, showTargetFrameOnAttack: !cur.showTargetFrameOnAttack });
+        btn.setAttribute('aria-pressed', String(updated.showTargetFrameOnAttack));
+      });
+      backdrop.querySelector<HTMLButtonElement>('[data-action="toggle-health-bars"]')?.addEventListener('click', (ev) => {
+        stopCapture();
+        const btn = ev.currentTarget as HTMLButtonElement;
+        const cur = this.currentSettings();
+        const updated = commitSettings({ ...cur, showHealthBars: !cur.showHealthBars });
+        btn.setAttribute('aria-pressed', String(updated.showHealthBars));
+      });
+      const nameplate = backdrop.querySelector<HTMLSelectElement>('[data-setting-nameplate]');
+      nameplate?.addEventListener('focus', stopCapture);
+      nameplate?.addEventListener('change', () => {
+        const mode = NAMEPLATE_MODES.find((value) => value === nameplate.value);
+        if (mode) commitSettings({ ...this.currentSettings(), nameplateMode: mode });
+      });
+      const lossOfControl = backdrop.querySelector<HTMLButtonElement>(
+        '[data-action="toggle-loss-of-control-ui"]'
+      );
+      lossOfControl?.addEventListener('click', () => {
+        stopCapture();
+        const settings = this.currentSettings();
+        const updated = commitSettings({
+          ...settings,
+          showLossOfControlUi: !settings.showLossOfControlUi,
+        });
+        lossOfControl.setAttribute('aria-pressed', String(updated.showLossOfControlUi));
+      });
+      const hudAnimations = backdrop.querySelector<HTMLButtonElement>(
+        '[data-action="toggle-hud-animations"]'
+      );
+      hudAnimations?.addEventListener('click', () => {
+        stopCapture();
+        const settings = this.currentSettings();
+        const updated = commitSettings({ ...settings, hudAnimations: !settings.hudAnimations });
+        hudAnimations.setAttribute('aria-pressed', String(updated.hudAnimations));
+      });
+      const damageFlash = backdrop.querySelector<HTMLButtonElement>('[data-action="toggle-damage-flash"]');
+      damageFlash?.addEventListener('click', () => {
+        stopCapture();
+        const settings = this.currentSettings();
+        const updated = commitSettings({ ...settings, screenFlashOnDamage: !settings.screenFlashOnDamage });
+        damageFlash.setAttribute('aria-pressed', String(updated.screenFlashOnDamage));
+      });
+      const controlFlash = backdrop.querySelector<HTMLButtonElement>('[data-action="toggle-control-flash"]');
+      controlFlash?.addEventListener('click', () => {
+        stopCapture();
+        const settings = this.currentSettings();
+        const updated = commitSettings({
+          ...settings,
+          screenFlashOnLossOfControl: !settings.screenFlashOnLossOfControl,
+        });
+        controlFlash.setAttribute('aria-pressed', String(updated.screenFlashOnLossOfControl));
+      });
+      const fpsDisplay = backdrop.querySelector<HTMLButtonElement>('[data-action="toggle-fps"]');
+      fpsDisplay?.addEventListener('click', () => {
+        stopCapture();
+        fpsDisplay.setAttribute('aria-pressed', String(this.toggleFpsDisplay()));
       });
       backdrop.querySelectorAll<HTMLButtonElement>('[data-setting-color]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -1850,54 +2413,124 @@ export class Hud {
       });
       backdrop.querySelector<HTMLButtonElement>('[data-action="reset-settings"]')?.addEventListener('click', () => {
         stopCapture();
+        if (champion) {
+          const settings = this.currentSettings();
+          const championControls = { ...settings.championControls };
+          delete championControls[champion];
+          commitSettings({ ...settings, championControls });
+          redrawSettings();
+          this.toast(`${championProfile(champion).name} controls now use global settings.`);
+          return;
+        }
         const updated = this.actions.resetPlayerSettings?.() ?? defaultPlayerSettings(false);
         this.applySettingsToHud(updated);
         this.toggleModal('settings');
         this.toast('Controls and accessibility reset to defaults.');
       });
-      const statusEl = backdrop.querySelector<HTMLElement>('.keybind-status');
-      backdrop.querySelectorAll<HTMLButtonElement>('[data-rebind]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          stopCapture();
-          const act = btn.dataset.rebind as RebindableAction;
-          this.capturingKeybind = act;
-          btn.classList.add('capturing');
-          if (statusEl) {
-            statusEl.textContent = `Press a new key for ${REBINDABLE_ACTION_LABELS[act]} (Esc to cancel)…`;
-          }
-          const onKey = (event: KeyboardEvent) => {
-            event.preventDefault();
-            event.stopPropagation();
-            if (event.key === 'Escape') {
-              stopCapture();
-              if (statusEl) statusEl.textContent = 'Keybinding unchanged.';
-              return;
-            }
-            const normalized = normalizeBindingKey(event.key, event.code);
-            if (!normalized) {
-              if (statusEl) {
-                statusEl.textContent = `Key "${event.key}" is reserved and cannot be assigned. Press another key or Esc.`;
-              }
-              return;
-            }
-            const cur = this.currentSettings();
-            const result = rebindAction(cur.keybindings, act, normalized);
-            if (!result) {
-              if (statusEl) statusEl.textContent = 'That key cannot be bound. Press another key or Esc.';
-              return;
-            }
-            const updated = commitSettings({ ...cur, keybindings: result.keybindings });
+      const captureKey = (
+        btn: HTMLButtonElement,
+        label: string,
+        assign: (key: string) => { message: string; retry?: boolean },
+        canClear = false
+      ) => {
+        stopCapture();
+        const status = btn.closest('.keybind-section')?.querySelector<HTMLElement>('.keybind-status');
+        const report = (message: string) => {
+          if (status) status.textContent = message;
+        };
+        this.capturingKeybind = true;
+        btn.classList.add('capturing');
+        report(`Press a new key for ${label} (${canClear ? 'Backspace to clear, ' : ''}Esc to cancel)…`);
+        const onKey = (event: KeyboardEvent) => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (event.repeat) return;
+          if (event.key === 'Escape') {
             stopCapture();
-            syncKeybindButtons(updated);
-            if (statusEl) {
-              statusEl.textContent = result.swappedWith
-                ? `Bound ${REBINDABLE_ACTION_LABELS[act]} to ${formatKeybinding(normalized)} (swapped with ${REBINDABLE_ACTION_LABELS[result.swappedWith]}).`
-                : `Bound ${REBINDABLE_ACTION_LABELS[act]} to ${formatKeybinding(normalized)}.`;
+            report('Keybinding unchanged.');
+            return;
+          }
+          const clear = canClear && (event.key === 'Backspace' || event.key === 'Delete');
+          const key = clear ? '' : normalizeBindingKey(event.key, event.code);
+          const hasModifier = event.altKey || event.ctrlKey || event.metaKey || event.shiftKey;
+          if (key === null || (canClear && hasModifier)) {
+            report(`Key "${event.key}" cannot be assigned. Press another key or Esc.`);
+            return;
+          }
+          const result = assign(key);
+          report(result.message);
+          if (!result.retry) stopCapture();
+        };
+        window.addEventListener('keydown', onKey, { capture: true });
+        this.keybindCleanup = () => window.removeEventListener('keydown', onKey, { capture: true });
+      };
+      const occupied = (key: string) => ({
+        message: `${formatKeybinding(key)} is already bound. Press another key or Esc.`,
+        retry: true,
+      });
+      backdrop.querySelectorAll<HTMLButtonElement>('[data-rebind]').forEach((btn) => {
+        const act = REBINDABLE_ACTIONS.find((action) => action === btn.dataset.rebind);
+        if (!act) return;
+        btn.addEventListener('click', () =>
+          captureKey(btn, REBINDABLE_ACTION_LABELS[act], (key) => {
+            const cur = this.currentSettings();
+            if (cur.dedicatedCastKeys.some((binding) => binding.key === key)) return occupied(key);
+            const bindings = champion ? this.controlsSettings(cur).keybindings : cur.keybindings;
+            const result = rebindAction(bindings, act, key);
+            if (!result) {
+              return { message: 'That key cannot be bound. Press another key or Esc.', retry: true };
             }
-          };
-          window.addEventListener('keydown', onKey, { capture: true });
-          this.keybindCleanup = () => window.removeEventListener('keydown', onKey, { capture: true });
+            let updated: PlayerSettings;
+            if (champion) {
+              const profile = profileFor(cur, champion);
+              const keybindings = { ...profile.keybindings, [act]: key };
+              if (result.swappedWith)
+                keybindings[result.swappedWith] = result.keybindings[result.swappedWith];
+              updated = this.controlsSettings(commitProfile(champion, { ...profile, keybindings }));
+            } else {
+              updated = commitSettings({ ...cur, keybindings: result.keybindings });
+            }
+            syncKeybindButtons(updated);
+            const swap = result.swappedWith
+              ? ` (swapped with ${REBINDABLE_ACTION_LABELS[result.swappedWith]})`
+              : '';
+            return { message: `Bound ${REBINDABLE_ACTION_LABELS[act]} to ${formatKeybinding(key)}${swap}.` };
+          })
+        );
+      });
+      backdrop.querySelectorAll<HTMLDetailsElement>('.dedicated-cast-keys').forEach((section) => {
+        section.addEventListener('toggle', () => {
+          if (!section.open && section.querySelector('.capturing')) stopCapture();
         });
+      });
+      backdrop.querySelectorAll<HTMLButtonElement>('[data-cast-key-slot]').forEach((btn) => {
+        const slot = DEDICATED_CAST_SLOTS.find((candidate) => candidate === btn.dataset.castKeySlot);
+        const mode = CAST_MODES.find((candidate) => candidate === btn.dataset.castKeyMode);
+        if (!slot || !mode) return;
+        const label = btn.getAttribute('aria-label')?.slice('Bind '.length) ?? REBINDABLE_ACTION_LABELS[slot];
+        btn.addEventListener('click', () =>
+          captureKey(
+            btn,
+            label,
+            (key) => {
+              const cur = this.currentSettings();
+              const dedicatedCastKeys = cur.dedicatedCastKeys.filter(
+                (binding) => binding.slot !== slot || binding.mode !== mode
+              );
+              if (
+                key &&
+                (primaryBindingOwnsKey(key, cur) || dedicatedCastKeys.some((binding) => binding.key === key))
+              )
+                return occupied(key);
+              if (key) dedicatedCastKeys.push({ slot, mode, key });
+              commitSettings({ ...cur, dedicatedCastKeys });
+              const kbd = btn.querySelector('kbd');
+              if (kbd) kbd.textContent = key ? formatKeybinding(key) : 'Unbound';
+              return { message: key ? `Bound ${label} to ${formatKeybinding(key)}.` : `Cleared ${label}.` };
+            },
+            true
+          )
+        );
       });
     }
     if (which === 'reference-audit') {
@@ -2201,6 +2834,11 @@ export class Hud {
       y: ((clientY - bounds.top) / bounds.height - 0.5) * this.world.battlefield.half * 2,
     };
   }
+  minimapMovementPoint(clientX: number, clientY: number): { x: number; y: number } | null {
+    if (this.replaying || this.paused || this.modal || !this.currentSettings().allowMinimapMovement)
+      return null;
+    return this.minimapPoint(clientX, clientY);
+  }
   closeModal(): void {
     if (
       this.replacingMatch ||
@@ -2213,7 +2851,7 @@ export class Hud {
     this.offlineCleanup = null;
     this.keybindCleanup?.();
     this.keybindCleanup = null;
-    this.capturingKeybind = null;
+    this.capturingKeybind = false;
     this.modal = null;
     this.importError = '';
     this.root.querySelector<HTMLElement>('#modal')!.hidden = true;
@@ -2332,7 +2970,11 @@ export class Hud {
     const message = parts.join(' · ');
     if (panel.textContent !== message) panel.textContent = message;
   }
+  showAdvancedStats(show: boolean): void {
+    this.root.querySelector<HTMLElement>('.advanced-player-stats')!.hidden = !show;
+  }
   scoreboard(show: boolean): void {
+    this.scoreboardOpen = show;
     let panel = this.root.querySelector<HTMLDivElement>('.scoreboard');
     if (!panel) {
       panel = document.createElement('div');
@@ -2502,6 +3144,10 @@ export class Hud {
       p = w.player,
       h = w.hero;
     const trinket = this.root.querySelector<HTMLButtonElement>('#trinket')!;
+    const settings = this.controlsSettings();
+    const trinketKey = formatKeybinding(settings.keybindings.trinket);
+    const instantTrinketInput = `Press ${trinketKey}${settings.disableHudSpellClick ? '' : ' or click'}`;
+    const trinketCastMode = pointCastMode(settings, 'trinket');
     const holdingHeraldEye = hasHeraldEmpoweredRecall(w, p);
     const kind = p.trinket.kind,
       definition = TRINKETS[kind];
@@ -2537,9 +3183,9 @@ export class Hud {
       trinket.classList.add('active');
       trinket.setAttribute(
         'aria-label',
-        `Eye of the Herald (4): Summon Rift Herald (${eyeLeft}s remaining)`
+        `Eye of the Herald (${trinketKey}): Summon Rift Herald (${eyeLeft}s remaining)`
       );
-      trinket.title = `Eye of the Herald (4) · ${eyeLeft}s remaining. Press 4 or click to summon a lane-charging Rift Herald siege mercenary, or attack a turret directly for Herald Siege Charge.`;
+      trinket.title = `Eye of the Herald (${trinketKey}) · ${eyeLeft}s remaining. ${instantTrinketInput} to summon a lane-charging Rift Herald siege mercenary, or attack a turret directly for Herald Siege Charge.`;
     } else {
       delete trinket.dataset.heraldEye;
       trinket.querySelector('.trinket-charges')!.textContent = String(charges);
@@ -2558,10 +3204,10 @@ export class Hud {
       );
       trinket.title =
         kind === 'ward'
-          ? `Stealth Ward (4) · ${charges}/${WARD_SOURCE.maxCharges} charges · ${placed}/${maxPlaced} placed. Hold 4 and release over the battlefield, or click and choose a location. Grants ${WARD_SOURCE.sightRadius} sight; up to ${maxPlaced} wards. Next charge: ${Math.ceil(recharge / 60)}s.`
+          ? `Stealth Ward (${trinketKey}) · ${charges}/${WARD_SOURCE.maxCharges} charges · ${placed}/${maxPlaced} placed. ${pointCastInstruction(trinketKey, trinketCastMode, 'a location on the battlefield')} Grants ${WARD_SOURCE.sightRadius} sight; up to ${maxPlaced} wards. Next charge: ${Math.ceil(recharge / 60)}s.`
           : kind === 'farsight'
-            ? `Farsight Alteration (4) · ${charges}/1 charge. Hold 4 and release over the battlefield or minimap up to ${FARSIGHT_POLICY.range} units away to reveal the target area and leave an untargetable visible Farsight Ward (${FARSIGHT_POLICY.sightRadius} sight). Next charge: ${Math.ceil(recharge / 60)}s.`
-            : `Oracle Lens (4) · ${charges}/${ORACLE_SOURCE.maxCharges} charges. Press 4 or click to scan for ${ORACLE_SOURCE.durationSeconds}s. Reveals and disables enemy wards; warns of hidden champions without granting sight. ${scanLeft > 0 ? `Scan active: ${Math.ceil(scanLeft / 60)}s. ` : ''}Next charge: ${Math.ceil(recharge / 60)}s.`;
+            ? `Farsight Alteration (${trinketKey}) · ${charges}/1 charge. ${pointCastInstruction(trinketKey, trinketCastMode, 'a location on the battlefield or minimap')} Reveals the target area up to ${FARSIGHT_POLICY.range} units away and leaves an untargetable visible Farsight Ward (${FARSIGHT_POLICY.sightRadius} sight). Next charge: ${Math.ceil(recharge / 60)}s.`
+            : `Oracle Lens (${trinketKey}) · ${charges}/${ORACLE_SOURCE.maxCharges} charges. ${instantTrinketInput} to scan for ${ORACLE_SOURCE.durationSeconds}s. Reveals and disables enemy wards; warns of hidden champions without granting sight. ${scanLeft > 0 ? `Scan active: ${Math.ceil(scanLeft / 60)}s. ` : ''}Next charge: ${Math.ceil(recharge / 60)}s.`;
     }
     // Seek the announcement with match time so loading, pause and time jumps
     // cannot advance or replay its presentation independently of the simulation.
@@ -2699,6 +3345,15 @@ export class Hud {
     text('ap', Math.round(w.abilityPower()));
     text('ms', Math.round(statPrecision(w.movementSpeed(h))));
     text('as', ((60 / h.attackPeriod) * w.attackSpeedMultiplier(h, undefined)).toFixed(2));
+    if (!this.root.querySelector<HTMLElement>('.advanced-player-stats')!.hidden) {
+      const { flat, percent } = itemMagicPen(p);
+      text('player-attack-range', Math.round(w.attackRange(h)));
+      text('player-ability-haste', Number(w.abilityHaste().toFixed(1)));
+      text('player-critical-chance', `${Math.round(w.criticalChance(h) * 100)}%`);
+      text('player-life-steal', `${Math.round(itemLifesteal(p) * 100)}%`);
+      text('player-lethality', itemLethality(p));
+      text('player-magic-pen', `${flat} / ${Math.round(percent * 100)}%`);
+    }
     const champions = w.units.filter((u) => u.kind === 'champion');
     for (const team of ['blue', 'red'] as const)
       text(
@@ -2731,6 +3386,7 @@ export class Hud {
       essence.setAttribute('aria-label', `Essence Theft, ${stacks} of 9 kills`);
       essence.title = ahriPassiveDescription(p.level, w.abilityPower());
     }
+    const cooldownDisplay = this.currentSettings().abilityCooldownDisplay;
     this.root.querySelectorAll<HTMLButtonElement>('[data-ability]').forEach((button) => {
       const a = button.dataset.ability as Ability,
         spinning = this.isGarenRecast(a),
@@ -2742,25 +3398,50 @@ export class Hud {
             !!ahriRush &&
             ahriRush.remainingCasts > 0 &&
             w.abilityCooldownTicks(a) === 0),
-        cd = spinning ? lock / TICK_RATE : recast ? 0 : w.abilityCooldownTicks(a) / TICK_RATE;
-      button.querySelector('.cooldown-text')!.textContent = recast
-        ? 'RECAST'
-        : cd > 0
-          ? String(Math.ceil(cd))
-          : '';
+        remainingTicks = spinning ? lock : recast ? 0 : w.abilityCooldownTicks(a),
+        cd = remainingTicks / TICK_RATE;
+      const cooldown = button.querySelector('.cooldown-text')!;
+      const label = recast ? 'RECAST' : abilityCooldownText(cd, cooldownDisplay);
+      if (cooldown.textContent !== label) cooldown.textContent = label;
       button.classList.toggle('recasting', recast);
-      button.classList.toggle('cooling', cd > 0);
-      const resources = recast ? { mana: 0 } : w.abilityResources(a);
-      if (w.summonerSpell(a) === 'smite') {
+      button.classList.toggle('cooling', remainingTicks > 0);
+      const { mana, cooldownSeconds } = recast
+        ? { mana: 0, cooldownSeconds: 0 }
+        : w.abilityResources(a);
+      const smite = w.summonerSpell(a) === 'smite';
+      if (remainingTicks > 0) {
+        let duration = Math.ceil(cooldownSeconds * TICK_RATE);
+        if (spinning) duration = GAREN_E_RECAST_TICKS;
+        else if (smite && p.smite) {
+          duration =
+            (p.smite.charges === 0 && (p.smite.rechargeTick ?? 0) > p.cooldowns[a]
+              ? SUMMONER_SMITE.rechargeSeconds
+              : SUMMONER_SMITE.cooldownSeconds) * TICK_RATE;
+        } else if (
+          a === 'e' &&
+          h.champion === 'ashe' &&
+          p.eCharges === 0 &&
+          (p.eRechargeTick ?? 0) > p.cooldowns.e
+        ) {
+          duration = p.eRechargeDurationTicks;
+        } else if (a === 'r' && ahriRush?.remainingCasts === 0) {
+          duration = Math.max(ahriRush.endTick, p.cooldowns.r) - ahriRush.startTick;
+        }
+        button.style.setProperty(
+          '--cooldown-elapsed',
+          `${(1 - remainingTicks / Math.max(remainingTicks, duration)) * 100}%`
+        );
+      } else {
+        button.style.removeProperty('--cooldown-elapsed');
+      }
+      if (smite) {
         const spec = w.abilitySpec(a),
           img = button.querySelector('img')!,
           src = `assets/icons/${spec.icon}.png`;
         if (img.getAttribute('src') !== src) img.setAttribute('src', src);
       }
-      button.querySelector('.ability-cost')!.textContent = resources.mana
-        ? String(resources.mana)
-        : '';
-      button.classList.toggle('insufficient', !w.abilityRank(a) || h.mana < resources.mana);
+      button.querySelector('.ability-cost')!.textContent = mana ? String(mana) : '';
+      button.classList.toggle('insufficient', !w.abilityRank(a) || h.mana < mana);
       button.classList.toggle(
         'empowered',
         recast ||
@@ -2794,7 +3475,7 @@ export class Hud {
               : 'End Judgment'
             : 'Judgment'
         );
-      if (w.summonerSpell(a) === 'smite' && p.smite) {
+      if (smite && p.smite) {
         const remaining = Math.max(0, (p.smite.rechargeTick ?? w.tick) - w.tick) / TICK_RATE;
         button.querySelector('.ability-charges')!.textContent = String(p.smite.charges);
         const recharge = button.querySelector<HTMLElement>('.ability-recharge')!;
@@ -2834,10 +3515,24 @@ export class Hud {
         );
       }
     });
+    const recommended =
+      settings.showSpellRecommendation && !this.replaying && p.skillPoints && w.battlefield.id === 'rift'
+        ? recommendedSpellUpgrade(
+            h.champion,
+            p.spellRanks.q + p.spellRanks.w + p.spellRanks.e + p.spellRanks.r,
+            (spell) => w.spellLearningError(spell) === null
+          )
+        : undefined;
     this.root.querySelectorAll<HTMLButtonElement>('[data-learn]').forEach((button) => {
       const ability = button.dataset.learn as 'q' | 'w' | 'e' | 'r';
       button.hidden = w.spellLearningError(ability) !== null;
       button.title = `Upgrade ${ability.toUpperCase()} (Ctrl+${ability.toUpperCase()}) · ${p.skillPoints} skill points`;
+      const suggested = !button.hidden && ability === recommended;
+      if (suggested !== button.hasAttribute('data-recommended')) {
+        button.toggleAttribute('data-recommended', suggested);
+        if (suggested) button.setAttribute('aria-description', 'Recommended upgrade');
+        else button.removeAttribute('aria-description');
+      }
       button
         .parentElement!.querySelectorAll('.spell-ranks i')
         .forEach((pip, index) => pip.classList.toggle('learned', index < p.spellRanks[ability]));
@@ -2921,16 +3616,7 @@ export class Hud {
     const invKey = `${maxSlots}::${p.inventory.join(',')}::${activeCdSignature}`;
     if (this.lastInventory !== invKey) {
       this.lastInventory = invKey;
-    const kb = this.currentSettings().keybindings;
-    const slotKeys = [
-      formatKeybinding(kb.item0),
-      formatKeybinding(kb.item1),
-      formatKeybinding(kb.item2),
-      formatKeybinding(kb.item3),
-      formatKeybinding(kb.item4),
-      formatKeybinding(kb.item5),
-      '8',
-    ];
+    const slotKeys = [...ITEM_HOTKEY_SLOTS.map((slot) => formatKeybinding(settings.keybindings[slot])), BONUS_ITEM_KEY];
     this.root.querySelector('#inventory')!.innerHTML = Array.from(
         { length: maxSlots },
         (_, i) => {
@@ -2940,8 +3626,11 @@ export class Hud {
           const cdReady = item ? (p.itemState?.activeCooldowns[item.id] ?? 0) : 0;
           const cdSec = cdReady > w.tick ? Math.ceil((cdReady - w.tick) / TICK_RATE) : 0;
           const activeReady = !!exp?.active && cdSec === 0;
+          const activeHint = exp?.active?.targetedPoint
+            ? ` · ${pointCastInstruction(slotKeys[i], pointCastMode(settings, ITEM_CAST_SLOTS[i]), 'a location on the battlefield')}`
+            : exp?.active ? ` · Press ${slotKeys[i]} to activate ${exp.active.name}` : '';
           const title = item
-            ? `${item.name}${stacks > 1 ? ` ×${stacks}` : ''}${exp?.active ? ` · Press ${slotKeys[i]} to activate ${exp.active.name}` : ''} · Drag to move`
+            ? `${item.name}${stacks > 1 ? ` ×${stacks}` : ''}${activeHint} · Drag to move`
             : 'Empty item slot';
           return `<div class="item-slot${activeReady ? ' active-ready' : ''}" data-inventory-slot="${i}" draggable="${!!item}" title="${title}">${item ? `<img draggable="false" src="assets/icons/${item.icon}.png" alt="${item.name}">` : ''}${stacks > 1 ? `<b class="item-stack">×${stacks}</b>` : ''}${cdSec > 0 ? `<time class="item-cooldown">${cdSec}</time>` : ''}<span>${slotKeys[i]}</span></div>`;
         }
@@ -2957,10 +3646,14 @@ export class Hud {
     text('fps', fps === null ? '— FPS' : `${Math.round(fps)} FPS`);
     if (performance.now() > this.toastUntil)
       this.root.querySelector('#toast')!.classList.remove('visible');
+    let playerHit = false;
     for (const event of w.events)
       if (event.id > this.lastEventId) {
         this.lastEventId = event.id;
         if (!w.eventVisible(event)) continue;
+        if (event.type === 'damage' && event.unit === p.id && (event.value ?? 0) > 0) {
+          playerHit = true;
+        }
         if (event.type === 'message' && isPlayerFeedback(event, p.id)) this.toast(event.text ?? '');
         if (['damage', 'gold', 'heal', 'level'].includes(event.type)) {
           const screen = this.view.screenPoint(event, 1.6);
@@ -2984,13 +3677,37 @@ export class Hud {
           }
         }
       }
+    const immobilized = this.isPlayerImmobilized();
+    const lostControl = immobilized && !this.playerImmobilized;
+    this.playerImmobilized = immobilized;
+    const flash = lostControl && settings.screenFlashOnLossOfControl
+      ? 'loss-of-control'
+      : playerHit && settings.screenFlashOnDamage
+        ? 'damage'
+        : null;
+    if (
+      flash &&
+      !this.paused &&
+      !this.replaying &&
+      !settings.reducedMotion &&
+      !this.screenFlashReducedMotion.matches &&
+      this.screenFlash.getAnimations().length === 0
+    ) {
+      // Share a single fade so simultaneous or repeated effects cannot stack.
+      this.screenFlash.dataset.kind = flash;
+      this.screenFlash.animate([{ opacity: 1 }, { opacity: 0 }], {
+        duration: 420,
+        easing: 'ease-out',
+      });
+    }
     this.drawMinimap();
   }
   private drawMinimap(): void {
     const ctx = this.mini.getContext('2d')!,
       n = this.mini.width,
       w = this.world,
-      palette = MINIMAP_PALETTES[this.currentSettings().colorVision] ?? MINIMAP_PALETTES.default;
+      settings = this.currentSettings(),
+      palette = MINIMAP_PALETTES[settings.colorVision] ?? MINIMAP_PALETTES.default;
     ctx.drawImage(this.view.mapTexture.image as HTMLCanvasElement, 0, 0, n, n);
     ctx.fillStyle = 'rgba(4,16,18,.38)';
     ctx.fillRect(0, 0, n, n);
@@ -2999,6 +3716,11 @@ export class Hud {
       x: (p.x / (this.world.battlefield.half * 2) + 0.5) * n,
       y: (p.y / (this.world.battlefield.half * 2) + 0.5) * n,
     });
+    if (settings.showNeutralCamps)
+      drawMinimapCampMarkers(
+        ctx, minimapCampMarkers(w), xy, settings.enableAllCampTimers || this.scoreboardOpen,
+        palette.neutral, palette.player
+      );
     for (const shrine of w.scuttlers?.shrines ?? []) {
       const point = shrinePoint(shrine.river, w.battlefield);
       if (shrine.endTick <= w.tick || !w.pointVisible(point)) continue;

@@ -10,6 +10,33 @@ import { alphaTarget } from '../simulation/masteryi-alpha-strike';
 import { MASTER_YI_Q } from '../content/masteryi-q';
 import { DARIUS_KIT, VI_KIT } from '../content/milestone6-champions';
 import { isOriginalChampion, ORIGINAL_LINEUP } from '../content/original-lineup';
+import {
+  formatKeyLabel,
+  spellCastMode,
+  type CastMode,
+  type PlayerSettings,
+  type CastKey,
+} from '../storage/player-settings';
+
+export function fixedSpellCastMode(world: World, ability: Ability): 'quick' | undefined {
+  return (world.hero.champion === 'ahri' && ability === 'r') ||
+    world.summonerSpell(ability) === 'flash'
+    ? 'quick'
+    : undefined;
+}
+
+export function effectiveSpellCastMode(
+  world: World,
+  ability: Ability,
+  settings?: PlayerSettings,
+  explicitMode?: CastMode
+): CastMode {
+  return (
+    fixedSpellCastMode(world, ability) ??
+    explicitMode ??
+    (settings ? spellCastMode(settings, ability) : 'quick-indicator')
+  );
+}
 
 /** Input policy follows the current caster, including Lux's point-free E recast. */
 export function instantSpell(world: World, ability: Ability): boolean {
@@ -67,12 +94,23 @@ export function spellTarget(
     return enemyChampionTargetInRange(world, target, VI_KIT.r.range);
   return garenRTarget(world, target);
 }
-export function targetInstruction(world: World, ability: Ability): string {
-  return world.summonerSpell(ability) === 'smite'
-    ? `Hold ${ability.toUpperCase()}, point at a large or medium monster or enemy lane minion${world.companions.some((p) => p.ownerId === world.player.id && p.fed >= 15) ? ' or champion' : ''} within 500 range, then release`
-    : world.hero.champion === 'masteryi' && ability === 'q'
-      ? 'Hold Q, point at a visible enemy within 600 range, then release'
-      : 'Hold R, point at an enemy champion in range, then release';
+export function targetInstruction(
+  world: World,
+  ability: Ability,
+  settings?: PlayerSettings,
+  binding?: Pick<CastKey, 'key' | 'mode'>
+): string {
+  const key = formatKeyLabel(binding?.key ?? settings?.keybindings[ability] ?? ability);
+  const target =
+    world.summonerSpell(ability) === 'smite'
+      ? `a large or medium monster or enemy lane minion${world.companions.some((p) => p.ownerId === world.player.id && p.fed >= 15) ? ' or champion' : ''} within 500 range`
+      : world.hero.champion === 'masteryi' && ability === 'q'
+        ? 'a visible enemy within 600 range'
+        : 'an enemy champion in range';
+  const mode = effectiveSpellCastMode(world, ability, settings, binding?.mode);
+  if (mode === 'quick') return `Point at ${target}, then press ${key} to cast.`;
+  if (mode === 'normal') return `Press ${key}, then click ${target} to cast.`;
+  return `Hold ${key}, point at ${target}, then release`;
 }
 
 function enemyChampionTargetInRange(

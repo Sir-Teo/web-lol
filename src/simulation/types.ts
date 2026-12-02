@@ -85,6 +85,7 @@ export interface JungleCampState {
   cleanupTicks: (number | null)[];
   splitWaves: JungleSplitWave[];
   nextSpawnTick: number | null;
+  knownRespawnTicks: Record<Team, number | null>;
 }
 export type Unit = UnitBase &
   (

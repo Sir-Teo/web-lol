@@ -9,6 +9,7 @@ import {
   rRenderGameplayProjection,
 } from './helpers/ahri-r-render-gameplay';
 import reference from '../docs/reference/ahri/r-render-gameplay-reference.json';
+import { withFlashFacing } from './helpers/flash-facing-archive';
 const sha = (raw: string | Buffer) => createHash('sha256').update(raw).digest('hex');
 /** Compare the unchanged archived twelve-second source-pose window. Only the
  * newly retained older source poses are omitted; every other saved field and
@@ -84,7 +85,9 @@ for (const scenario of R_VISUAL_GAMEPLAY_CASES)
     'R renderer preserves archived state with its original source-pose window: ' + scenario,
     () => {
       const samples = rRenderGameplaySamples(World, PRACTICE_FIXTURE, scenario);
-      const expected = reference.cases.find((row) => row.scenario === scenario)!.samples;
+      const expected = withFlashFacing(
+        reference.cases.find((row) => row.scenario === scenario)!.samples
+      );
       expect(
         samples.map(({ tick, state }) => ({ tick, sha256: sha(archivedSourceWindow(state)) }))
       ).toEqual(expected);

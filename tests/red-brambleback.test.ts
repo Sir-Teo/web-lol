@@ -192,6 +192,7 @@ test('Red camps respawn independently after corpse-free saves, preserving the ot
     nextSpawnTick: deadline,
     cleanupTicks: [null],
     splitWaves: [],
+    knownRespawnTicks: { blue: null, red: null },
   });
   expect(w.jungleCamps.filter((c) => c.id.endsWith('blue'))).toEqual(blue);
   w.step(400);

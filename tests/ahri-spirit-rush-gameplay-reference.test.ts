@@ -8,6 +8,7 @@ import {
   SPIRIT_RUSH_GAMEPLAY_CASES,
   spiritRushGameplaySamples,
 } from './helpers/ahri-spirit-rush-gameplay';
+import { withFlashFacing } from './helpers/flash-facing-archive';
 
 // Exclude only presentation fields introduced after this frozen checkpoint.
 // Its helper, producer and expected hashes remain unchanged; every field that
@@ -49,6 +50,6 @@ test('Spirit Rush audio work preserves 210 complete archived gameplay projection
       tick,
       sha256: createHash('sha256').update(state).digest('hex'),
     }));
-    expect(actual, scenario).toEqual(expected.samples);
+    expect(actual, scenario).toEqual(withFlashFacing(expected.samples));
   }
 });

@@ -11,6 +11,11 @@ import {
   GROMP_RESPAWN_TICKS,
 } from '../src/content/rift-gromp-camps';
 import { GROMP_POLICY, GROMP_SPAWN_LEADUP_TICKS } from '../src/content/gromp';
+import { RIFT_CAMPS } from '../src/content/rift-camps';
+import { TICK_RATE } from '../src/content/rules';
+import { minimapCampMarkers } from '../src/ui/minimap-camp-timers';
+import { equipSummoners } from '../src/simulation/smite';
+import { MatchReplayPlayer, MatchReplayRecorder } from '../src/replay/match-replay';
 
 const bytes = readFileSync('public/assets/maps/rift-nav.bin');
 const rift = createRift(
@@ -106,6 +111,122 @@ test('a clear schedules only its own camp from the death tick, surviving corpse 
   });
   expect(other.unitIds[0]).toBe(untouched);
   expect(restored.snapshot()).toBe(world.snapshot());
+});
+
+test.each([
+  ['chaos-gromp', 10],
+  ['chaos-blue', 60],
+] as const)('minimap learns an unseen %s respawn only from late team sight', (id, seconds) => {
+  const world = match();
+  const def = RIFT_CAMPS.find((entry) => entry.id === id)!;
+  const camp = world.jungleCamps.find((entry) => entry.id === id)!;
+  const marker = (w = world) =>
+    minimapCampMarkers(w).find(({ point }) => point === def.point)?.seconds;
+  const away = { x: world.hero.x, y: world.hero.y };
+  expect(marker()).toBe(Math.ceil(def.firstReadyTick / TICK_RATE));
+
+  world.tick = def.firstReadyTick - 1;
+  world.step();
+  const monster = world.unit(camp.unitIds[0]!)!;
+  expect(world.pointVisible(def.point)).toBe(false);
+  world.damage(monster, monster, monster.hp, 'true', 'cleanup');
+  const respawn = camp.nextSpawnTick!;
+  expect(respawn).toBeGreaterThan(world.tick);
+  expect(marker()).toBeNull();
+
+  world.tick = respawn - seconds * TICK_RATE - 2;
+  Object.assign(world.hero, def.point);
+  expect(world.pointVisible(def.point)).toBe(true);
+  world.step();
+  expect(marker()).toBeNull();
+  world.step();
+  expect(world.tick).toBe(respawn - seconds * TICK_RATE);
+  expect(marker()).toBe(seconds);
+  Object.assign(world.hero, away);
+  world.step(TICK_RATE);
+  expect(marker()).toBe(seconds - 1);
+  expect(marker(World.fromSnapshot(world.snapshot(), rift))).toBe(seconds - 1);
+
+  world.tick = respawn - 2;
+  world.step();
+  expect(camp.nextSpawnTick).toBeNull();
+  expect(marker()).toBe(1);
+  expect(marker(World.fromSnapshot(world.snapshot(), rift))).toBe(1);
+  world.step();
+  expect(marker()).toBeNull();
+  expect(camp.knownRespawnTicks).toEqual({ blue: null, red: null });
+});
+
+test('only the team witnessing the final kill learns immediately, independent of the killer', () => {
+  const world = spawned();
+  const camp = world.jungleCamps.find((entry) => entry.id === 'chaos-gromp')!;
+  const gromp = world.unit(camp.unitIds[0]!)!;
+  const enemy = world.units.find((unit) => unit.kind === 'champion' && unit.team === 'red')!;
+  Object.assign(enemy, gromp.monster!.home);
+  expect(world.visible(gromp, 'blue')).toBe(false);
+  expect(world.visible(gromp, 'red')).toBe(true);
+
+  world.damage(world.hero, gromp, 99999, 'true');
+  const respawn = world.tick + GROMP_RESPAWN_TICKS;
+  expect(camp.knownRespawnTicks).toEqual({ blue: null, red: respawn });
+  Object.assign(enemy, rift.spawns.red);
+  Object.assign(world.hero, gromp.monster!.home);
+  world.step(GROMP_POLICY.corpseLifetimeTicks + 1);
+  const saved = world.snapshot();
+  const restored = World.fromSnapshot(saved, rift);
+  expect(restored.snapshot()).toBe(saved);
+  expect(restored.jungleCamps.find((entry) => entry.id === camp.id)?.knownRespawnTicks).toEqual({
+    blue: null,
+    red: respawn,
+  });
+
+  const invalid = JSON.parse(saved);
+  invalid.jungleCamps.find((entry: { id: string }) => entry.id === camp.id).knownRespawnTicks.red++;
+  expect(() => World.fromSnapshot(JSON.stringify(invalid), rift)).toThrow(/observed respawn/);
+});
+
+test('schema-191 migration does not grant knowledge from a hidden camp deadline', () => {
+  const world = spawned();
+  const camp = world.jungleCamps[1];
+  const gromp = world.unit(camp.unitIds[0]!)!;
+  world.damage(gromp, gromp, 99999, 'true', 'cleanup');
+  const legacy = JSON.parse(world.snapshot());
+  legacy.version = 191;
+  legacy.ruleset = '985aa6c8936fd1f0e4aeb858c755e87342fb2399d3abda4bc44e72df61f4e7f8';
+  for (const entry of legacy.jungleCamps) delete entry.knownRespawnTicks;
+  const loaded = World.fromSnapshot(JSON.stringify(legacy), rift);
+  expect(loaded.jungleCamps[1]).toMatchObject({
+    nextSpawnTick: camp.nextSpawnTick,
+    knownRespawnTicks: { blue: null, red: null },
+  });
+  legacy.jungleCamps[1].knownRespawnTicks = { blue: camp.nextSpawnTick, red: null };
+  expect(() => World.fromSnapshot(JSON.stringify(legacy), rift)).toThrow(/game version/);
+});
+
+test('a current replay reconstructs witnessed timers when seeking across a clear', async () => {
+  const world = spawned();
+  world.step(10 * TICK_RATE);
+  const camp = world.jungleCamps[0];
+  const gromp = world.unit(camp.unitIds[0]!)!;
+  const point = { x: gromp.x, y: gromp.y };
+  Object.assign(world.hero, point, { previous: { ...point } });
+  gromp.hp = 500;
+  equipSummoners(world.player, { d: 'flash', f: 'smite' }, world.tick);
+  const recorder = new MatchReplayRecorder(world, 1);
+  const start = world.tick;
+  world.enqueue({ type: 'cast', unit: world.hero.id, ability: 'f', targetId: gromp.id, point });
+  recorder.step(3);
+  expect(camp.knownRespawnTicks.blue).toBe(start + 1 + GROMP_RESPAWN_TICKS);
+
+  const player = new MatchReplayPlayer(await recorder.exportLog(), rift, 1);
+  player.seek(world.tick);
+  await player.flushVerifications();
+  expect(player.divergenceError).toBeNull();
+  expect(player.world.snapshot()).toBe(world.snapshot());
+  player.seek(start);
+  expect(player.world.jungleCamps[0].knownRespawnTicks.blue).toBeNull();
+  player.seek(start + 1);
+  expect(player.world.jungleCamps[0].knownRespawnTicks.blue).toBe(camp.nextSpawnTick);
 });
 
 test('retaliation and a leash reset never restart the camp calendar', () => {

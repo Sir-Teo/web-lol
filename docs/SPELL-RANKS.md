@@ -58,3 +58,22 @@ Both-team tests trace an explicitly unlearned bot through every level to 5/5/5/3
 ## Standard initialization verification
 
 Snapshot 31 distinguishes the new standard startup semantics. Full-Rift state rejects impossible point totals, ranks learned before their level gate, and charges on unlearned E. The production subpath smoke now learns E with real Ctrl+E input before casting it. Browser minimap tests likewise learn E/R before testing trajectory, with XP awarded for the R-level prerequisite. A default-map browser case verifies zero starting ranks, one point, three available basic upgrade controls, unavailable R, the unlearned tooltip and a real learned Hawkshot cast. This establishes spell progression in the current local game, not completion of all match rules or champion-specific exceptions.
+
+## Player upgrade recommendations
+
+The HUD uses the default map-11 `RecSpellRankUpInfo` for each reference champion from the frozen [16.18 character exports](https://raw.communitydragon.org/16.18/game/data/characters/). Each pin below identifies the record and SHA-256 of the entire `<champion>/<champion>.bin.json` export. Ashe reuses the already pinned and generated order above. Duplicate map-11 role rows for Ashe, Lux, and Darius had identical order fields.
+
+| Champion | Record | Export SHA-256 |
+|---|---|---|
+| Ahri | `{00b31aa1}` | `770a7e5b7bdaf1d1de42b7d33a09912a8e56a3244bb0ab2b5d00d94e8b0013a2` |
+| Ashe | `{2ce6586c}` | `d5aecdf76b201b075a8c77c3444abaabab3dc5a5ac0b35dc14aafaefb65d5c5d` |
+| Darius | `{0c1ebfe7}` | `eb2af05fa8886f0829d73889b1bcef5131e86b8acccd9396074b446248444bea` |
+| Ezreal | `{c0fbbbdc}` | `f0c46401f1b4da8805c8c27576e72b835587b779c67027fe9b3d57ff8f872f07` |
+| Garen | `{6c03c94a}` | `c0b9f40064cfde35d2805e37dc3181c5f4a8064dfd4357773c5922b412290bbd` |
+| Leona | `{0690f3ca}` | `92eff387fddbd6188cb00cf879a68205b6f7902e386c3ec851038fbc920174dc` |
+| Lux | `{8b9dd79e}` | `fbc893b4cfc75060f40427f8024a03e5980d93829971cc0fbccecbedc0689b74` |
+| Master Yi | `{c171e9f9}` | `8bbd5b957d668f668ca4f99e1484d7e9e1faa7ffa108f853e6975ef2d22daf06` |
+| Morgana | `{5d0aa868}` | `838b56bfd187c82d5807a62b2868b81404de081c0a15b64af7e293718a71fcaf` |
+| Vi | `{53bfbe9e}` | `bd0b2987a1a271b3dcbce83787fd3e99f936b57d574e2d04e390c67381cc45ef` |
+
+`src/ui/spell-recommendation.ts` translates indices `0–3` to Q/W/E/R. It uses points already spent to index the opening, then uses the recorded priority if the opening is exhausted or its choice is illegal. Every suggestion must pass the same validator as an ordinary upgrade. Ahri and Morgana's default records omit `mDefaultPriority`, so they only receive a suggestion when an authored early choice is legal. The original lineup and read-only replays do not show suggestions. This HUD policy does not alter bot progression, match state or saves; native defaults, handling of banked or out-of-order points, omitted priority defaults, and visual timing are unmeasured.

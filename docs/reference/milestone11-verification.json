@@ -389,13 +389,13 @@
     },
     {
       "file": "tools/qa/verify-milestone11.mjs",
-      "bytes": 15772,
-      "sha256": "d2ad5244927cd1d109c42f22b05578f52cba010ae4b9c87b73d5edcb1f64ae33"
+      "bytes": 16834,
+      "sha256": "434f1c95b0419e6a8952f3261dee64f8cf2639d95f003a9abe2b6b38cfffaf05"
     },
     {
       "file": "tools/qa/verify-milestone11.test.mjs",
-      "bytes": 3967,
-      "sha256": "aa7c810b68485c70ca4abe69fad97c2f3c0aaeeef010b00d191ce50a6f9593d5"
+      "bytes": 5334,
+      "sha256": "478ef66c7b2a5e451fbca7b7197fd64dbabcb6b4412e937db5917c90de5e2b4d"
     },
     {
       "file": "docs/reference/578c93-public-milestone11-hundred-ledger.json",

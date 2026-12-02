@@ -5,6 +5,7 @@ import { World } from '../src/simulation/world';
 import { PRACTICE_FIXTURE } from '../src/content/practice-fixture';
 import reference from '../docs/reference/ahri/q-cast-gameplay-reference.json';
 import { Q_CAST_GAMEPLAY_CASES, qCastGameplaySamples } from './helpers/ahri-q-cast-gameplay';
+import { withFlashFacing } from './helpers/flash-facing-archive';
 test('Q cast visual preparation preserves complete independently archived gameplay projections', () => {
   const hash = (raw: string | Buffer) => createHash('sha256').update(raw).digest('hex');
   expect(hash(readFileSync('tests/helpers/ahri-q-cast-gameplay.ts'))).toBe(
@@ -23,6 +24,8 @@ test('Q cast visual preparation preserves complete independently archived gamepl
         return { tick, sha256: hash(JSON.stringify(previous)) };
       }
     );
-    expect(actual, scenario).toEqual(reference.cases.find((c) => c.scenario === scenario)!.samples);
+    expect(actual, scenario).toEqual(
+      withFlashFacing(reference.cases.find((c) => c.scenario === scenario)!.samples)
+    );
   }
 });

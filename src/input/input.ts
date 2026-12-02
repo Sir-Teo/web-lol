@@ -1,9 +1,11 @@
-import type { Ability, Order } from '../simulation/types';
+import type { Ability, Order, Unit } from '../simulation/types';
+import type { Vec2 } from '../simulation/math';
 import type { World } from '../simulation/world';
 import type { GameView } from '../render/view';
 import type { Hud } from '../ui/hud';
 import { cameraKeyTarget } from './camera-targets';
 import {
+  effectiveSpellCastMode,
   instantSpell,
   minimapSpell,
   targetedSpell,
@@ -14,13 +16,45 @@ import { getExpandedItem } from '../simulation/item-effects';
 import { hasHeraldEmpoweredRecall } from '../simulation/epic-objectives';
 
 import {
+  BONUS_ITEM_KEY,
+  CAMERA_PAN_ACTIONS,
+  ITEM_CAST_SLOTS,
+  ITEM_HOTKEY_SLOTS,
+  SPELL_CAST_SLOTS,
   defaultPlayerSettings,
   matchesActionKey,
+  matchesBindingKey,
+  pointCastMode,
+  settingsForChampion,
+  type CameraPanAction,
+  type CastKey,
+  type CastMode,
   type PlayerSettings,
+  type PointCastSlot,
   type RebindableAction,
 } from '../storage/player-settings';
 
-const EXTRA_CARRY_ITEM_KEY = '8';
+const ATTACK_MOVE_CURSOR_RADIUS = 200;
+const CAMERA_PAN_RAMP_SECONDS = 0.24;
+const CAMERA_DRAG_DEAD_ZONE = 12;
+const CAMERA_DRAG_FULL_SPEED = 96;
+type PointCastTarget =
+  { type: 'ward' } | { type: 'farsight' } | { type: 'use-item'; slot: number; itemId: string };
+type CastTrigger = { key: string; code: string };
+type KeyboardPointCast = { mode: CastMode; trigger: CastTrigger; handoff: boolean };
+type PointAim =
+  | { target: PointCastTarget; mode: 'hud' | 'normal' }
+  | { target: PointCastTarget; mode: 'quick-indicator'; trigger: CastTrigger };
+
+function releasedKey(trigger: CastTrigger, event: KeyboardEvent): boolean {
+  return trigger.code && event.code
+    ? trigger.code === event.code
+    : matchesBindingKey(trigger.key, event.key, event.code);
+}
+
+function cameraPanScale(speed: number): number {
+  return 1 + (speed - 50) * 0.015;
+}
 
 export class GameInput {
   pointer = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
@@ -29,11 +63,15 @@ export class GameInput {
   readOnly = false;
   private readonly abort = new AbortController();
   private cameraKeys: string[] = [];
-  private aiming: Ability | null = null;
-  private normalCastArmed = false;
-  private wardAiming = false;
-  private itemAimingSlot: number | null = null;
+  private readonly cameraPanKeys = new Map<CameraPanAction, CastTrigger>();
+  private cameraPanMotion: { keyboard: boolean; x: number; y: number; elapsed: number } | null =
+    null;
+  private cameraDrag: { pointerId: number; anchor: Vec2; point: Vec2; grab: boolean } | null = null;
+  private aiming: (CastKey<Ability> & CastTrigger) | null = null;
+  private pointAim: PointAim | null = null;
   private attackMove = false;
+  private shiftRangeHeld = false;
+  private advancedStatsKey: CastTrigger | null = null;
   private championsOnly = false;
   private hitCache: { x: number; y: number; overCanvas: boolean } | null = null;
   private heldOrder: {
@@ -51,24 +89,46 @@ export class GameInput {
     unlockAudio: () => void,
     getSettings?: () => PlayerSettings
   ) {
-    this.getSettings = getSettings ?? (() => defaultPlayerSettings(false));
+    this.getSettings = () => {
+      const settings = getSettings?.() ?? defaultPlayerSettings(false);
+      return this.readOnly ? settings : settingsForChampion(settings, this.world.hero.champion);
+    };
     const canvas = view.renderer.domElement;
     const signal = this.abort.signal;
     view.onBeforeAim = () => {
-      if (this.aiming || this.wardAiming || this.itemAimingSlot !== null) {
+      if (this.aiming || this.pointAim) {
         this.updateHover();
         this.refreshAim();
       }
     };
     hud.onInstantCast = () => {
       this.heldOrder = null;
-      if (this.wardAiming || this.itemAimingSlot !== null) this.cancelAim();
+      if (this.pointAim) this.cancelAim();
+    };
+    hud.onMinimapCast = (point) => {
+      if (
+        this.readOnly ||
+        this.pointAim?.mode !== 'normal' ||
+        this.pointAim.target.type !== 'farsight'
+      )
+        return false;
+      this.commitPointCast(this.pointAim.target, point);
+      this.cancelAim();
+      return true;
     };
     window.addEventListener(
       'pointermove',
       (e) => {
         this.pointer = { x: e.clientX, y: e.clientY };
         this.hitCache = { x: e.clientX, y: e.clientY, overCanvas: e.target === canvas };
+        const drag = this.cameraDrag;
+        if (drag?.pointerId === e.pointerId) {
+          if (!(e.buttons & 4) || !this.canDragCamera()) this.cameraDrag = null;
+          else {
+            if (drag.grab) view.dragCamera(drag.point, this.pointer);
+            drag.point = this.pointer;
+          }
+        }
         if (this.heldOrder?.pointerId === e.pointerId) {
           if (!(e.buttons & 2)) this.heldOrder = null;
           else {
@@ -84,6 +144,7 @@ export class GameInput {
       'pointerup',
       (e) => {
         this.hitCache = null;
+        if (this.cameraDrag?.pointerId === e.pointerId) this.cameraDrag = null;
         if (this.heldOrder?.pointerId === e.pointerId && (e.button === 2 || !(e.buttons & 2)))
           this.heldOrder = null;
       },
@@ -93,7 +154,24 @@ export class GameInput {
       'pointercancel',
       (e) => {
         this.hitCache = null;
+        if (this.cameraDrag?.pointerId === e.pointerId) this.cameraDrag = null;
         if (this.heldOrder?.pointerId === e.pointerId) this.heldOrder = null;
+      },
+      { signal }
+    );
+    // Pointerup fires only when the last mouse button in a chord is released.
+    window.addEventListener(
+      'mouseup',
+      (e) => {
+        if (e.button === 1) this.cameraDrag = null;
+      },
+      { signal }
+    );
+    window.addEventListener(
+      'pointerout',
+      (e) => {
+        if (e.relatedTarget === null && this.cameraDrag?.pointerId === e.pointerId)
+          this.cameraDrag = null;
       },
       { signal }
     );
@@ -103,7 +181,7 @@ export class GameInput {
         unlockAudio();
         this.pointer = { x: e.clientX, y: e.clientY };
         this.hitCache = { x: e.clientX, y: e.clientY, overCanvas: e.target === canvas };
-        if (e.button === 2 && hud.minimapPoint(e.clientX, e.clientY)) this.cancelAim();
+        if (e.button === 2 && hud.minimapMovementPoint(e.clientX, e.clientY)) this.cancelAim();
       },
       { signal }
     );
@@ -125,6 +203,7 @@ export class GameInput {
       'resize',
       () => {
         this.hitCache = null;
+        this.cameraDrag = null;
       },
       { signal }
     );
@@ -136,6 +215,15 @@ export class GameInput {
       { signal }
     );
     canvas.addEventListener('contextmenu', (e) => e.preventDefault(), { signal });
+    for (const type of ['mousedown', 'auxclick'] as const) {
+      canvas.addEventListener(
+        type,
+        (e) => {
+          if (e.button === 1) e.preventDefault();
+        },
+        { signal }
+      );
+    }
     canvas.addEventListener(
       'pointermove',
       (e) => {
@@ -163,53 +251,41 @@ export class GameInput {
         if (hud.paused || hud.modal) return;
         canvas.focus({ preventScroll: true });
         this.pointer = { x: e.clientX, y: e.clientY };
-        const target = view.pick(
-            this.world,
-            e.clientX,
-            e.clientY,
-            this.championsOnly && e.button === 2 && !e.shiftKey
-          ),
-          point = view.worldPoint(e.clientX, e.clientY);
-        if (!point) return;
-        if (this.readOnly) {
-          if (e.button === 0) view.selected = target?.id ?? this.world.player.id;
+        if (e.button === 1) {
+          if (e.pointerType === 'mouse' && e.buttons === 4 && this.canDragCamera()) {
+            this.cameraDrag = {
+              pointerId: e.pointerId,
+              anchor: this.pointer,
+              point: this.pointer,
+              grab: this.getSettings().mouseButtonDragScroll,
+            };
+            this.cameraPanMotion = null;
+          }
           return;
         }
-        if (e.button === 0 && this.normalCastArmed && this.aiming) {
+        const point = view.worldPoint(e.clientX, e.clientY);
+        if (!point) return;
+        if (this.readOnly) {
+          if (e.button === 0)
+            view.selected = view.pick(this.world, e.clientX, e.clientY)?.id ?? this.world.player.id;
+          return;
+        }
+        if (e.button === 0 && this.aiming?.mode === 'normal') {
           this.commitAimedCast(this.aiming);
           this.cancelAim();
           return;
         }
-        if (e.button === 0 && this.wardAiming) {
-          this.world.enqueue({
-            type: this.world.player.trinket.kind === 'farsight' ? 'farsight' : 'ward',
-            unit: this.world.player.id,
-            point,
-          });
-          this.cancelAim();
-          return;
-        }
-        if (e.button === 0 && this.itemAimingSlot !== null) {
-          this.world.enqueue({
-            type: 'use-item',
-            unit: this.world.player.id,
-            slot: this.itemAimingSlot,
-            point,
-          });
+        if (e.button === 0 && this.pointAim && this.pointAim.mode !== 'quick-indicator') {
+          this.commitPointCast(this.pointAim.target, point);
           this.cancelAim();
           return;
         }
         if (e.button === 2 || (e.button === 0 && this.attackMove)) {
           const attackMove = e.button === 0 || e.shiftKey;
           this.cancelAim();
-          this.world.enqueue({
-            type: 'order',
-            unit: this.world.player.id,
-            order:
-              target && target.team !== this.world.hero.team
-                ? { type: 'attack', target: target.id }
-                : { type: attackMove ? 'attackMove' : 'move', point },
-          });
+          this.submitPointerOrder(
+            this.pointerOrder(attackMove ? 'attackMove' : 'move', point, this.pointer)
+          );
           if (e.button === 2 && e.isPrimary)
             this.heldOrder = {
               pointerId: e.pointerId,
@@ -218,7 +294,9 @@ export class GameInput {
               attackMove: e.shiftKey,
               elapsed: 0,
             };
-        } else if (e.button === 0) view.selected = target?.id ?? this.world.player.id;
+        } else if (e.button === 0) {
+          view.selected = view.pick(this.world, e.clientX, e.clientY)?.id ?? this.world.player.id;
+        }
       },
       { signal }
     );
@@ -226,7 +304,8 @@ export class GameInput {
       'wheel',
       (e) => {
         e.preventDefault();
-        if (!hud.modal) view.zoom = Math.max(0.7, Math.min(1.35, view.zoom + e.deltaY * 0.0005));
+        if (!hud.modal && this.getSettings().zoomCameraOnWheel)
+          view.zoom = Math.max(0.7, Math.min(1.35, view.zoom + e.deltaY * 0.0005));
       },
       { passive: false, signal }
     );
@@ -244,19 +323,50 @@ export class GameInput {
         const key = e.key.toLowerCase();
         const matchAction = (action: RebindableAction) =>
           matchesActionKey(bindings, action, e.key, e.code);
-        const matchedAbility = (['q', 'w', 'e', 'r', 'd', 'f'] as Ability[]).find((slot) =>
-          matchAction(slot)
-        );
+        const matchedAbility = SPELL_CAST_SLOTS.find((slot) => matchAction(slot));
+        const dedicated =
+          !matchedAbility && !e.shiftKey
+            ? settings.dedicatedCastKeys.find((binding) =>
+                matchesBindingKey(binding.key, e.key, e.code)
+              )
+            : undefined;
         const learnAbility = (['q', 'w', 'e', 'r'] as const).find(
           (slot) => matchAction(slot) || key === slot
         );
         const learnShortcut = e.ctrlKey && !e.altKey && !e.metaKey && !!learnAbility;
-        const selfCastShortcut =
-          settings.selfCastModifier &&
-          e.altKey &&
-          !e.ctrlKey &&
+        if (
+          e.ctrlKey &&
+          !e.altKey &&
           !e.metaKey &&
-          !!matchedAbility;
+          !e.shiftKey &&
+          key === 'f' &&
+          !learnShortcut &&
+          !hud.paused &&
+          !hud.modal &&
+          e.target === canvas
+        ) {
+          e.preventDefault();
+          if (!e.repeat) hud.toggleFpsDisplay();
+          return;
+        }
+        if (
+          e.ctrlKey &&
+          !e.altKey &&
+          !e.metaKey &&
+          !e.shiftKey &&
+          key === 'c' &&
+          !learnShortcut &&
+          !hud.paused &&
+          !hud.modal &&
+          !(e.target instanceof HTMLElement && e.target.isContentEditable) &&
+          document.getSelection()?.isCollapsed !== false
+        ) {
+          e.preventDefault();
+          if (!e.repeat) this.setAdvancedStatsKey({ key, code: e.code });
+          return;
+        }
+        const selfCastShortcut =
+          settings.selfCastModifier && e.altKey && !e.ctrlKey && !e.metaKey && !!matchedAbility;
         if ((e.ctrlKey || e.altKey || e.metaKey) && !learnShortcut && !selfCastShortcut) return;
         const championTargeting = matchAction('targetChampionsOnly');
         if (championTargeting && !hud.paused && !hud.modal) e.preventDefault();
@@ -266,25 +376,33 @@ export class GameInput {
         // Reserve learning and self-cast chords even on repeat; enqueue only on first keydown.
         if ((learnShortcut || selfCastShortcut) && !hud.paused && !hud.modal) e.preventDefault();
         // Autoplay activation belongs to the first real gameplay/HUD gesture.
-        // Printable keys and button Enter/Space qualify; repeats and browser
+        // Printable keys, gameplay arrows and button Enter/Space qualify; repeats and browser
         // modifier shortcuts must not enqueue more context transitions.
         if (
           !e.repeat &&
           !e.ctrlKey &&
           !e.altKey &&
           !e.metaKey &&
-          (key.length === 1 || (key === 'enter' && e.target instanceof HTMLButtonElement))
+          (key.length === 1 ||
+            (e.key.startsWith('Arrow') && !hud.paused && !hud.modal) ||
+            (key === 'enter' && e.target instanceof HTMLButtonElement))
         )
           unlockAudio();
         // HUD controls retain native focus traversal, including focusable buffs.
         if (key === 'tab' && e.target instanceof Node && hud.root.contains(e.target)) return;
         // Let focused HUD buttons keep their native Space activation.
         if (key === ' ' && e.target instanceof HTMLButtonElement) return;
-        if (!hud.modal && ['tab', ' ', 'arrowup', 'arrowdown'].includes(key)) e.preventDefault();
+        const cameraPan = CAMERA_PAN_ACTIONS.find(matchAction);
+        if (cameraPan && !hud.paused && !hud.modal) {
+          e.preventDefault();
+          if (!e.repeat)
+            this.cameraPanKeys.set(cameraPan, { key: bindings[cameraPan], code: e.code });
+          return;
+        }
+        if (!hud.modal && (key === 'tab' || key === ' ')) e.preventDefault();
         if (e.repeat) return;
         if (key === 'escape') {
-          if (this.aiming || this.wardAiming || this.itemAimingSlot !== null || this.attackMove)
-            this.cancelAim();
+          if (this.aiming || this.pointAim || this.attackMove) this.cancelAim();
           else if (hud.modal) hud.closeModal();
           else hud.toggleModal('pause');
           return;
@@ -321,7 +439,8 @@ export class GameInput {
         }
         if (matchAction('cameraLock') && !e.altKey && !e.ctrlKey) hud.toggleCamera();
         if (key === 'shift') {
-          view.rangeVisible = true;
+          this.shiftRangeHeld = true;
+          this.updateAttackRange();
           if (this.heldOrder) this.heldOrder.attackMove = true;
         }
         if (this.readOnly) return;
@@ -335,27 +454,45 @@ export class GameInput {
           });
           return;
         }
-        if (selfCastShortcut && matchedAbility) {
+        const spell = matchedAbility ?? SPELL_CAST_SLOTS.find((slot) => slot === dedicated?.slot);
+        if (selfCastShortcut && spell) {
           e.preventDefault();
           this.heldOrder = null;
+          if (settings.castHeldOnNextInput && spell !== this.aiming?.slot) this.commitHeldCast();
           this.cancelAim();
           const selfTarget =
-            this.world.hero.champion === 'morgana' && matchedAbility === 'e'
+            this.world.hero.champion === 'morgana' && spell === 'e'
               ? { targetId: this.world.hero.id }
               : {};
           this.world.enqueue({
             type: 'cast',
             unit: this.world.player.id,
-            ability: matchedAbility,
+            ability: spell,
             point: { x: this.world.hero.x, y: this.world.hero.y },
             ...selfTarget,
           });
           return;
         }
-        if (matchAction('trinket')) this.beginWardAim();
-        const itemSlot = this.matchedItemSlot(bindings, e.key, e.code);
-        if (itemSlot !== undefined) {
-          this.activateItemSlot(itemSlot);
+        const keyboardPointCast = (slot: PointCastSlot): KeyboardPointCast => {
+          const alternate = dedicated?.slot === slot ? dedicated : undefined;
+          return {
+            mode: alternate?.mode ?? pointCastMode(settings, slot),
+            trigger: {
+              code: e.code,
+              key: alternate?.key ?? (slot === 'item6' ? BONUS_ITEM_KEY : bindings[slot]),
+            },
+            handoff: settings.castHeldOnNextInput,
+          };
+        };
+        if (matchAction('trinket') || dedicated?.slot === 'trinket') {
+          this.activateTrinket(keyboardPointCast('trinket'));
+          return;
+        }
+        const itemSlot =
+          ITEM_HOTKEY_SLOTS.find((slot) => matchAction(slot) || slot === dedicated?.slot) ??
+          (key === BONUS_ITEM_KEY ? 'item6' : undefined);
+        if (itemSlot) {
+          this.activateItemSlot(ITEM_CAST_SLOTS.indexOf(itemSlot), keyboardPointCast(itemSlot));
           return;
         }
         if (matchAction('stop')) {
@@ -369,26 +506,16 @@ export class GameInput {
         }
         if (matchAction('attackMove')) {
           this.heldOrder = null;
+          this.cancelAim();
           if (settings.attackMoveMode === 'quick') {
-            this.cancelAim();
-            const point =
-              this.overCanvas()
-                ? view.worldPoint(this.pointer.x, this.pointer.y)
-                : this.hud.minimapPoint(this.pointer.x, this.pointer.y);
-            if (point) {
-              const target = this.overCanvas() ? this.pick() : undefined;
-              this.world.enqueue({
-                type: 'order',
-                unit: this.world.player.id,
-                order:
-                  target && target.team !== this.world.hero.team
-                    ? { type: 'attack', target: target.id }
-                    : { type: 'attackMove', point },
-              });
-            }
+            const screen = this.overCanvas() ? this.pointer : null;
+            const point = screen
+              ? view.worldPoint(screen.x, screen.y)
+              : hud.minimapMovementPoint(this.pointer.x, this.pointer.y);
+            if (point) this.submitPointerOrder(this.pointerOrder('attackMove', point, screen));
           } else {
             this.attackMove = true;
-            view.rangeVisible = true;
+            this.updateAttackRange();
             canvas.classList.add('aiming');
           }
         }
@@ -396,10 +523,11 @@ export class GameInput {
           this.heldOrder = null;
           this.world.enqueue({ type: 'recall', unit: this.world.player.id });
         }
-        const spell = matchedAbility ?? null;
-        if (spell) this.heldOrder = null;
-        if (spell && (this.wardAiming || this.itemAimingSlot !== null)) this.cancelAim();
-        if (spell && instantSpell(this.world, spell)) {
+        if (!spell) return;
+        this.heldOrder = null;
+        if (settings.castHeldOnNextInput && spell !== this.aiming?.slot) this.commitHeldCast();
+        if (this.pointAim) this.cancelAim();
+        if (instantSpell(this.world, spell)) {
           const point =
             this.world.summonerSpell(spell) === 'heal' &&
             document.elementFromPoint(this.pointer.x, this.pointer.y) === canvas
@@ -411,16 +539,16 @@ export class GameInput {
             ability: spell,
             point: { x: point.x, y: point.y },
           });
-        }
-        if (spell && !instantSpell(this.world, spell)) {
-          if (settings.castMode === 'quick') {
-            this.commitAimedCast(spell);
+        } else {
+          const mode = effectiveSpellCastMode(this.world, spell, settings, dedicated?.mode);
+          const binding = { slot: spell, mode, key: dedicated?.key ?? bindings[spell] };
+          if (mode === 'quick') {
+            this.commitAimedCast(binding);
             this.cancelAim();
           } else {
-            this.aiming = spell;
-            this.normalCastArmed = settings.castMode === 'normal';
+            this.aiming = { ...binding, code: e.code };
             canvas.classList.add('aiming');
-            view.setAim(this.aiming, this.castPoint(this.aiming));
+            view.setAim(spell, this.castPoint(spell));
           }
         }
       },
@@ -429,12 +557,23 @@ export class GameInput {
     window.addEventListener(
       'keyup',
       (e) => {
+        if (this.advancedStatsKey && (!e.ctrlKey || releasedKey(this.advancedStatsKey, e)))
+          this.setAdvancedStatsKey(null);
         if (hud.capturingKeybind) return;
         const settings = this.getSettings();
         const bindings = settings.keybindings;
         const key = e.key.toLowerCase();
         const matchAction = (action: RebindableAction) =>
           matchesActionKey(bindings, action, e.key, e.code);
+        for (const [action, trigger] of this.cameraPanKeys) {
+          if (releasedKey(trigger, e)) {
+            this.cameraPanKeys.delete(action);
+            if (this.cameraPanKeys.size === 0 && this.cameraPanMotion?.keyboard)
+              this.cameraPanMotion = null;
+            e.preventDefault();
+            return;
+          }
+        }
         if (matchAction('targetChampionsOnly') && settings.targetChampionsOnlyMode === 'hold') {
           this.setChampionTargeting(false);
           this.updateHover();
@@ -444,26 +583,9 @@ export class GameInput {
           this.cameraKeys = this.cameraKeys.filter((held) => held !== key);
           this.updateCameraFocus();
         }
-        if (matchAction('trinket') && this.wardAiming) {
-          const point = this.wardPoint();
-          if (!this.readOnly && !hud.paused && !hud.modal && point)
-            this.world.enqueue({
-              type: this.world.player.trinket.kind === 'farsight' ? 'farsight' : 'ward',
-              unit: this.world.player.id,
-              point,
-            });
-          this.cancelAim();
-        }
-        const releaseItemSlot = this.matchedItemSlot(bindings, e.key, e.code);
-        if (releaseItemSlot !== undefined && this.itemAimingSlot === releaseItemSlot) {
-          const point = this.wardPoint();
-          if (!this.readOnly && !hud.paused && !hud.modal && point)
-            this.world.enqueue({
-              type: 'use-item',
-              unit: this.world.player.id,
-              slot: releaseItemSlot,
-              point,
-            });
+        const pointAim = this.pointAim;
+        if (pointAim?.mode === 'quick-indicator' && releasedKey(pointAim.trigger, e)) {
+          if (!this.readOnly && !hud.paused && !hud.modal) this.commitPointCast(pointAim.target);
           this.cancelAim();
         }
         if (key === 'tab') hud.scoreboard(false);
@@ -471,11 +593,15 @@ export class GameInput {
           this.recenterHeld = false;
           this.updateCameraFocus();
         }
-        if (key === 'shift' && !this.attackMove) view.rangeVisible = false;
-        if (key === 'shift' && this.heldOrder) this.heldOrder.attackMove = false;
-        if (this.aiming && !this.normalCastArmed && matchAction(this.aiming)) {
+        if (key === 'shift') {
+          this.shiftRangeHeld = e.shiftKey;
+          this.updateAttackRange();
+          if (this.heldOrder) this.heldOrder.attackMove = e.shiftKey;
+        }
+        const aim = this.aiming;
+        if (aim?.mode === 'quick-indicator' && releasedKey(aim, e)) {
           if (!this.readOnly && !hud.paused && !hud.modal) {
-            this.commitAimedCast(this.aiming);
+            this.commitAimedCast(aim);
           }
           this.cancelAim();
         }
@@ -485,14 +611,14 @@ export class GameInput {
     hud.root.querySelector('#trinket')?.addEventListener(
       'click',
       () => {
-        if (!this.readOnly && !hud.paused && !hud.modal) this.beginWardAim();
+        if (!this.readOnly && hud.canCastFromHud()) this.activateTrinket();
       },
       { signal }
     );
     hud.root.querySelector('#inventory')?.addEventListener(
       'click',
       (e) => {
-        if (this.readOnly || hud.paused || hud.modal) return;
+        if (this.readOnly || !hud.canCastFromHud()) return;
         const slotEl = (e.target as HTMLElement).closest<HTMLElement>('[data-inventory-slot]');
         if (!slotEl) return;
         const slot = Number(slotEl.dataset.inventorySlot);
@@ -511,26 +637,32 @@ export class GameInput {
     this.release();
     this.abort.abort();
   }
-  private activateItemSlot(slot: number): void {
+  private activateItemSlot(slot: number, keyboard?: KeyboardPointCast): void {
     const itemId = this.world.player.inventory[slot];
     if (!itemId) return;
     const expanded = getExpandedItem(itemId);
     if (!expanded?.active) return;
+    const active = this.pointAim?.target;
+    if (keyboard?.handoff && !(active?.type === 'use-item' && active.slot === slot))
+      this.commitHeldCast();
     this.heldOrder = null;
     this.cancelAim();
     if (expanded.active.targetedPoint) {
-      this.itemAimingSlot = slot;
-      this.view.renderer.domElement.classList.add('aiming');
-      this.view.setAim('control-ward', this.wardPoint() ?? this.world.hero);
+      this.beginPointCast({ type: 'use-item', slot, itemId }, keyboard);
       return;
     }
     this.world.enqueue({ type: 'use-item', unit: this.world.player.id, slot });
   }
-  private beginWardAim(): void {
+  private activateTrinket(keyboard?: KeyboardPointCast): void {
+    if (keyboard?.handoff && (!this.pointAim || this.pointAim.target.type === 'use-item'))
+      this.commitHeldCast();
     this.heldOrder = null;
     this.cancelAim();
     if (hasHeraldEmpoweredRecall(this.world, this.world.player)) {
-      const point = this.wardPoint() ?? { x: this.world.hero.x + 120, y: this.world.hero.y };
+      const point = this.pointCastPosition(false) ?? {
+        x: this.world.hero.x + 120,
+        y: this.world.hero.y,
+      };
       this.world.enqueue({
         type: 'summon-herald',
         unit: this.world.player.id,
@@ -542,13 +674,43 @@ export class GameInput {
       this.world.enqueue({ type: 'oracle', unit: this.world.player.id });
       return;
     }
-    this.wardAiming = true;
-    this.view.renderer.domElement.classList.add('aiming');
-    const aimKind = this.world.player.trinket.kind === 'farsight' ? 'farsight' : 'ward';
-    this.view.setAim(aimKind, this.wardPoint() ?? this.world.hero);
+    this.beginPointCast({ type: this.world.player.trinket.kind }, keyboard);
   }
-  private wardPoint(): { x: number; y: number } | null {
-    if (this.wardAiming && this.world.player.trinket.kind === 'farsight') {
+  private beginPointCast(target: PointCastTarget, keyboard?: KeyboardPointCast): void {
+    if (keyboard?.mode === 'quick') {
+      this.commitPointCast(target);
+      return;
+    }
+    this.pointAim =
+      keyboard?.mode === 'quick-indicator'
+        ? { target, mode: keyboard.mode, trigger: keyboard.trigger }
+        : { target, mode: keyboard?.mode ?? 'hud' };
+    this.view.renderer.domElement.classList.add('aiming');
+    this.refreshAim();
+  }
+  private commitHeldCast(): void {
+    if (this.pointAim?.mode === 'quick-indicator') this.commitPointCast(this.pointAim.target);
+    else if (this.aiming?.mode === 'quick-indicator') this.commitAimedCast(this.aiming);
+    else return;
+    this.cancelAim();
+  }
+  private pointTargetCurrent(target: PointCastTarget): boolean {
+    return target.type === 'use-item'
+      ? this.world.player.inventory[target.slot] === target.itemId
+      : this.world.player.trinket.kind === target.type;
+  }
+  private commitPointCast(
+    target: PointCastTarget,
+    point = this.pointCastPosition(target.type === 'farsight')
+  ): void {
+    if (!point || !this.pointTargetCurrent(target)) return;
+    const unit = this.world.player.id;
+    if (target.type === 'use-item')
+      this.world.enqueue({ type: target.type, unit, slot: target.slot, point });
+    else this.world.enqueue({ type: target.type, unit, point });
+  }
+  private pointCastPosition(allowMinimap: boolean): Vec2 | null {
+    if (allowMinimap) {
       const minimap = this.hud.minimapPoint(this.pointer.x, this.pointer.y);
       if (minimap) return minimap;
     }
@@ -557,20 +719,26 @@ export class GameInput {
     return this.view.worldPoint(this.pointer.x, this.pointer.y);
   }
   private refreshAim(): void {
-    if (this.wardAiming) {
-      const aimKind = this.world.player.trinket.kind === 'farsight' ? 'farsight' : 'ward';
-      this.view.setAim(aimKind, this.wardPoint() ?? this.world.hero);
-    } else if (this.itemAimingSlot !== null) {
-      this.view.setAim('control-ward', this.wardPoint() ?? this.world.hero);
-    } else if (this.aiming) this.view.setAim(this.aiming, this.castPoint(this.aiming));
+    if (this.pointAim) {
+      const { type } = this.pointAim.target;
+      this.view.setAim(
+        type === 'use-item' ? 'control-ward' : type,
+        this.pointCastPosition(type === 'farsight') ?? this.world.hero
+      );
+    } else if (this.aiming) this.view.setAim(this.aiming.slot, this.castPoint(this.aiming.slot));
   }
   release(): void {
     this.heldOrder = null;
+    this.cameraDrag = null;
     this.setChampionTargeting(false);
     this.recenterHeld = false;
     this.cameraKeys = [];
+    this.cameraPanKeys.clear();
+    this.cameraPanMotion = null;
     this.view.cameraFocusId = null;
     this.inside = false;
+    this.shiftRangeHeld = false;
+    this.setAdvancedStatsKey(null);
     this.updateHover();
     this.cancelAim();
     this.hud.scoreboard(false);
@@ -589,6 +757,47 @@ export class GameInput {
   }
   private pick() {
     return this.view.pick(this.world, this.pointer.x, this.pointer.y, this.championsOnly);
+  }
+  private pointerOrder(type: 'move' | 'attackMove', point: Vec2, screen: Vec2 | null): Order {
+    const target = screen
+      ? this.view.pick(this.world, screen.x, screen.y, type === 'move' && this.championsOnly)
+      : undefined;
+    if (target && target.team !== this.world.hero.team)
+      return { type: 'attack', target: target.id };
+    if (type === 'attackMove' && screen && this.getSettings().attackMoveOnCursor) {
+      const nearest = this.cursorAttackTarget(point);
+      if (nearest) return { type: 'attack', target: nearest.id };
+    }
+    return { type, point };
+  }
+  private submitPointerOrder(order: Order): void {
+    if (this.world.winner) return;
+    this.world.enqueue({ type: 'order', unit: this.world.player.id, order });
+    if (order.type === 'attack' && this.getSettings().showTargetFrameOnAttack)
+      this.view.selected = order.target;
+  }
+  private cursorAttackTarget(point: Vec2): Unit | undefined {
+    const world = this.world;
+    const hero = world.hero;
+    const reach = world.attackRange(hero);
+    let best: Unit | undefined;
+    let bestDistance = ATTACK_MOVE_CURSOR_RADIUS;
+    for (const candidate of world.units) {
+      if (candidate.team === hero.team) continue;
+      const distance = Math.hypot(candidate.x - point.x, candidate.y - point.y);
+      if (
+        distance > bestDistance ||
+        (distance === bestDistance && best && best.id < candidate.id) ||
+        Math.hypot(candidate.x - hero.x, candidate.y - hero.y) > reach + candidate.radius ||
+        (candidate.kind === 'monster' && candidate.monster.phase === 'returning') ||
+        !world.targetable(candidate) ||
+        !world.visible(candidate, hero.team)
+      )
+        continue;
+      best = candidate;
+      bestDistance = distance;
+    }
+    return best;
   }
   private samePointerOrder(a: Order, b: Order): boolean {
     if (a.type === 'attack' && b.type === 'attack') return a.target === b.target;
@@ -612,16 +821,7 @@ export class GameInput {
     this.view.refreshCamera();
     const point = this.view.worldPoint(held.point.x, held.point.y);
     if (!point) return;
-    const target = this.view.pick(
-      this.world,
-      held.point.x,
-      held.point.y,
-      this.championsOnly && !held.attackMove
-    );
-    const order: Order =
-      target && target.team !== this.world.hero.team
-        ? { type: 'attack', target: target.id }
-        : { type: held.attackMove ? 'attackMove' : 'move', point };
+    const order = this.pointerOrder(held.attackMove ? 'attackMove' : 'move', point, held.point);
     // Only the newest queued order describes the destination we will execute.
     let current = this.world.hero.order;
     for (let i = this.world.commands.length - 1; i >= 0; i--) {
@@ -638,27 +838,16 @@ export class GameInput {
         Math.hypot(point.x - this.world.hero.x, point.y - this.world.hero.y) < 4)
     )
       return;
-    this.world.enqueue({ type: 'order', unit: this.world.player.id, order });
+    this.submitPointerOrder(order);
   }
   private overCanvas(): boolean {
     return (
       document.elementFromPoint(this.pointer.x, this.pointer.y) === this.view.renderer.domElement
     );
   }
-  private matchedItemSlot(
-    bindings: PlayerSettings['keybindings'],
-    key: string,
-    code: string
-  ): number | undefined {
-    const actions: RebindableAction[] = ['item0', 'item1', 'item2', 'item3', 'item4', 'item5'];
-    for (let i = 0; i < actions.length; i++) {
-      if (matchesActionKey(bindings, actions[i], key, code)) return i;
-    }
-    if (key.toLowerCase() === EXTRA_CARRY_ITEM_KEY) return 6;
-    return undefined;
-  }
-  private commitAimedCast(ability: Ability): void {
+  private commitAimedCast(binding: CastKey<Ability>): void {
     if (this.readOnly || this.hud.paused || this.hud.modal) return;
+    const { slot: ability } = binding;
     const point = this.castPoint(ability);
     if (!point) return;
     const hovered = this.overCanvas() ? this.pick() : undefined;
@@ -672,7 +861,7 @@ export class GameInput {
         ? hovered
         : undefined;
     if (targetedSpell(this.world, ability) && !target)
-      this.hud.toast(targetInstruction(this.world, ability));
+      this.hud.toast(targetInstruction(this.world, ability, this.getSettings(), binding));
     else
       this.world.enqueue({
         type: 'cast',
@@ -684,48 +873,119 @@ export class GameInput {
   }
   cancelAim(): void {
     this.aiming = null;
-    this.normalCastArmed = false;
-    this.wardAiming = false;
-    this.itemAimingSlot = null;
+    this.pointAim = null;
     this.attackMove = false;
     this.view.setAim(null, null);
-    this.view.rangeVisible = false;
+    this.updateAttackRange();
     this.view.renderer.domElement.classList.remove('aiming');
+  }
+  private updateAttackRange(): void {
+    this.view.rangeVisible = this.attackMove || this.shiftRangeHeld || this.advancedStatsKey !== null;
+  }
+  private setAdvancedStatsKey(trigger: CastTrigger | null): void {
+    if (!trigger && !this.advancedStatsKey) return;
+    this.advancedStatsKey = trigger;
+    this.hud.showAdvancedStats(trigger !== null);
+    this.updateAttackRange();
   }
   private updateCameraFocus() {
     const target = this.recenterHeld
       ? this.world.hero
       : cameraKeyTarget(this.world, this.cameraKeys.at(-1) ?? '');
     this.view.cameraFocusId = target?.id ?? null;
+    if (target) this.cameraDrag = null;
     return target;
   }
+  private canDragCamera(): boolean {
+    return (
+      !this.hud.paused &&
+      !this.hud.modal &&
+      this.view.canPanCamera &&
+      this.view.cameraFocusId === null
+    );
+  }
+  private panRampScale(keyboard: boolean, x: number, y: number, dt: number): number {
+    let motion = this.cameraPanMotion;
+    if (!motion || motion.keyboard !== keyboard || motion.x !== x || motion.y !== y)
+      motion = this.cameraPanMotion = { keyboard, x, y, elapsed: 0 };
+
+    // Average the ramp and steady speed over the frame, including a frame that crosses the cap.
+    const elapsed = motion.elapsed;
+    const rampTime = Math.min(dt, CAMERA_PAN_RAMP_SECONDS - elapsed);
+    motion.elapsed += rampTime;
+    const rampSpeed = (elapsed + rampTime / 2) / CAMERA_PAN_RAMP_SECONDS;
+    return (rampTime * rampSpeed + (dt - rampTime)) / dt;
+  }
+  private updateCamera(dt: number): void {
+    const cameraTarget = this.updateCameraFocus();
+    if (cameraTarget || !this.view.canPanCamera) {
+      this.cameraPanMotion = null;
+      this.cameraDrag = null;
+      if (cameraTarget) this.view.recenter(cameraTarget);
+      return;
+    }
+    const drag = this.cameraDrag;
+    if (drag) {
+      if (!drag.grab && dt > 0) {
+        const x = drag.point.x - drag.anchor.x;
+        const y = drag.point.y - drag.anchor.y;
+        const distance = Math.hypot(x, y);
+        if (distance > CAMERA_DRAG_DEAD_ZONE) {
+          const fraction = Math.min(
+            1,
+            (distance - CAMERA_DRAG_DEAD_ZONE) / (CAMERA_DRAG_FULL_SPEED - CAMERA_DRAG_DEAD_ZONE)
+          );
+          this.view.pan(
+            x / distance,
+            y / distance,
+            dt,
+            fraction * cameraPanScale(this.getSettings().mouseCameraSpeed)
+          );
+        }
+      }
+      return;
+    }
+
+    const keyboard = this.cameraPanKeys.size > 0;
+    const axis = (positive: CameraPanAction, negative: CameraPanAction) =>
+      Number(this.cameraPanKeys.has(positive)) - Number(this.cameraPanKeys.has(negative));
+    const edge = (pointer: number, size: number) =>
+      !this.inside ? 0 : pointer < 16 ? -1 : pointer > size - 16 ? 1 : 0;
+    const x = keyboard
+      ? axis('cameraRight', 'cameraLeft')
+      : edge(this.pointer.x, window.innerWidth);
+    const y = keyboard ? axis('cameraDown', 'cameraUp') : edge(this.pointer.y, window.innerHeight);
+    if (!x && !y) {
+      this.cameraPanMotion = null;
+      return;
+    }
+    if (dt <= 0) return;
+
+    const settings = this.getSettings();
+    const speed = cameraPanScale(keyboard ? settings.keyboardCameraSpeed : settings.mouseCameraSpeed);
+    if (!settings.smoothCamera) this.cameraPanMotion = null;
+    const ramp = settings.smoothCamera ? this.panRampScale(keyboard, x, y, dt) : 1;
+    this.view.pan(x, y, dt, speed * ramp);
+  }
   update(dt: number): void {
-    if (
-      this.wardAiming &&
-      this.world.player.trinket.kind !== 'ward' &&
-      this.world.player.trinket.kind !== 'farsight'
-    )
-      this.cancelAim();
-    if (this.itemAimingSlot !== null && !this.world.player.inventory[this.itemAimingSlot])
-      this.cancelAim();
+    if (this.pointAim && !this.pointTargetCurrent(this.pointAim.target)) this.cancelAim();
     if (this.hud.paused || this.hud.modal) {
       this.heldOrder = null;
       this.setChampionTargeting(false);
       this.recenterHeld = false;
       this.cameraKeys = [];
+      this.cameraPanKeys.clear();
+      this.cameraPanMotion = null;
+      this.cameraDrag = null;
       this.view.cameraFocusId = null;
+      this.shiftRangeHeld = false;
+      this.setAdvancedStatsKey(null);
       this.cancelAim();
       return;
     }
     if (this.heldOrder)
       this.heldOrder.elapsed = Math.min(0.12, this.heldOrder.elapsed + Math.max(0, dt));
-    const cameraTarget = this.updateCameraFocus();
-    if (cameraTarget) this.view.recenter(cameraTarget);
-    if (this.inside && !cameraTarget) {
-      const x = this.pointer.x < 16 ? -1 : this.pointer.x > window.innerWidth - 16 ? 1 : 0;
-      const y = this.pointer.y < 16 ? -1 : this.pointer.y > window.innerHeight - 16 ? 1 : 0;
-      this.view.pan(x, y, dt);
-    }
+    this.updateCamera(dt);
     this.refreshHeldOrder();
   }
   private pointerOverCanvas(canvas: HTMLCanvasElement): boolean {
@@ -745,6 +1005,6 @@ export class GameInput {
   updateHoverAfterRender(): void {
     // Active gestures already refresh against this frame's poses before drawing.
     // Keep ordinary/manual-preview hover behavior without a second ray query.
-    if (!this.aiming && !this.wardAiming) this.updateHover();
+    if (!this.aiming && !this.pointAim) this.updateHover();
   }
 }

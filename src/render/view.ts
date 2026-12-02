@@ -9,10 +9,13 @@ import { unitVisible } from './unit-visibility';
 import { isPlayerFeedback } from '../ui/player-feedback';
 import { MASTER_YI } from '../content/masteryi-progression';
 import { MASTER_YI_PASSIVE } from '../content/masteryi-passive';
+import { AHRI_Q_POLICY } from '../content/ahri-q-policy';
+import { AHRI_E_POLICY } from '../content/ahri-e-policy';
 import { ahriAimGeometry } from './ahri-aim';
 import { spiritRushDestination } from '../simulation/ahri-spirit-rush';
 import { renderParticleColorPhase } from './particle-color-phase';
 import { ParticleSurfaceBatcher } from './particle-surface-batch';
+import { LEONA_SPELLS } from '../content/leona-spells';
 import { leonaAimGeometry } from './leona-aim';
 import { LazyLeonaSolarProjections } from './lazy-leona-solar-projections';
 import { ParticleDecalReceivers, terrainDecalReceiver } from './particle-decal-receivers';
@@ -97,7 +100,9 @@ import { LazyBaronFlights } from './lazy-baron-flights';
 import { GarenSpin } from './garen-spin';
 import { ASHE_SELECTION } from '../content/ashe-selection';
 import { intersectsSelectionCylinder } from './selection-cylinder';
-import type { ColorVisionMode } from '../storage/player-settings';
+import type { CameraLockMode, ColorVisionMode, NameplateMode } from '../storage/player-settings';
+import { ROLE_LABELS } from '../content/bot-roles';
+import { championProfile } from '../content/champion-profiles';
 
 const ACCESSIBILITY_VIEW_PALETTES: Record<
   ColorVisionMode,
@@ -155,8 +160,8 @@ import { flurryFlight } from './flurry-flight';
 import { PRACTICE_FIXTURE } from '../content/practice-fixture';
 import type { Battlefield } from '../simulation/battlefield';
 import { loadRift } from './rift-assets';
-import { clamp, lerp, type Vec2 } from '../simulation/math';
-import { isStructureKind, type Unit } from '../simulation/types';
+import { clamp, direction, lerp, type Vec2 } from '../simulation/math';
+import { isStructureKind, type ChampionIdentity, type Team, type Unit } from '../simulation/types';
 import type { World } from '../simulation/world';
 import { FogSampler } from './fog-sampler';
 import { animateHawkshot, createHawkshot, disposeHawkshot } from './hawkshot';
@@ -179,6 +184,29 @@ import { HawkshotEchoes } from './hawkshot-echo';
 import { buildTerrain, SCALE } from './terrain';
 import { disposeModel, expectedModelAsset, makeModel, type UnitModel } from './models';
 import { unitBarHeight } from './unit-bar-height';
+
+const PER_SIDE_CAMERA_LEAD = 470;
+const SEMI_LOCKED_MARGIN = 0.15;
+
+// Use the modeled guide lengths, not tooltip values or generic preview lengths.
+const FINITE_LINE_MISSILE_RANGES: Partial<
+  Record<ChampionIdentity, Partial<Record<'q' | 'w' | 'e' | 'r', number>>>
+> = {
+  ahri: { q: AHRI_Q_POLICY.outwardDistance, e: AHRI_E_POLICY.range },
+  leona: { e: LEONA_SPELLS.e.missile.castRange },
+  lux: { q: LUX_BINDING.range, w: LUX_W.range, r: LUX_R.range },
+  ezreal: { q: EZREAL_KIT.q.range, w: EZREAL_KIT.w.range },
+  morgana: { q: MORGANA_KIT.q.range },
+};
+
+function lineMissileRadius(champion: ChampionIdentity | undefined, slot: string) {
+  if (!champion || (slot !== 'q' && slot !== 'w' && slot !== 'e' && slot !== 'r')) return;
+  if (isOriginalChampion(champion)) {
+    const spell = ORIGINAL_LINEUP[champion].spells[slot];
+    return spell.shape === 'line' ? spell.range : undefined;
+  }
+  return FINITE_LINE_MISSILE_RANGES[champion]?.[slot];
+}
 
 export class GameView {
   /** Assets completed after the last frame; the application schedules painting. */
@@ -301,6 +329,9 @@ export class GameView {
   camera = new THREE.PerspectiveCamera(40, 1, 0.1, 180);
   center: Vec2 = { x: -500, y: 375 };
   locked = false;
+  private cameraLockMode: CameraLockMode = 'fixed';
+  private semiLockedAnchor: Vec2 = { x: 0, y: 0 };
+  private semiLockedOffset: Vec2 = { x: 0, y: 0 };
   /** Temporary friendly camera focus from held input; never saved into the match. */
   cameraFocusId: number | null = null;
   zoom = 1;
@@ -310,6 +341,11 @@ export class GameView {
   hovered: number | null = null;
   reducedMotion = false;
   rangeVisible = false;
+  showAttackRange = true;
+  lineMissileDisplay = true;
+  showHealthBars = true;
+  nameplateMode: NameplateMode = 'champion';
+  showLossOfControlUi = true;
   models = new Map<number, UnitModel>();
   readonly particleBatcher = new ParticleSurfaceBatcher(this.scene);
   private readonly rigPoseCulling = new RigPoseCulling();
@@ -318,6 +354,7 @@ export class GameView {
   private barParts = new WeakMap<
     HTMLDivElement,
     {
+      name: HTMLElement;
       health: HTMLElement;
       shield: HTMLElement;
       mana: HTMLElement;
@@ -338,6 +375,7 @@ export class GameView {
   mapTexture: THREE.CanvasTexture;
   private ray = new THREE.Raycaster();
   private plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  private cameraDragPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   private projector = new THREE.Vector3();
   private projectileModels = new Map<number, THREE.Group>();
   private foxFireModels = new Map<string, THREE.Group>();
@@ -648,7 +686,9 @@ export class GameView {
     this.renderer.setSize(this.width, this.height);
     this.camera.aspect = this.width / this.height;
     this.camera.updateProjectionMatrix();
-    this.positionCamera();
+    if (this.locked && this.cameraLockMode === 'semi-locked' && this.cameraFocusId === null)
+      this.frameSemiLockedCamera(this.semiLockedAnchor, this.semiLockedOffset);
+    else this.positionCamera();
   }
   private positionCamera(): void {
     const padding = this.battlefield.id === 'rift' ? 100 : 500;
@@ -800,14 +840,110 @@ export class GameView {
     this.center = { x: hero.x, y: hero.y };
     this.positionCamera();
   }
+  setCameraLockMode(mode: CameraLockMode, hero: Vec2 & { team: Team }): void {
+    if (mode === this.cameraLockMode) return;
+    this.cameraLockMode = mode;
+    if (this.locked) this.recenterLockedCamera(hero);
+  }
+  recenterLockedCamera(hero: Vec2 & { team: Team }): void {
+    this.semiLockedOffset = { x: 0, y: 0 };
+    this.frameLockedCamera(hero, hero.team);
+  }
+  get canPanCamera(): boolean {
+    return !this.locked || this.cameraLockMode === 'semi-locked';
+  }
+  private frameLockedCamera(anchor: Vec2, team: Team): void {
+    if (this.cameraLockMode === 'semi-locked') {
+      this.frameSemiLockedCamera(anchor, this.semiLockedOffset);
+      return;
+    }
+    this.center = { x: anchor.x, y: anchor.y };
+    if (this.cameraLockMode === 'per-side' && this.battlefield.id === 'rift') {
+      const { blue, red } = this.battlefield.spawns;
+      const towardEnemy = team === 'blue' ? direction(blue, red) : direction(red, blue);
+      const distance = PER_SIDE_CAMERA_LEAD * this.zoom;
+      this.center.x += towardEnemy.x * distance;
+      this.center.y += towardEnemy.y * distance;
+    }
+    this.positionCamera();
+  }
+  private frameSemiLockedCamera(anchor: Vec2, offset: Vec2, previous: Vec2 = { x: 0, y: 0 }): void {
+    this.semiLockedAnchor = anchor;
+    const place = (candidate: Vec2) => {
+      this.center = { x: anchor.x + candidate.x, y: anchor.y + candidate.y };
+      this.positionCamera();
+    };
+    const withinFrame = () => {
+      const { x, y, visible } = this.screenPoint(anchor);
+      const edgeX = this.width * SEMI_LOCKED_MARGIN;
+      const edgeY = this.height * SEMI_LOCKED_MARGIN;
+      return (
+        visible && x >= edgeX && x <= this.width - edgeX && y >= edgeY && y <= this.height - edgeY
+      );
+    };
+    place(offset);
+    if ((offset.x || offset.y) && !withinFrame()) {
+      place(previous);
+      if (!withinFrame()) previous = { x: 0, y: 0 };
+      let accepted = previous;
+      let lo = 0;
+      let hi = 1;
+      // Check the real projection rather than assuming a flat or square viewport.
+      for (let i = 0; i < 8; i++) {
+        const t = (lo + hi) / 2;
+        const candidate = { x: lerp(previous.x, offset.x, t), y: lerp(previous.y, offset.y, t) };
+        place(candidate);
+        if (withinFrame()) {
+          accepted = candidate;
+          lo = t;
+        } else hi = t;
+      }
+      offset = accepted;
+      place(offset);
+    }
+    this.semiLockedOffset = offset;
+  }
+  private translateCamera(dx: number, dy: number): void {
+    if (!this.locked) {
+      this.center.x += dx;
+      this.center.y += dy;
+    } else if (this.cameraLockMode === 'semi-locked') {
+      const anchor = this.semiLockedAnchor;
+      const previous = this.semiLockedOffset;
+      this.frameSemiLockedCamera(
+        anchor,
+        { x: previous.x + dx, y: previous.y + dy },
+        previous
+      );
+      this.semiLockedOffset = { x: this.center.x - anchor.x, y: this.center.y - anchor.y };
+    }
+  }
   /** Apply pending pan/zoom before reading a held pointer command. */
   refreshCamera(): void {
     this.positionCamera();
   }
-  pan(dx: number, dy: number, dt: number): void {
-    if (this.locked) return;
-    this.center.x += dx * dt * 1500 * this.zoom;
-    this.center.y += dy * dt * 1500 * this.zoom;
+  pan(dx: number, dy: number, dt: number, speedScale = 1): void {
+    const distance = dt * 1500 * this.zoom * speedScale;
+    this.translateCamera(dx * distance, dy * distance);
+  }
+  dragCamera(from: Vec2, to: Vec2): void {
+    if (!this.canPanCamera || (from.x === to.x && from.y === to.y)) return;
+    this.positionCamera();
+    // Project on the camera's level; terrain changes under the cursor should not change drag gain.
+    this.cameraDragPlane.constant = -this.ground(this.center);
+    const project = ({ x, y }: Vec2) => {
+      this.ray.setFromCamera(
+        new THREE.Vector2((x / this.width) * 2 - 1, 1 - (y / this.height) * 2),
+        this.camera
+      );
+      const hit = this.ray.ray.intersectPlane(this.cameraDragPlane, this.projector);
+      return hit && { x: hit.x / SCALE, y: hit.z / SCALE };
+    };
+    const before = project(from);
+    const after = project(to);
+    if (!before || !after) return;
+    this.translateCamera(before.x - after.x, before.y - after.y);
+    this.positionCamera();
   }
   render(world: World, alpha: number, elapsed: number): void {
     world.withVisionSnapshot(() => this.renderFrame(world, alpha, elapsed));
@@ -830,12 +966,16 @@ export class GameView {
         : this.locked
           ? world.hero
           : null;
-    if (focus)
-      this.center = {
+    if (focus) {
+      const anchor = {
         x: lerp(focus.previous.x, focus.x, alpha),
         y: lerp(focus.previous.y, focus.y, alpha),
       };
-    this.positionCamera();
+      if (focus === held) {
+        this.center = anchor;
+        this.positionCamera();
+      } else this.frameLockedCamera(anchor, world.hero.team);
+    } else this.positionCamera();
     this.rigPoseCulling.beginFrame(
       this.camera,
       this.renderer.shadowMap.enabled && this.sun.visible && this.sun.castShadow
@@ -1099,32 +1239,33 @@ export class GameView {
       this.hover.position.z = hovered.y * SCALE;
       this.hover.position.y = this.ground(hovered) + 0.1;
     }
-    this.range.visible = this.rangeVisible && world.alive(world.hero);
+    this.range.visible = this.showAttackRange && this.rangeVisible && world.alive(world.hero);
     this.range.position.set(world.hero.x * SCALE, 0, world.hero.y * SCALE);
-    if (
-      this.range.visible &&
-      (!this.rangeGeometryAt ||
+    if (this.range.visible) {
+      const radius = world.attackRange(world.hero);
+      // The terrain is immutable; only movement and effective range can change the vertices.
+      if (
+        !this.rangeGeometryAt ||
         this.rangeGeometryAt.x !== world.hero.x ||
         this.rangeGeometryAt.y !== world.hero.y ||
-        this.rangeGeometryAt.radius !== world.hero.range)
-    ) {
-      const positions = this.range.geometry.attributes.position;
-      for (let i = 0; i < positions.count; i++) {
-        const angle = (i / positions.count) * Math.PI * 2;
-        const x = Math.cos(angle) * world.hero.range,
-          y = Math.sin(angle) * world.hero.range;
-        positions.setXYZ(
-          i,
-          x * SCALE,
-          this.ground({ x: world.hero.x + x, y: world.hero.y + y }) + 0.09,
-          y * SCALE
-        );
+        this.rangeGeometryAt.radius !== radius
+      ) {
+        const positions = this.range.geometry.attributes.position;
+        for (let i = 0; i < positions.count; i++) {
+          const angle = (i / positions.count) * Math.PI * 2;
+          const x = Math.cos(angle) * radius,
+            y = Math.sin(angle) * radius;
+          positions.setXYZ(
+            i,
+            x * SCALE,
+            this.ground({ x: world.hero.x + x, y: world.hero.y + y }) + 0.09,
+            y * SCALE
+          );
+        }
+        positions.needsUpdate = true;
+        this.range.geometry.computeBoundingSphere();
+        this.rangeGeometryAt = { x: world.hero.x, y: world.hero.y, radius };
       }
-      positions.needsUpdate = true;
-      this.range.geometry.computeBoundingSphere();
-      // Terrain elevation is immutable for this view. Camera/visibility changes
-      // do not change these local vertices, but movement and range bonuses do.
-      this.rangeGeometryAt = { x: world.hero.x, y: world.hero.y, radius: world.hero.range };
     }
     if (world.tick < this.markerTick) {
       this.markerTick = -1000;
@@ -1268,18 +1409,32 @@ export class GameView {
     if (label.width <= 0 || label.height <= 0) return undefined;
     return { label, viewport: this.renderer.domElement.getBoundingClientRect() };
   }
+  private championNameplate(u: Unit, world: World): string | null {
+    if (this.nameplateMode === 'none') return null;
+    if (this.nameplateMode === 'champion')
+      return u.champion ? championProfile(u.champion).name : u.name;
+    if (u.id === world.player.id) return 'You';
+    const role = world.championState(u.id)?.role;
+    return role ? `${u.team === world.hero.team ? 'Ally' : 'Opponent'} · ${ROLE_LABELS[role]}` : u.name;
+  }
   private updateBar(u: Unit, world: World, p: Vec2, visible: boolean): void {
     let bar = this.healthBars.get(u.id);
+    if (!this.showHealthBars) {
+      if (bar && !bar.hidden) bar.hidden = true;
+      return;
+    }
     if (!bar) {
       bar = document.createElement('div');
       bar.className = `unit-bar ${u.team} ${u.kind}${u.kind === 'monster' && (u.monster.species === 'wolf-mini' || u.monster.species === 'raptor-mini' || u.monster.species === 'krug-mini') ? ' small-monster' : ''}`;
       bar.dataset.unit = String(u.id);
       bar.innerHTML =
         '<div class="unit-name"></div><div class="unit-hp"><i></i><span class="unit-shield"></span></div><div class="unit-mana"><i></i></div><div class="unit-status"></div>';
-      bar.querySelector('.unit-name')!.textContent = u.name;
+      const name = bar.querySelector<HTMLElement>('.unit-name')!;
+      name.textContent = u.name;
       this.bars.append(bar);
       this.healthBars.set(u.id, bar);
       this.barParts.set(bar, {
+        name,
         health: bar.querySelector<HTMLElement>('.unit-hp i')!,
         shield: bar.querySelector<HTMLElement>('.unit-shield')!,
         mana: bar.querySelector<HTMLElement>('.unit-mana i')!,
@@ -1295,6 +1450,11 @@ export class GameView {
     if (bar.hidden !== hidden) bar.hidden = hidden;
     if (bar.hidden) return;
     const parts = this.barParts.get(bar)!;
+    if (u.kind === 'champion') {
+      const name = this.championNameplate(u, world);
+      if (parts.name.hidden !== (name === null)) parts.name.hidden = name === null;
+      if (name !== null && parts.name.textContent !== name) parts.name.textContent = name;
+    }
     if (parts.smallMonster) {
       const showName = this.hovered === u.id || this.selected === u.id;
       if (parts.showName !== showName) {
@@ -1346,7 +1506,9 @@ export class GameView {
       u.champion === 'ahri' && u.team === world.hero.team
         ? (world.ahriCounters.find((c) => c.sourceId === u.id)?.stacks ?? 0)
         : 0;
+    const showControl = u.kind !== 'champion' || this.showLossOfControlUi;
     const inStasis =
+      showControl &&
       u.kind === 'champion' &&
       (world.championState(u.id)?.itemState?.stasisUntilTick ?? 0) > world.tick;
     const blackShielded = hasBlackShield(u, world.tick);
@@ -1358,17 +1520,17 @@ export class GameView {
           ? 'STASIS'
           : protectedUnit && (this.hovered === u.id || this.selected === u.id)
             ? 'PROTECTED'
-            : u.stunUntil > world.tick
+            : showControl && u.stunUntil > world.tick
               ? 'STUNNED'
-              : u.charm && u.charm.endTick > world.tick
+              : showControl && u.charm && u.charm.endTick > world.tick
                 ? 'CHARMED'
-                : u.rootUntil > world.tick
+                : showControl && u.rootUntil > world.tick
                   ? 'ROOTED'
-                  : u.silenceUntil > world.tick
+                  : showControl && u.silenceUntil > world.tick
                     ? 'SILENCED'
                     : blackShielded
                       ? 'BLACK SHIELD'
-                      : world.slowFactor(u) < 1
+                      : showControl && world.slowFactor(u) < 1
                         ? u.cinderBurn
                           ? 'BURNING · SLOWED'
                           : 'SLOWED'
@@ -1681,6 +1843,9 @@ export class GameView {
     const viR = hero.champion === 'vi' && this.aimMode === 'r';
     const morganaE = hero.champion === 'morgana' && this.aimMode === 'e';
     const ezrealE = hero.champion === 'ezreal' && this.aimMode === 'e';
+    const missileRadius = this.lineMissileDisplay
+      ? undefined
+      : lineMissileRadius(hero.champion, this.aimMode);
     if (
       wardLike ||
       smite ||
@@ -1689,6 +1854,7 @@ export class GameView {
       viR ||
       morganaE ||
       ezrealE ||
+      missileRadius !== undefined ||
       (hero.champion === 'garen' && this.aimMode === 'r')
     ) {
       const radius =
@@ -1710,7 +1876,7 @@ export class GameView {
                         ? MORGANA_KIT.e.range
                         : ezrealE
                           ? EZREAL_KIT.e.blinkRange
-                          : GAREN_R.castRange;
+                          : (missileRadius ?? GAREN_R.castRange);
       for (let i = 0; i <= 32; i++) {
         const angle = (i / 32) * Math.PI * 2;
         positions.setXYZ(

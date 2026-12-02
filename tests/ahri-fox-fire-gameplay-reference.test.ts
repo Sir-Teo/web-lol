@@ -5,6 +5,7 @@ import { World } from '../src/simulation/world';
 import { PRACTICE_FIXTURE } from '../src/content/practice-fixture';
 import reference from '../docs/reference/ahri-fox-fire-gameplay-reference.json';
 import { FOX_FIRE_GAMEPLAY_CASES, foxFireGameplaySamples } from './helpers/ahri-fox-fire-gameplay';
+import { withFlashFacing } from './helpers/flash-facing-archive';
 
 // Frozen reference and helper remain unchanged. Normalize only the newly added
 // passive/attack/lifecycle presentation fields from the current World for this older baseline.
@@ -45,6 +46,6 @@ test('Fox-Fire audio work preserves 132 complete archived gameplay projections',
       tick,
       sha256: createHash('sha256').update(state).digest('hex'),
     }));
-    expect(actual, scenario).toEqual(expected.samples);
+    expect(actual, scenario).toEqual(withFlashFacing(expected.samples));
   }
 });

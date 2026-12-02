@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
 import { rulesetFingerprint } from '../ruleset-fingerprint.ts';
 import { verifyCurrentPack } from './verify-current-pack.mjs';
 
@@ -11,6 +12,12 @@ const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 const MILESTONE11_BASELINE_RULESET =
   '578c93f0c76c1740a83fb7617b08563944ecf406bc06902ccdc6739c9347f326';
+const MILESTONE11_RELEASE_PACK = {
+  id: '426e76689f2a4a3458a83e67000744bb4a0b7d9d60a83403bfd1338d944ac389',
+  files: 1554,
+  bytes: 582860137,
+  workerPolicySha256: '41e26572bb22a1213c268473c6cdbb7bc0aba4b95cf7e6d27ad07131b749873a',
+};
 
 const MILESTONE7_PUBLIC_PARITY_TICKS = new Map([
   [26018, 129896],
@@ -42,7 +49,10 @@ const IMMUTABLE_MILESTONE11_FILES = new Set([
   'docs/reference/578c93-public-milestone11-hundred-ledger.json',
 ]);
 
-export function verifyMilestone11(ledgerPath = 'docs/reference/milestone11-verification.json') {
+export function verifyMilestone11(
+  ledgerPath = 'docs/reference/milestone11-verification.json',
+  { packDirectory = 'dist', requireReleasePack = false } = {}
+) {
   const ledger = JSON.parse(readFileSync(resolve(ledgerPath), 'utf8'));
   const snapshotSource = readFileSync(resolve('src/simulation/snapshot.ts'), 'utf8');
   assert.equal(ledger.milestone, 11, 'Expected Milestone 11 verification ledger');
@@ -52,6 +62,11 @@ export function verifyMilestone11(ledgerPath = 'docs/reference/milestone11-verif
     ledger.ruleset,
     MILESTONE11_BASELINE_RULESET,
     'Ruleset fingerprint drifted from Milestone 11 baseline'
+  );
+  assert.deepEqual(
+    ledger.pack,
+    MILESTONE11_RELEASE_PACK,
+    'Milestone 11 release pack receipt drifted'
   );
 
   // Simulation engine speedup, runtime performance & JS heap budgets
@@ -247,18 +262,22 @@ export function verifyMilestone11(ledgerPath = 'docs/reference/milestone11-verif
   }
 
   let packVerified = false;
-  if (isLiveMilestone11 && existsSync(resolve('dist/offline-pack.json'))) {
-    const packReport = verifyCurrentPack('dist');
-    assert.equal(packReport.result, 'passed');
-    assert.equal(
-      packReport.pack,
-      ledger.pack.id,
-      'Built offline pack ID differs from Milestone 11 ledger'
-    );
-    assert.equal(packReport.files, ledger.pack.files);
-    assert.equal(packReport.bytes, ledger.pack.bytes);
-    assert.equal(packReport.workerPolicySha256, ledger.pack.workerPolicySha256);
-    packVerified = true;
+  let auditedPack = null;
+  if (requireReleasePack || existsSync(resolve(packDirectory, 'offline-pack.json'))) {
+    const packReport = verifyCurrentPack(packDirectory);
+    auditedPack = packReport.pack;
+    packVerified = auditedPack === ledger.pack.id;
+    if (requireReleasePack)
+      assert.equal(
+        auditedPack,
+        ledger.pack.id,
+        'Offline pack ID differs from Milestone 11 release'
+      );
+    if (packVerified) {
+      assert.equal(packReport.files, ledger.pack.files);
+      assert.equal(packReport.bytes, ledger.pack.bytes);
+      assert.equal(packReport.workerPolicySha256, ledger.pack.workerPolicySha256);
+    }
   }
 
   // REA 6.10.1 certification invariants
@@ -311,6 +330,7 @@ export function verifyMilestone11(ledgerPath = 'docs/reference/milestone11-verif
     ruleset: ledger.ruleset,
     pack: ledger.pack.id,
     packVerified,
+    auditedPack,
     simulationP95MsPerTick: perf.simulationP95MsPerTick,
     postGcUsedJsHeapMiB: perf.postGcUsedJsHeapMiB,
     drawCallsP95: perf.drawCallsP95,
@@ -328,5 +348,16 @@ export function verifyMilestone11(ledgerPath = 'docs/reference/milestone11-verif
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  console.log(JSON.stringify(verifyMilestone11(process.argv[2]), null, 2));
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: { 'release-pack': { type: 'string' } },
+  });
+  assert.ok(positionals.length <= 1, 'Expected at most one verification ledger path');
+  const packDirectory = values['release-pack'];
+  assert.notEqual(packDirectory, '', 'Expected a Milestone 11 release pack directory');
+  const result = verifyMilestone11(positionals[0], {
+    packDirectory,
+    requireReleasePack: packDirectory !== undefined,
+  });
+  console.log(JSON.stringify(result, null, 2));
 }

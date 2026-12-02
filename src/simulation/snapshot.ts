@@ -224,7 +224,7 @@ import type { Command, Order, PlayerState, Projectile, Unit, Team } from './type
 
 declare const __SIMULATION_HASH__: string;
 export const SNAPSHOT_RULESET = __SIMULATION_HASH__;
-export const SNAPSHOT_VERSION = 190;
+export const SNAPSHOT_VERSION = 192;
 const MILESTONE7_RULESETS = [
   '3627a2c16eda1293133601d28228f0cf913af54fd1f2a72aee0349e78ea39e56',
   '2daecf45cc420c7b062fc63c343c530a60450c1501f79fd57fd40256ee333c77',
@@ -239,6 +239,8 @@ const MILESTONE9_RULESETS = [
 const MILESTONE10_RULESETS = [
   'c1e9395085d05e5450340fac5433787d3bac9b05b8d675e6b43efa8a8b334341',
 ];
+const MILESTONE11_RULESET = '578c93f0c76c1740a83fb7617b08563944ecf406bc06902ccdc6739c9347f326';
+const FLASH_FACING_RULESET = '985aa6c8936fd1f0e4aeb858c755e87342fb2399d3abda4bc44e72df61f4e7f8';
 const MILESTONE6_RULESET = 'e5e3cc7f70fae406cd8bf03ba5a5a90fc7dc87ab2e931ad190b5fe099897cad0';
 const nonnegative = z.number().nonnegative();
 const tick = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -2219,6 +2221,39 @@ const teamPlan = z.strictObject({
     .max(5),
 });
 
+const legacyJungleCamp = z.strictObject({
+  id: z.enum([
+    'order-gromp',
+    'chaos-gromp',
+    'order-blue',
+    'chaos-blue',
+    'order-red',
+    'chaos-red',
+    'order-wolves',
+    'chaos-wolves',
+    'order-raptors',
+    'chaos-raptors',
+    'order-krugs',
+    'chaos-krugs',
+  ]),
+  unitIds: z.array(id.nullable()).min(1).max(maxCampMembers),
+  cleanupTicks: z.array(tick.nullable()).min(1).max(maxCampMembers),
+  nextSpawnTick: tick.nullable(),
+  splitWaves: z
+    .array(
+      z.strictObject({
+        parentSlot: z.number().int().min(0).max(1),
+        parentId: id,
+        deathTick: tick,
+        readyTick: tick,
+        point,
+        facing: z.number().min(-Math.PI).max(Math.PI),
+        targetId: id.nullable(),
+        status: z.enum(['pending', 'spawned', 'cancelled']),
+      })
+    )
+    .max(2),
+});
 const snapshot = z.strictObject({
   companions: z
     .array(
@@ -2409,38 +2444,8 @@ const snapshot = z.strictObject({
     .max(1000),
   jungleCamps: z
     .array(
-      z.strictObject({
-        id: z.enum([
-          'order-gromp',
-          'chaos-gromp',
-          'order-blue',
-          'chaos-blue',
-          'order-red',
-          'chaos-red',
-          'order-wolves',
-          'chaos-wolves',
-          'order-raptors',
-          'chaos-raptors',
-          'order-krugs',
-          'chaos-krugs',
-        ]),
-        unitIds: z.array(id.nullable()).min(1).max(maxCampMembers),
-        cleanupTicks: z.array(tick.nullable()).min(1).max(maxCampMembers),
-        nextSpawnTick: tick.nullable(),
-        splitWaves: z
-          .array(
-            z.strictObject({
-              parentSlot: z.number().int().min(0).max(1),
-              parentId: id,
-              deathTick: tick,
-              readyTick: tick,
-              point,
-              facing: z.number().min(-Math.PI).max(Math.PI),
-              targetId: id.nullable(),
-              status: z.enum(['pending', 'spawned', 'cancelled']),
-            })
-          )
-          .max(2),
+      legacyJungleCamp.extend({
+        knownRespawnTicks: z.strictObject({ blue: tick.nullable(), red: tick.nullable() }),
       })
     )
     .max(RIFT_CAMPS.length),
@@ -3428,6 +3433,18 @@ const snapshot = z.strictObject({
   volleyHits: z.record(z.string().regex(/^\d+$/), z.array(id).max(10000)),
   commands: z.array(command).max(10000),
 });
+const legacySnapshot = snapshot.extend({
+  jungleCamps: z
+    .array(
+      legacyJungleCamp
+        .extend({
+          // A legacy checkpoint cannot supply observations, even if it includes the empty field.
+          knownRespawnTicks: z.strictObject({ blue: z.null(), red: z.null() }).optional(),
+        })
+        .transform((camp) => ({ ...camp, knownRespawnTicks: { blue: null, red: null } }))
+    )
+    .max(RIFT_CAMPS.length),
+});
 export function decodeSnapshot(text: string, battlefield: Battlefield) {
   if (text.length > 16 * 1024 * 1024) throw new Error('Saved match is too large.');
   let parsed: unknown;
@@ -3443,7 +3460,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     parsed.version === 185 &&
     'ruleset' in parsed &&
     parsed.ruleset === MILESTONE6_RULESET;
-  const milestone7 =
+  const compatibleCheckpoint =
     parsed !== null &&
     typeof parsed === 'object' &&
     'version' in parsed &&
@@ -3452,12 +3469,17 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     ((parsed.version === 186 && MILESTONE7_RULESETS.includes(parsed.ruleset)) ||
       (parsed.version === 187 && MILESTONE8_RULESETS.includes(parsed.ruleset)) ||
       (parsed.version === 188 && MILESTONE9_RULESETS.includes(parsed.ruleset)) ||
-      (parsed.version === 189 && MILESTONE10_RULESETS.includes(parsed.ruleset)));
-  const result = snapshot.safeParse(
-    legacy || milestone7
-      ? { ...(parsed as object), version: SNAPSHOT_VERSION, ruleset: SNAPSHOT_RULESET }
-      : parsed
-  );
+      (parsed.version === 189 && MILESTONE10_RULESETS.includes(parsed.ruleset)) ||
+      (parsed.version === 190 && parsed.ruleset === MILESTONE11_RULESET) ||
+      (parsed.version === 191 && parsed.ruleset === FLASH_FACING_RULESET));
+  const result =
+    legacy || compatibleCheckpoint
+      ? legacySnapshot.safeParse({
+          ...(parsed as object),
+          version: SNAPSHOT_VERSION,
+          ruleset: SNAPSHOT_RULESET,
+        })
+      : snapshot.safeParse(parsed);
   if (!result.success)
     throw new Error('Saved match is invalid or belongs to a different game version.', {
       cause: result.error,
@@ -3916,6 +3938,21 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
   for (const camp of state.jungleCamps) {
     const definition = RIFT_CAMPS.find((c) => c.id === camp.id)!;
     const leadup = campLeadupTicks(definition);
+    const observed = Object.values(camp.knownRespawnTicks).filter((value) => value !== null);
+    if (observed.length) {
+      const leader =
+        camp.nextSpawnTick === null
+          ? state.units.find((unit) => unit.id === camp.unitIds[0])
+          : undefined;
+      const readyTick = camp.nextSpawnTick ?? leader?.monster?.spawn?.readyTick;
+      if (
+        readyTick === undefined ||
+        readyTick < definition.firstReadyTick + definition.respawnTicks ||
+        readyTick <= state.tick ||
+        observed.some((value) => value !== readyTick)
+      )
+        throw new Error('Saved jungle camp has invalid observed respawn knowledge.');
+    }
     if (
       camp.unitIds.length !== definition.members.length ||
       camp.cleanupTicks.length !== definition.members.length

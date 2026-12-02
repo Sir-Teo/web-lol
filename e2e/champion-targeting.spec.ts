@@ -102,6 +102,151 @@ test('held champion targeting picks through an overlapping minion and preserves 
   );
 });
 
+test('quick attack-move bypasses the champion-only filter without disabling it', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      'rift.player-settings.v1',
+      JSON.stringify({ attackMoveMode: 'quick', targetChampionsOnlyMode: 'toggle' })
+    );
+  });
+  const s = await ready(page);
+  await page.keyboard.press('Backquote');
+  await expect(page.locator('.targeting-mode')).toBeVisible();
+  for (const point of [s.overlap, s.lonePoint]) {
+    await page.mouse.move(point.x, point.y);
+    await page.keyboard.press('a');
+  }
+  await page.mouse.click(s.overlap.x, s.overlap.y, { button: 'right' });
+  expect((await commands(page)).map(({ order }: { order: unknown }) => order)).toEqual([
+    { type: 'attack', target: s.minion },
+    { type: 'attack', target: s.lone },
+    { type: 'attack', target: s.champion },
+  ]);
+  await expect(page.locator('.targeting-mode')).toBeVisible();
+});
+
+test('arming click attack-move cancels a pending normal cast', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('rift.player-settings.v1', JSON.stringify({ castMode: 'normal' }));
+  });
+  const s = await ready(page);
+  await page.mouse.move(s.lonePoint.x, s.lonePoint.y);
+  await page.keyboard.press('w');
+  await expect(page.locator('#battlefield')).toHaveClass(/aiming/);
+  await page.keyboard.press('a');
+  await page.mouse.click(s.lonePoint.x, s.lonePoint.y);
+  expect(await commands(page)).toMatchObject([
+    { type: 'order', order: { type: 'attack', target: s.lone } },
+  ]);
+  await expect(page.locator('#battlefield')).not.toHaveClass(/aiming/);
+});
+
+test('attack-move on cursor prioritizes nearby enemies without replacing direct clicks or fallback', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    if (!localStorage.getItem('rift.player-settings.v1'))
+      localStorage.setItem(
+        'rift.player-settings.v1',
+        JSON.stringify({ showTargetFrameOnAttack: true })
+      );
+  });
+  const selection = () => page.evaluate(() => (window as any).__GAME__.view.selected);
+  const setup = async () => {
+    const s = await ready(page);
+    return page.evaluate(({ champion, minion, lone }) => {
+      const { world, view } = (window as any).__GAME__;
+      for (const [id, x, y] of [
+        [champion, 120, 0],
+        [minion, 410, 0],
+        [lone, 680, 0],
+      ]) {
+        Object.assign(world.unit(id), { x, y, previous: { x, y } });
+      }
+      view.render(world, 1, view.previousElapsed);
+      const screen = (x: number, y: number) => view.screenPoint({ x, y });
+      const ground = screen(530, 60);
+      const fallback = screen(-270, 80);
+      return {
+        ground,
+        fallback,
+        direct: view.screenPoint(world.unit(champion), 0.65),
+        groundTargets: [ground, fallback].map((p) => view.pick(world, p.x, p.y)?.id ?? null),
+        preferred: minion,
+        directTarget: champion,
+      };
+    }, s);
+  };
+  const openControls = async () => {
+    await page.locator('#pause-button').click();
+    await page.getByRole('button', { name: 'Controls & accessibility', exact: true }).click();
+  };
+  const btn = (name: string) => page.getByRole('button', { name, exact: true });
+  const preference = btn('Attack move on cursor');
+  await ready(page);
+  await openControls();
+  await expect(preference).toHaveAttribute('aria-pressed', 'false', { timeout: 5000 });
+  await preference.click();
+  await expect(preference).toHaveAttribute('aria-pressed', 'true');
+  const s = await setup();
+  expect(s.groundTargets).toEqual([null, null]);
+  await openControls();
+  await expect(preference).toHaveAttribute('aria-pressed', 'true');
+  await btn('Back to pause menu').click();
+  await btn('Return to the Rift').click();
+  await page.keyboard.down('Backquote');
+  await page.keyboard.press('a');
+  await page.mouse.click(s.ground.x, s.ground.y);
+  expect(await selection()).toBe(s.preferred);
+  await page.keyboard.press('a');
+  await page.mouse.click(s.direct.x, s.direct.y);
+  await page.keyboard.press('a');
+  await page.mouse.click(s.fallback.x, s.fallback.y);
+  expect(await selection()).toBe(s.directTarget);
+  await page.keyboard.up('Backquote');
+  await openControls();
+  await btn('Quick attack-move').click();
+  await btn('Back to pause menu').click();
+  await btn('Return to the Rift').click();
+  await page.mouse.move(s.ground.x, s.ground.y);
+  await page.keyboard.press('a');
+  await page.keyboard.down('Shift');
+  await page.mouse.click(s.ground.x, s.ground.y, { button: 'right' });
+  await page.keyboard.up('Shift');
+  await page.mouse.click(s.ground.x, s.ground.y, { button: 'right' });
+  await openControls();
+  await preference.click();
+  await expect(preference).toHaveAttribute('aria-pressed', 'false');
+  await btn('Back to pause menu').click();
+  await btn('Return to the Rift').click();
+  await page.mouse.move(s.ground.x, s.ground.y);
+  await page.keyboard.press('a');
+  expect(
+    (await commands(page)).map(({ order }: { order: { type: string; target?: number } }) => [
+      order.type,
+      order.target,
+    ])
+  ).toEqual([
+    ['attack', s.preferred],
+    ['attack', s.directTarget],
+    ['attackMove', undefined],
+    ['attack', s.preferred],
+    ['attack', s.preferred],
+    ['move', undefined],
+    ['attackMove', undefined],
+  ]);
+  expect(
+    await page.evaluate(() => {
+      const { world, view } = (window as any).__GAME__;
+      world.commands.splice(0, world.commands.length - 1);
+      (window as any).__TARGET_STEP__(1);
+      return { attacking: world.hero.attackTarget, selected: view.selected };
+    })
+  ).toEqual({ attacking: s.directTarget, selected: s.preferred });
+});
+
 test('champion mode clears on pause and blur, reserves repeats and ignores typing/modifier shortcuts', async ({
   page,
 }, info) => {

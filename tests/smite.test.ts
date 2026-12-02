@@ -5,9 +5,15 @@ import { PRACTICE_FIXTURE } from '../src/content/practice-fixture';
 import { SUMMONER_SMITE as S } from '../src/content/summoner-smite';
 import { MONSTERS, type MonsterSpecies } from '../src/content/monsters';
 import { equipSummoners, smiteTarget } from '../src/simulation/smite';
-import { instantSpell, targetedSpell, spellTarget } from '../src/input/spell-controls';
+import {
+  effectiveSpellCastMode,
+  instantSpell,
+  targetedSpell,
+  spellTarget,
+} from '../src/input/spell-controls';
 import type { SummonerSlot } from '../src/content/summoners';
 import type { Unit } from '../src/simulation/types';
+import { defaultPlayerSettings } from '../src/storage/player-settings';
 function setup(slot: SummonerSlot = 'f') {
   const w = new World(
     false,
@@ -41,6 +47,17 @@ function cast(w: World, target?: Unit, slot: SummonerSlot = 'f') {
   });
   w.step();
 }
+
+test('Flash takes quick cast with it when swapped with Smite, leaving slot overrides intact', () => {
+  const w = setup();
+  const settings = defaultPlayerSettings(false);
+  settings.castModeOverrides = { d: 'normal', f: 'quick-indicator' };
+  expect(effectiveSpellCastMode(w, 'd', settings)).toBe('quick');
+  expect(effectiveSpellCastMode(w, 'f', settings)).toBe('quick-indicator');
+  equipSummoners(w.player, { d: 'smite', f: 'flash' });
+  expect(effectiveSpellCastMode(w, 'd', settings)).toBe('normal');
+  expect(effectiveSpellCastMode(w, 'f', settings)).toBe('quick');
+});
 
 test('base Smite accepts source large/medium tags and rejects small monsters without consuming a charge', () => {
   for (const species of Object.keys(MONSTERS) as MonsterSpecies[]) {

@@ -2,7 +2,12 @@ import { expect, test, vi } from 'vitest';
 import { World } from '../src/simulation/world';
 import { PRACTICE_FIXTURE } from '../src/content/practice-fixture';
 import { selectableChampion } from '../src/content/champion-profiles';
-import { instantSpell, minimapSpell, targetedSpell } from '../src/input/spell-controls';
+import {
+  effectiveSpellCastMode,
+  instantSpell,
+  minimapSpell,
+  targetedSpell,
+} from '../src/input/spell-controls';
 import { ahriAimGeometry } from '../src/render/ahri-aim';
 import {
   ahriDescription,
@@ -10,6 +15,7 @@ import {
   ahriPassiveDescription,
 } from '../src/ui/ahri-spells';
 import { prepareMatchImport } from '../src/storage/match-files';
+import { defaultPlayerSettings } from '../src/storage/player-settings';
 
 const fixture = {
   ...PRACTICE_FIXTURE,
@@ -62,6 +68,17 @@ test('Ahri W is instant while Q/E/R use local point aiming without inheriting Fo
   }
   expect(instantSpell(w, 'd')).toBe(false);
   expect(instantSpell(w, 'f')).toBe(true);
+});
+
+test('Spirit Rush remains cursor-directed quick cast without consuming a saved R override', () => {
+  const ahri = setup();
+  const ashe = new World(false, PRACTICE_FIXTURE, 'ashe');
+  const settings = defaultPlayerSettings(false);
+  expect(effectiveSpellCastMode(ahri, 'r', settings)).toBe('quick');
+  settings.castModeOverrides.r = 'normal';
+  expect(effectiveSpellCastMode(ahri, 'r', settings)).toBe('quick');
+  expect(effectiveSpellCastMode(ashe, 'r', settings)).toBe('normal');
+  expect(effectiveSpellCastMode(ahri, 'e', settings)).toBe('quick-indicator');
 });
 
 test('Q and E guides show simulated range and width, including an independent angled endpoint', () => {

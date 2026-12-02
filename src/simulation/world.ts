@@ -904,6 +904,7 @@ export class World {
         cleanupTicks: camp.members.map(() => null),
         nextSpawnTick: camp.firstReadyTick,
         splitWaves: [],
+        knownRespawnTicks: { blue: null, red: null },
       }));
     }
     const champion = this.spawn('champion', 'blue', battlefield.spawns.blue, playerChampion);
@@ -1445,6 +1446,31 @@ export class World {
       camp.nextSpawnTick = null;
     }
   }
+  private observeJungleCamps(): void {
+    for (const camp of this.jungleCamps) {
+      const known = camp.knownRespawnTicks;
+      if (known.blue !== null && known.blue <= this.tick) known.blue = null;
+      if (known.red !== null && known.red <= this.tick) known.red = null;
+      if (known.blue !== null && known.red !== null) continue;
+
+      // The deadline moves onto the lead monster during emergence.
+      const leaderId = camp.unitIds[0];
+      const readyTick =
+        camp.nextSpawnTick ??
+        (leaderId === null ? undefined : this.unit(leaderId)?.monster?.spawn?.readyTick);
+      if (readyTick === undefined) continue;
+      const remaining = readyTick - this.tick;
+      if (remaining <= 0 || remaining > 60 * TICK_RATE) continue;
+      const definition = RIFT_CAMPS.find((entry) => entry.id === camp.id)!;
+      if (readyTick === definition.firstReadyTick) continue;
+      const isBuff = definition.species === 'blue' || definition.species === 'red';
+      if (!isBuff && remaining > 10 * TICK_RATE) continue;
+      for (const team of ['blue', 'red'] as const) {
+        if (known[team] === null && this.pointVisible(definition.point, team))
+          known[team] = readyTick;
+      }
+    }
+  }
   private monsterGroup(
     unit: Extract<Unit, { kind: 'monster' }>
   ): Extract<Unit, { kind: 'monster' }>[] {
@@ -1674,6 +1700,7 @@ export class World {
         this.spatialValid = false;
         this.update();
         this.spatialValid = false;
+        this.observeJungleCamps();
         advanceLuxEAudio(this);
         advanceCharmAudio(this);
         advanceEVisualHistory(this);
@@ -7892,6 +7919,7 @@ export class World {
         (p) => p.target !== target.id
       );
       target.deadAt = this.tick;
+      let clearedCamp: JungleCampState | undefined;
       if (target.kind === 'monster') {
         if (target.monster.species === 'scuttler') {
           scuttlerKilled(this, target, source);
@@ -7924,6 +7952,7 @@ export class World {
             camp.nextSpawnTick = this.tick + definition.respawnTicks;
             camp.cleanupTicks = definition.members.map(() => null);
             camp.splitWaves = [];
+            clearedCamp = camp;
           } else if (slot === 0 && definition.cleanupDelayTicks !== null)
             camp.cleanupTicks = camp.unitIds.map((id) =>
               id === null ? null : this.tick + definition.cleanupDelayTicks!
@@ -7941,6 +7970,13 @@ export class World {
       target.attackCycle = null;
       target.order = { type: 'idle' };
       this.emit('death', target, { unit: target.id });
+      if (clearedCamp) {
+        const { audience } = this.events.at(-1)!;
+        clearedCamp.knownRespawnTicks = {
+          blue: audience.includes('blue') ? clearedCamp.nextSpawnTick : null,
+          red: audience.includes('red') ? clearedCamp.nextSpawnTick : null,
+        };
+      }
       if (target.champion === 'leona') captureLeonaDeath(targetState!, target, this.events.at(-1)!);
       // Structure destruction is public map knowledge. It grants no live sight
       // and does not broaden the audience of the preceding damage event.
@@ -9372,6 +9408,7 @@ export class World {
         u.radius,
         u.team
       );
+      if (end.x !== u.x || end.y !== u.y) u.facing = Math.atan2(end.x - u.x, end.y - u.y);
       u.x = end.x;
       u.y = end.y;
       u.previous = { ...end };

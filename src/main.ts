@@ -287,10 +287,27 @@ async function boot(): Promise<void> {
   const soundMix = readSoundMix();
   let playerSettings: PlayerSettings = loadPlayerSettings();
   view.setAccessibility(playerSettings.colorVision, playerSettings.reducedMotion);
+  view.setCameraLockMode(playerSettings.cameraLockMode, world.hero);
+  view.locked = playerSettings.defaultCameraMode === 'locked';
+  if (view.locked) view.recenterLockedCamera(world.hero);
+  else if (restored) view.recenter(world.hero);
   const audio = new GameAudio(world.events);
   audio.enabled = soundEnabled;
   audio.setMix(soundMix);
   const recorder = new MatchReplayRecorder(world, 30 * TICK_RATE);
+  const stepLiveMatch = (ticks = 1) => {
+    if (!playerSettings.moveCameraOnRevive || view.locked) {
+      recorder.step(ticks);
+      return;
+    }
+    const hero = world.hero;
+    // Practice advancement can contain both death and respawn in the same batch.
+    for (let i = 0; i < ticks && !world.winner; i++) {
+      const wasWaitingToRespawn = hero.respawnTick !== null;
+      recorder.step();
+      if (wasWaitingToRespawn && hero.respawnTick === null) view.recenter(hero);
+    }
+  };
   let replayPlayer: MatchReplayPlayer | null = null;
   const activeWorld = () => replayPlayer?.world ?? world;
   const sessionAbort = new AbortController();
@@ -367,7 +384,8 @@ async function boot(): Promise<void> {
     hud.setWorld(nextPlayer.world, true);
     input!.setWorld(nextPlayer.world, true);
     audio.syncWorld(nextPlayer.world);
-    view.recenter(nextPlayer.world.hero);
+    if (view.locked) view.recenterLockedCamera(nextPlayer.world.hero);
+    else view.recenter(nextPlayer.world.hero);
     setPaused(false);
     hud.update(frameRate.value);
     requestFrame();
@@ -379,7 +397,8 @@ async function boot(): Promise<void> {
     hud.setWorld(world, false);
     input!.setWorld(world, false);
     audio.syncWorld(world);
-    view.recenter(world.hero);
+    if (view.locked) view.recenterLockedCamera(world.hero);
+    else view.recenter(world.hero);
     hud.toggleModal(world.winner ? 'result' : 'pause');
     hud.focusModal();
     setPaused(true);
@@ -436,7 +455,7 @@ async function boot(): Promise<void> {
       },
       practiceTool: (action: PracticeToolAction) => {
         if (action === 'fast-forward-30s') {
-          recorder.step(30 * TICK_RATE);
+          stepLiveMatch(30 * TICK_RATE);
           checkpoints?.checkpoint(world.tick, !!world.winner);
           hud.update(frameRate.value);
           requestFrame();
@@ -540,11 +559,15 @@ async function boot(): Promise<void> {
       updatePlayerSettings: (next) => {
         playerSettings = savePlayerSettings(next);
         view.setAccessibility(playerSettings.colorVision, playerSettings.reducedMotion);
+        view.setCameraLockMode(playerSettings.cameraLockMode, activeWorld().hero);
+        requestFrame();
         return playerSettings;
       },
       resetPlayerSettings: () => {
         playerSettings = resetPlayerSettings();
         view.setAccessibility(playerSettings.colorVision, playerSettings.reducedMotion);
+        view.setCameraLockMode(playerSettings.cameraLockMode, activeWorld().hero);
+        requestFrame();
         return playerSettings;
       },
       exportReplay: async () => {
@@ -606,10 +629,7 @@ async function boot(): Promise<void> {
     world.snapshot()
   );
   input = new GameInput(world, view, hud, () => audio.unlock(), () => playerSettings);
-  if (restored) {
-    view.recenter(world.hero);
-    hud.root.querySelector('.welcome')?.remove();
-  }
+  if (restored) hud.root.querySelector('.welcome')?.remove();
   window.addEventListener('resize', () => view.resize(), { signal });
   let baronAudioRequested = baronEncounter;
   const EARLY_5V5_DEFER_TICK = 5000;
@@ -1041,7 +1061,7 @@ async function boot(): Promise<void> {
       accumulator += dt;
       let steps = 0;
       while (accumulator >= DT && steps < 6) {
-        recorder.step(1);
+        stepLiveMatch();
         accumulator -= DT;
         steps++;
       }

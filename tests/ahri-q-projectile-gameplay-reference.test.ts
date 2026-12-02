@@ -8,6 +8,7 @@ import {
   Q_PROJECTILE_GAMEPLAY_CASES,
   qProjectileGameplaySamples,
 } from './helpers/ahri-q-projectile-gameplay';
+import { withFlashFacing } from './helpers/flash-facing-archive';
 test('Q projectile visual preparation preserves complete independently archived gameplay projections', () => {
   const hash = (raw: string | Buffer) => createHash('sha256').update(raw).digest('hex');
   expect(hash(readFileSync('tests/helpers/ahri-q-projectile-gameplay.ts'))).toBe(
@@ -25,6 +26,8 @@ test('Q projectile visual preparation preserves complete independently archived 
         return { tick, sha256: hash(JSON.stringify(previous)) };
       }
     );
-    expect(actual, scenario).toEqual(reference.cases.find((c) => c.scenario === scenario)!.samples);
+    expect(actual, scenario).toEqual(
+      withFlashFacing(reference.cases.find((c) => c.scenario === scenario)!.samples)
+    );
   }
 });

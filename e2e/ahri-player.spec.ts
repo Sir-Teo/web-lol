@@ -117,6 +117,7 @@ test('Ahri player owns the HUD, local Q guide and committed keyboard cast', asyn
       rank
     );
     if (rank === 2 || rank === 4) {
+      await page.mouse.move(10, 10);
       await page.locator('[data-ability="e"]').hover();
       await expect(page.locator('#ability-tooltip')).toContainText(
         rank === 2 ? '1.35 seconds' : '1.65 seconds'
@@ -177,7 +178,7 @@ test('Ahri player owns the HUD, local Q guide and committed keyboard cast', asyn
   );
 });
 
-test('W is instant, E/R use their own guides and R charge feedback follows free recasts and Essence', async ({
+test('W is instant, E shows its guide, and Spirit Rush quick-casts and updates its charges', async ({
   page,
 }, info) => {
   test.setTimeout(120000);
@@ -221,15 +222,13 @@ test('W is instant, E/R use their own guides and R charge feedback follows free 
   expect(eCast.clip).toBe('spell3_north');
   await step(page, 15);
   await page.evaluate(() => (window as any).__GAME__.setPaused(false));
-  await aimAt(page);
+  await aimAt(page, 350, 0);
   await page.keyboard.down('r');
-  await expect
-    .poll(() => page.evaluate(() => (window as any).__GAME__.view.aimLine.geometry.drawRange.count))
-    .toBe(35);
-  await page.screenshot({ path: info.outputPath('ahri-player-r-aim.png') });
-  await page.keyboard.up('r');
+  await expect(page.locator('#battlefield')).not.toHaveClass(/aiming/);
   await step(page);
   await expect(page.locator('[data-ability="r"] .ability-charges')).toHaveText('2');
+  await aimAt(page, 0, 350);
+  await page.keyboard.up('r');
   await expect(page.locator('[data-ability="r"] .ability-cost')).toHaveText('');
   const first = await page.evaluate(() => {
     const g = (window as any).__GAME__;
@@ -240,14 +239,30 @@ test('W is instant, E/R use their own guides and R charge feedback follows free 
     };
   });
   expect(first.clip).toBe('spell4');
+  expect(first.rush.bursts[0].destination.x).toBeCloseTo(350, -1);
+  expect(first.rush.bursts[0].destination.y).toBeCloseTo(0, -1);
   await step(page, 60);
   await expect(page.locator('[data-ability="r"] .cooldown-text')).toHaveText('RECAST');
+  const controls = page.getByRole('button', { name: 'Controls & accessibility', exact: true });
+  if (!(await controls.isVisible())) await page.locator('#pause-button').click();
+  await controls.click();
+  await page.getByRole('button', { name: 'Normal cast', exact: true }).click();
+  const rMode = page.getByRole('combobox', { name: 'Ultimate R', exact: true });
+  await expect(rMode).toHaveValue('quick');
+  await expect(rMode).toBeDisabled();
+  await expect(rMode).toHaveAccessibleDescription(/always use Quick cast/);
+  await page.getByRole('button', { name: 'Rebind Ultimate R', exact: true }).click();
+  await page.keyboard.press('z');
+  await page.keyboard.press('Escape');
   await page.evaluate(() => (window as any).__GAME__.setPaused(false));
-  await aimAt(page);
-  await page.keyboard.down('r');
-  await page.keyboard.up('r');
+  await page.locator('[data-ability="r"]').hover();
+  await expect(page.locator('#ability-tooltip')).toContainText('Aim, then press Z to cast.');
+  await aimAt(page, 350, 300);
+  await page.keyboard.down('z');
+  await expect(page.locator('#battlefield')).not.toHaveClass(/aiming/);
   await step(page);
   await expect(page.locator('[data-ability="r"] .ability-charges')).toHaveText('1');
+  await page.keyboard.up('z');
   const restored = await page.evaluate(() => {
     const g = (window as any).__GAME__,
       w = g.world;

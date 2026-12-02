@@ -5,6 +5,7 @@ import { World } from '../src/simulation/world';
 import { PRACTICE_FIXTURE } from '../src/content/practice-fixture';
 import reference from '../docs/reference/ahri-attack-gameplay-reference.json';
 import { ATTACK_GAMEPLAY_CASES, attackGameplaySamples } from './helpers/ahri-attack-gameplay';
+import { withFlashFacing } from './helpers/flash-facing-archive';
 
 // Normalize only the new lifecycle presentation field on the current side.
 // Frozen gameplay helper, producer and expected hashes remain unchanged.
@@ -41,6 +42,6 @@ test('Attack audio work preserves 120 complete archived gameplay projections', (
       tick,
       sha256: createHash('sha256').update(state).digest('hex'),
     }));
-    expect(actual, scenario).toEqual(expected.samples);
+    expect(actual, scenario).toEqual(withFlashFacing(expected.samples));
   }
 });

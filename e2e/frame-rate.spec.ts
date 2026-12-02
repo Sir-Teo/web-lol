@@ -1,6 +1,53 @@
 import { expect, test } from '@playwright/test';
 import { writeFile } from 'node:fs/promises';
 
+test('FPS display uses Ctrl+F and the same persistent menu setting', async ({ page }) => {
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  const fps = page.locator('#fps');
+  const option = button('Show FPS and Latency');
+  const pause = async () => {
+    await page.locator('#pause-button').click();
+    await button('Controls & accessibility').click();
+  };
+  const ready = () => page.locator('#loading').waitFor({ state: 'detached' });
+  const resume = button('Return to the Rift');
+  const leaveControls = async () => {
+    await button('Back to pause menu').click();
+    await resume.click();
+  };
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+
+  await page.goto('/');
+  await ready();
+  await expect(fps).toHaveText(/^[1-9]\d* FPS$/);
+  const readout = await fps.boundingBox();
+  const score = await page.locator('.match-top').boundingBox();
+  if (!readout || !score) throw new Error('Expected the readout and score strip');
+  expect(readout.y).toBeGreaterThanOrEqual(score.y + score.height);
+  expect(readout.x + readout.width).toBeGreaterThan(score.x + score.width / 2);
+
+  await page.locator('#battlefield').press('Control+f');
+  await expect(fps).toBeHidden();
+  await pause();
+  await expect(option).toHaveAttribute('aria-pressed', 'false');
+  await option.click();
+  await expect(fps).toBeVisible();
+  await expect(option).toHaveAttribute('aria-pressed', 'true');
+  await leaveControls();
+  await page.locator('#battlefield').press('Control+f');
+  await expect(fps).toBeHidden();
+
+  await page.reload();
+  await ready();
+  await expect(fps).toBeHidden();
+  await button('Controls & accessibility').click();
+  await expect(option).toHaveAttribute('aria-pressed', 'false');
+  await button('Reset defaults').click();
+  await expect(fps).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test('HUD measures slow presentation in wall time without extending simulation catch-up', async ({
   page,
 }, info) => {

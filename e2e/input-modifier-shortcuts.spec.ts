@@ -12,7 +12,7 @@ async function setup(page: any) {
     const { GameInput } = await import('/src/input/input.ts'),
       canvas = document.querySelector('canvas')!,
       root = document.querySelector('#hud')!,
-      reading = { commands: [] as any[], events: [] as any[], unlocks: 0 };
+      reading = { commands: [] as any[], events: [] as any[], unlocks: 0, fpsToggles: 0 };
     const world: any = {
       hero: { x: 0, y: 0, champion: 'ashe', team: 'blue' },
       player: { id: 1, trinket: { kind: 'ward' } },
@@ -34,6 +34,7 @@ async function setup(page: any) {
       scoreboard: () => {},
       toggleModal: () => {},
       closeModal: () => {},
+      toggleFpsDisplay: () => reading.fpsToggles++,
     };
     (window as any).__MODIFIER_INPUT__ = {
       reading,
@@ -52,7 +53,7 @@ async function setup(page: any) {
   });
   await page.locator('#battlefield').focus();
 }
-for (const shortcut of ['Control+f', 'Meta+f', 'Alt+f'])
+for (const shortcut of ['Meta+f', 'Alt+f'])
   test(`${shortcut} remains a browser shortcut without a Heal command`, async ({ page }, info) => {
     await setup(page);
     await page.keyboard.press(shortcut);
@@ -66,6 +67,22 @@ for (const shortcut of ['Control+f', 'Meta+f', 'Alt+f'])
     expect(reading.unlocks).toBe(0);
     expect(reading.events.find((e: any) => e.key === 'f').prevented).toBe(false);
   });
+test('Ctrl+F is reserved only on the focused battlefield', async ({ page }) => {
+  await setup(page);
+  await page.keyboard.down('Control');
+  await page.keyboard.down('f');
+  await page.keyboard.down('f');
+  await page.keyboard.up('f');
+  await page.keyboard.up('Control');
+  await page.locator('#trinket').focus();
+  await page.keyboard.press('Control+f');
+  const reading = await page.evaluate(() => (window as any).__MODIFIER_INPUT__.reading);
+  expect(reading.events.filter((e: any) => e.key === 'f').map((e: any) => e.prevented))
+    .toEqual([true, true, false]);
+  expect(reading.fpsToggles).toBe(1);
+  expect(reading.commands).toEqual([]);
+  expect(reading.unlocks).toBe(0);
+});
 test('Ctrl learning stays reserved while normal game keys still dispatch', async ({
   page,
 }, info) => {

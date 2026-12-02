@@ -5,6 +5,7 @@ import { World } from '../src/simulation/world';
 import { PRACTICE_FIXTURE } from '../src/content/practice-fixture';
 import reference from '../docs/reference/ahri/r-visual-gameplay-reference.json';
 import { R_VISUAL_GAMEPLAY_CASES, rVisualGameplaySamples } from './helpers/ahri-r-visual-gameplay';
+import { withFlashFacing } from './helpers/flash-facing-archive';
 const hash = (raw: string | Buffer) => createHash('sha256').update(raw).digest('hex');
 test('R visual baseline keeps its frozen helper and archive-only producer identities', () => {
   expect(hash(readFileSync('tests/helpers/ahri-r-visual-gameplay.ts'))).toBe(
@@ -18,7 +19,7 @@ test('R visual baseline keeps its frozen helper and archive-only producer identi
 for (const scenario of R_VISUAL_GAMEPLAY_CASES)
   test('R observer preserves complete archived state and exact restore: ' + scenario, () => {
     const samples = rVisualGameplaySamples(World, PRACTICE_FIXTURE, scenario);
-    const expected = reference.cases.find((c) => c.scenario === scenario)!.samples;
+    const expected = withFlashFacing(reference.cases.find((c) => c.scenario === scenario)!.samples);
     expect(samples.map(({ tick, state }) => ({ tick, sha256: hash(state) }))).toEqual(expected);
     const field = (tick: number) => ({
       ...PRACTICE_FIXTURE,

@@ -3,9 +3,9 @@
 Use `/?scene=fixture&champion=ahri` with the development server. This adds a
 human-controlled Ahri to the separate practice fixture, using her existing
 [Q](AHRI-Q.md), [W](AHRI-W.md), [E](AHRI-E.md), [R](AHRI-R.md) and
-[Essence Theft](AHRI-PASSIVE.md) controllers. Ordinary production selection remains
-Ashe/Lux; Ahri's Rift roster, role AI, native presentation and full kit delivery
-remain unfinished.
+[Essence Theft](AHRI-PASSIVE.md) controllers. This page describes the historical
+practice fixture; [Milestone 6](MILESTONE-6.md) records Ahri's later production
+Rift selection.
 
 ## Player controls and feedback
 
@@ -17,10 +17,12 @@ remain unfinished.
   the existing cancellation behavior. They do not inherit Focus or Hawkshot input.
 - W activates immediately. Its own icon, name, mana/cooldown and movement/fire
   description replace the ordinary Volley controls.
-- Hold R and release toward a point. The guide shows the corrected landing
-  footprint, using the same bounded endpoint policy as the controller. Its guide
-  uses the simulated 500-unit maximum, separately from the retained root display
-  value 450. It does not inherit Crystal Arrow's long corridor.
+- Aim on the battlefield and press the R binding to dash. Spirit Rush always
+  uses quick cast, on activation and recast, as documented in the
+  [reference revision in effect for Patch 26.18](https://wiki.leagueoflegends.com/en-us/Template:Data_Ahri/Spirit_Rush?oldid=4007764).
+  There is no held guide. The R setting is locked for Ahri without replacing the
+  saved override for other champions. Dash range and endpoint correction are
+  unchanged; native input latency remains unmeasured.
 - R displays stored casts, free recast cost, the active recast window and its
   one-second lockout. Champion Essence updates that feedback after consumption.
   The Essence counter is shown in the title row and describes current-level/AP

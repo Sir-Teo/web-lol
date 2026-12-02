@@ -61,6 +61,30 @@ test('restores active combat, missiles, queued commands, random state and disabl
   expect(restored.hero.nextThink).toBe(Infinity);
 });
 
+test('Milestone 11 checkpoints retain existing facing and apply the new rules to queued Flash', () => {
+  const world = new World(false);
+  world.nextWaveTick = Infinity;
+  Object.assign(world.hero, { x: 0, y: 0, previous: { x: 0, y: 0 }, facing: 0 });
+  world.enqueue({ type: 'cast', unit: world.hero.id, ability: 'd', point: { x: 200, y: 0 } });
+  const saved = world.snapshot();
+  const legacy = {
+    ...JSON.parse(saved),
+    version: 190,
+    ruleset: '578c93f0c76c1740a83fb7617b08563944ecf406bc06902ccdc6739c9347f326',
+  };
+  const resumed = World.fromSnapshot(JSON.stringify(legacy), world.battlefield);
+  expect(resumed.snapshot()).toBe(saved);
+  resumed.step();
+  expect(resumed.hero).toMatchObject({ x: 200, y: 0, facing: Math.PI / 2 });
+  world.step(120);
+  resumed.step(119);
+  expect(resumed.snapshot()).toBe(world.snapshot());
+  legacy.ruleset = 'f'.repeat(64);
+  expect(() => World.fromSnapshot(JSON.stringify(legacy), world.battlefield)).toThrow(
+    /game version/
+  );
+});
+
 test('restores full-Rift queued waves and terrain navigation without changing the future', () => {
   const w = new World(true, rift);
   w.step(30 * 60 + 1);

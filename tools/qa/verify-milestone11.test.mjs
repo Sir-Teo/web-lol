@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { verifyMilestone11 } from './verify-milestone11.mjs';
+import { offlinePack } from '../offline-pack.ts';
 
 test('Milestone 11 verifier accepts canonical schema-190 ledger, 100-seed public cohort, 8-seed original parity cohort, 3-browser acceptance, budgets, and REA receipts', () => {
   const result = verifyMilestone11();
@@ -27,6 +28,31 @@ test('Milestone 11 verifier accepts canonical schema-190 ledger, 100-seed public
   assert.equal(result.reaRecords, 2);
 });
 
+test('a later build can reuse the ruleset but cannot pass as the historical release pack', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm11-current-pack-'));
+  try {
+    const html = join(dir, 'index.html');
+    writeFileSync(html, 'Current build');
+    const plugin = offlinePack();
+    plugin.configResolved({ root: dir, build: { outDir: '.' } });
+    plugin.closeBundle();
+    const { id } = JSON.parse(readFileSync(join(dir, 'offline-pack.json'), 'utf8'));
+
+    const result = verifyMilestone11(undefined, { packDirectory: dir });
+    assert.equal(result.auditedPack, id);
+    assert.equal(result.packVerified, false);
+    assert.throws(
+      () => verifyMilestone11(undefined, { packDirectory: dir, requireReleasePack: true }),
+      /Offline pack ID differs from Milestone 11 release/
+    );
+
+    writeFileSync(html, 'Changed build');
+    assert.throws(() => verifyMilestone11(undefined, { packDirectory: dir }), /File hash differs/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Milestone 11 verifier fails closed on ruleset drift, simulation regression, 100-seed cohort tampering, original-lineup tick drift, missing browser gate, REA mismatch, or tampered sources', () => {
   const dir = mkdtempSync(join(tmpdir(), 'm11-verify-'));
   try {
@@ -39,6 +65,12 @@ test('Milestone 11 verifier fails closed on ruleset drift, simulation regression
     const rulesetPath = join(dir, 'bad-ruleset.json');
     writeFileSync(rulesetPath, JSON.stringify(badRuleset));
     assert.throws(() => verifyMilestone11(rulesetPath), /Ruleset fingerprint/);
+
+    const badPack = structuredClone(base);
+    badPack.pack.id = badPack.offline.packId = '0'.repeat(64);
+    const packPath = join(dir, 'bad-pack.json');
+    writeFileSync(packPath, JSON.stringify(badPack));
+    assert.throws(() => verifyMilestone11(packPath), /release pack receipt drifted/);
 
     const badSim = structuredClone(base);
     badSim.performance.simulationP95MsPerTick = 1.5;

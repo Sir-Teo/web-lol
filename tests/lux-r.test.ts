@@ -115,6 +115,7 @@ test('Flash during R preserves the original beam and cast animation through save
   w.enqueue({ type: 'cast', unit: lux.id, ability: 'd', point: { x: 0, y: 400 } });
   w.step();
   expect(lux.y).toBe(400);
+  expect(lux.facing).toBe(0);
   expect(state.castAnimation).toEqual({ ability: 'r', startTick: 1 });
   expect(state.pendingCast!.origin).toEqual({ x: 0, y: 0 });
   const restored = World.fromSnapshot(w.snapshot(), w.battlefield);

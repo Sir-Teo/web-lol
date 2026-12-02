@@ -152,9 +152,11 @@ test('both parent kills can leave an empty pending camp without starting respawn
   const w = lane(),
     { camp, parents } = pack(w);
   const before = { gold: w.player.gold, xp: w.player.xp };
+  Object.assign(w.hero, parents[0].monster!.home);
   for (const u of parents) kill(w, u.id);
   expect(camp.unitIds.every((id) => id === null)).toBe(true);
   expect(camp.nextSpawnTick).toBeNull();
+  expect(camp.knownRespawnTicks.blue).toBeNull();
   expect(camp.splitWaves).toHaveLength(2);
   expect(w.player.gold - before.gold).toBe(25);
   expect(w.player.cs).toBe(2.5);
@@ -164,11 +166,17 @@ test('both parent kills can leave an empty pending camp without starting respawn
   expect(pack(w).children).toHaveLength(6);
   expect(copy.snapshot()).toBe(w.snapshot());
   const childGold = w.player.gold;
-  for (const u of pack(w).children) kill(w, u.id);
+  const children = pack(w).children;
+  for (const u of children.slice(0, -1)) kill(w, u.id);
+  expect(camp.knownRespawnTicks.blue).toBeNull();
+  const last = children.at(-1)!;
+  expect(w.visible(last, 'blue')).toBe(true);
+  kill(w, last.id);
   expect(w.player.gold - childGold).toBe(84);
   expect(w.player.xp - before.xp).toBe(121);
   expect(w.player.cs).toBe(4);
   expect(camp.nextSpawnTick).toBe(w.tick + 8100);
+  expect(camp.knownRespawnTicks.blue).toBe(camp.nextSpawnTick);
   expect(camp.splitWaves).toEqual([]);
 });
 

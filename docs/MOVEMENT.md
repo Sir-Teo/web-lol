@@ -55,6 +55,8 @@ Hawkshot (E) and Enchanted Crystal Arrow (R) now use minimap coordinates when ai
 
 The HUD's minimap coordinate conversion is shared by spell aiming, camera clicks and movement orders, using the displayed rectangle and battlefield extent. Pointer tracking spans the battlefield and HUD, allowing a held E/R to move between them. Releasing over another HUD panel, or releasing a spell without minimap support over the minimap, submits no cast; it does not reuse the last battlefield position. Actual canvas hit-testing also prevents Heal from selecting a unit behind a HUD panel. Minimap hover and spell release do not move or unlock the camera. Right-click minimap movement cancels a held cast, consistent with battlefield right-click cancellation. Escape still cancels targeting.
 
+With **Allow minimap movement** disabled, right-click, Shift + right-click, and quick attack-move cannot send a movement order from the minimap. An ignored minimap right-click leaves a held cast intact. Left-click camera navigation and supported minimap casts still use the same coordinates.
+
 This implements the current hold-to-aim/release-to-cast input mode. Reference parity for alternate cast modes, minimap unit-target priority, modifiers and detailed pointer cancellation remains unverified. The controls panel now describes E/R minimap use.
 
 Four Chrome scenarios verify both spells on the full Rift at laptop size, projected aim/cast direction and Hawkshot endpoint, unchanged camera, transitions through HUD/minimap/battlefield, unsupported casts, Escape, and right-click cancellation. Existing control and hovered-ally Heal checks remain passing.
