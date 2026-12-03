@@ -1,19 +1,77 @@
-import { DRAGON_PIT_POINT } from '../content/epic-objectives';
+import { baronReadyTick, RIFT_BARON } from '../content/baron';
+import { EPIC_OBJECTIVE_TIMING, TOP_PIT_POINT } from '../content/epic-objectives';
 import { RIFT_CAMPS } from '../content/rift-camps';
 import { TICK_RATE } from '../content/rules';
+import { RIVER_SIDES, SCUTTLER_POLICY, SCUTTLER_SOURCE } from '../content/scuttler-policy';
 import type { Vec2 } from '../simulation/math';
 import type { World } from '../simulation/world';
 
 type CampMarker = { point: Vec2; seconds: number | null };
+const campCueSeconds = 30;
 
 export function dragonCountdownTick(world: World): number | null {
   const readyTick = world.riftObjectives?.dragon.nextReadyTick;
   return readyTick !== undefined && readyTick > world.tick ? readyTick : null;
 }
 
+export function baronCountdownTick(world: World): number | null {
+  const objective = world.riftBaron;
+  if (!objective || world.tick < EPIC_OBJECTIVE_TIMING.heraldDespawnTick) return null;
+  const clear = objective.lastClear;
+  // Use the scoreboard's knowledge boundary, not the live state of the pit.
+  if (clear && clear.team !== world.hero.team) return null;
+  const readyTick = baronReadyTick(clear?.tick ?? null);
+  return readyTick > world.tick ? readyTick : null;
+}
+
+export function topPitCountdown(world: World) {
+  const { tick } = world;
+  const timing = EPIC_OBJECTIVE_TIMING;
+  if (world.riftObjectives && tick < timing.voidgrubDespawnTick) {
+    const readyTick = world.riftObjectives.voidgrubs.nextReadyTick;
+    if (readyTick !== null && readyTick > tick)
+      return { objective: 'Voidgrubs', readyTick, point: TOP_PIT_POINT } as const;
+  } else if (world.riftObjectives && tick < timing.heraldFirstReadyTick) {
+    return {
+      objective: 'Rift Herald',
+      readyTick: timing.heraldFirstReadyTick,
+      point: TOP_PIT_POINT,
+    } as const;
+  }
+  const readyTick = baronCountdownTick(world);
+  return readyTick === null
+    ? null
+    : ({ objective: 'Baron Nashor', readyTick, point: RIFT_BARON.point } as const);
+}
+
+export function scuttlerCountdowns(world: World) {
+  const { scuttlers, tick } = world;
+  if (!scuttlers) return [];
+  const opening = tick < SCUTTLER_POLICY.firstReadyTick;
+  return RIVER_SIDES.flatMap((side) => {
+    let readyTick: number | undefined;
+    if (opening) readyTick = SCUTTLER_POLICY.firstReadyTick;
+    else if (scuttlers.pending?.side === side) readyTick = scuttlers.pending.readyTick;
+    else {
+      const id = scuttlers.unitIds[side];
+      const crab = id === null ? undefined : world.unit(id);
+      if (crab?.kind === 'monster' && world.alive(crab)) readyTick = crab.monster.spawn?.readyTick;
+    }
+    // The chosen river stays private until the public cue, including in advanced mode.
+    if (
+      readyTick === undefined ||
+      readyTick <= tick ||
+      (!opening && readyTick - tick > campCueSeconds * TICK_RATE)
+    )
+      return [];
+    const point = SCUTTLER_SOURCE.camps.find((camp) => camp.id === `${side}-scuttler`)!.point;
+    return [{ side, point, readyTick }];
+  });
+}
+
 export function minimapCampMarkers(world: World): CampMarker[] {
   const { tick } = world;
-  return world.jungleCamps.map((camp) => {
+  const markers: CampMarker[] = world.jungleCamps.map((camp) => {
     const def = RIFT_CAMPS.find((entry) => entry.id === camp.id)!;
     const readyTick =
       tick < def.firstReadyTick ? def.firstReadyTick : camp.knownRespawnTicks[world.hero.team];
@@ -22,6 +80,9 @@ export function minimapCampMarkers(world: World): CampMarker[] {
       seconds: readyTick === null ? null : Math.ceil((readyTick - tick) / TICK_RATE),
     };
   });
+  for (const { point, readyTick } of scuttlerCountdowns(world))
+    markers.push({ point, seconds: Math.ceil((readyTick - tick) / TICK_RATE) });
+  return markers;
 }
 
 function countdownStyle(ctx: CanvasRenderingContext2D): void {
@@ -45,22 +106,17 @@ function drawCountdown(
   ctx.fillText(time, x, y);
 }
 
-export function drawMinimapDragonTimer(
+export function drawMinimapObjectiveCountdown(
   ctx: CanvasRenderingContext2D,
-  world: World,
-  position: (point: Vec2) => Vec2,
+  tick: number,
+  readyTick: number | null,
+  position: Vec2,
   urgent: string
 ): void {
-  const readyTick = dragonCountdownTick(world);
   if (readyTick === null) return;
   ctx.save();
   countdownStyle(ctx);
-  drawCountdown(
-    ctx,
-    Math.ceil((readyTick - world.tick) / TICK_RATE),
-    position(DRAGON_PIT_POINT),
-    urgent
-  );
+  drawCountdown(ctx, Math.ceil((readyTick - tick) / TICK_RATE), position, urgent);
   ctx.restore();
 }
 
@@ -74,10 +130,8 @@ export function drawMinimapCampMarkers(
 ): void {
   ctx.save();
   ctx.lineWidth = 1;
-  countdownStyle(ctx);
   for (const { point, seconds } of markers) {
-    const projected = position(point);
-    const { x, y } = projected;
+    const { x, y } = position(point);
     if (seconds === null) {
       ctx.save();
       ctx.translate(x, y);
@@ -87,10 +141,7 @@ export function drawMinimapCampMarkers(
       ctx.fillRect(-2.2, -2.2, 4.4, 4.4);
       ctx.strokeRect(-2.2, -2.2, 4.4, 4.4);
       ctx.restore();
-    } else if (textTimers) {
-      drawCountdown(ctx, seconds, projected, urgent);
-      ctx.lineWidth = 1;
-    } else if (seconds <= 30) {
+    } else if (!textTimers && seconds <= campCueSeconds) {
       ctx.fillStyle = seconds <= 10 ? urgent : '#a9b5b7';
       ctx.beginPath();
       ctx.moveTo(x - 3, y - 4);
@@ -103,6 +154,20 @@ export function drawMinimapCampMarkers(
       ctx.closePath();
       ctx.fill();
     }
+  }
+  ctx.restore();
+}
+
+export function drawMinimapCampCountdowns(
+  ctx: CanvasRenderingContext2D,
+  markers: CampMarker[],
+  position: (point: Vec2) => Vec2,
+  urgent: string
+): void {
+  ctx.save();
+  countdownStyle(ctx);
+  for (const { point, seconds } of markers) {
+    if (seconds !== null) drawCountdown(ctx, seconds, position(point), urgent);
   }
   ctx.restore();
 }

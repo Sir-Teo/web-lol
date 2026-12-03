@@ -7,7 +7,7 @@ type CameraDraw = {
   timeMs: number;
   wheels: { deltaY: number; frame: number; prevented: boolean }[];
 };
-type CameraWindow = Window & { cameraDraw: CameraDraw };
+type CameraWindow = typeof window & { cameraDraw: CameraDraw };
 
 export async function observeMinimapViewport(page: Page) {
   await page.addInitScript(() => {

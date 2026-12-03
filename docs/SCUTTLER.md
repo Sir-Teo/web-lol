@@ -62,14 +62,22 @@ for the clip's rounded 59-tick retention. There is no authored attack/death atom
 clip. Source shrine rendering, native hiding/death transition, later forms,
 lighting, materials, sounds and pixel comparison remain open.
 
-Hold **Tab** to see the first Scuttler countdown on the scoreboard. After the
-opening spawn, it lists Scuttlers and shrine timers only while they are in
-your team's vision. It never shows a hidden kill, the next chosen river, or
-a later spawn countdown derived from hidden match state.
+Hold **Tab** to see the opening Scuttler countdown on the scoreboard and both
+opening locators on the minimap. After both opening Scuttlers die, the minimap
+and scoreboard announce the selected river for its final 30 seconds, including
+through emergence. The [camp reference](https://wiki.leagueoflegends.com/en-us/Rift_Scuttler_camp)
+describes the public advance cue; the exact interval in the frozen client is
+unverified. The web build uses the 30-second basic camp window. Before that,
+even advanced text mode cannot reveal the chosen river. Live Scuttlers and
+shrine timers still require team vision.
 
-## Persistence and verification
+The minimap cue respects **Show Neutral Camps**. It uses a basic hourglass
+(gold in the final 10 seconds) or text with **Tab** or **Enable All Camp Timers**.
+The scoreboard's river announcement is independent of these minimap settings.
 
-Schema 97 introduced the controller state. Current schema 98 retains its initial
+## Lane-match milestone verification (historical)
+
+Schema 97 introduced the controller state. At that milestone, schema 98 retained the initial
 deaths, current IDs, selected side,
 selection streak, pending death/ready ticks, shrines and speed buffs. Per-unit
 state retains river, waypoint/direction, think/graze/flee and damage clocks.

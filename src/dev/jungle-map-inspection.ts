@@ -1,5 +1,4 @@
 import * as THREE from 'three';
-import type { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import catalog from '../content/jungle-map-inspection.json';
 import './jungle-map-inspection.css';
 
@@ -24,7 +23,7 @@ export class JungleMapInspection {
     host: HTMLElement,
     scene: THREE.Scene,
     private camera: THREE.PerspectiveCamera,
-    private controls: OrbitControls,
+    aimCamera: (target: THREE.Vector3, distance: number) => void,
     private canvas: HTMLCanvasElement
   ) {
     this.group.name = 'Jungle client-source annotations';
@@ -71,9 +70,11 @@ export class JungleMapInspection {
     this.panel.className = 'jungle-source-panel';
     this.panel.setAttribute('aria-label', 'Jungle source inspection');
     this.panel.innerHTML = `<h2>Jungle source inspection</h2>
-      <p>18 client camp anchors. Live camp spawning and combat remain unfinished.</p>
-      <label>Selected anchor <select id="jungle-camp"></select></label>
-      <button id="jungle-focus">Show selected anchor</button>
+      <div class="jungle-source-controls">
+        <label>Selected anchor <select id="jungle-camp"></select></label>
+        <button id="jungle-focus">Show selected anchor</button>
+      </div>
+      <p>18 terrain-source anchors. This view does not run the match simulation.</p>
       <label><input id="jungle-characters" type="checkbox"> Neutral character objects (53)</label>
       <label><input id="jungle-recommendations" type="checkbox"> Recommendation positions (16)</label>
       <p>Gold: camp anchors · Cyan: character objects · Pink: recommendations.</p>
@@ -92,12 +93,7 @@ export class JungleMapInspection {
       this.describe();
     });
     this.panel.querySelector('#jungle-focus')!.addEventListener('click', () => {
-      const target = this.worldPoint(this.selected.position);
-      this.controls.target.copy(target);
-      this.camera.position.copy(target).add(new THREE.Vector3(0, 28, 21));
-      this.controls.update();
-      for (const button of host.querySelectorAll('[data-view]'))
-        button.setAttribute('aria-pressed', 'false');
+      aimCamera(this.worldPoint(this.selected.position), 35);
     });
     for (const [selector, group] of [
       ['#jungle-characters', this.groups.characters],

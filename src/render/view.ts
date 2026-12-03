@@ -187,6 +187,13 @@ import { unitBarHeight } from './unit-bar-height';
 
 const PER_SIDE_CAMERA_LEAD = 470;
 const SEMI_LOCKED_MARGIN = 0.15;
+// OrderShopHitboxCenter and ChaosShopHitboxCenter in the pinned 16.18 Base_SRX source.
+const SHOPKEEPER_CENTERS = {
+  blue: [104.16827392578125, 162.00137329101562, 1188.4964599609375],
+  red: [13613.5302734375, 155.9956512451172, 14729.36328125],
+} as const;
+const SHOPKEEPER_MARKER_LIFT = 220;
+const SHOPKEEPER_HIT_RADIUS = 22;
 
 // Use the modeled guide lengths, not tooltip values or generic preview lengths.
 const FINITE_LINE_MISSILE_RANGES: Partial<
@@ -401,6 +408,7 @@ export class GameView {
   private lastFogTick = -100;
   private fogSampler?: FogSampler;
   private bars: HTMLDivElement;
+  private readonly shopkeeperMarker?: HTMLDivElement;
   /** Last presentation timestamp, available to development pose inspectors. */
   previousElapsed = 0;
   private terminalWorld?: World;
@@ -484,6 +492,16 @@ export class GameView {
     this.bars = document.createElement('div');
     this.bars.className = 'world-labels';
     host.append(this.bars);
+    if (battlefield.id === 'rift') {
+      const marker = document.createElement('div');
+      marker.className = 'shopkeeper-marker';
+      marker.hidden = true;
+      marker.setAttribute('aria-hidden', 'true');
+      marker.innerHTML =
+        '<span class="shopkeeper-coin">◆</span><span class="shopkeeper-caption">Item shop</span>';
+      this.bars.append(marker);
+      this.shopkeeperMarker = marker;
+    }
     this.scene.background = new THREE.Color(0x173531);
     if (battlefield.id === 'practice-fixture') this.scene.fog = new THREE.Fog(0x19352e, 65, 110);
     else this.camera.far = 600;
@@ -749,19 +767,58 @@ export class GameView {
     point: Vec2 & { structureTransform?: readonly number[] },
     elevation = 0
   ): { x: number; y: number; visible: boolean } {
-    this.projector
-      .set(
-        point.x * SCALE,
-        (point.structureTransform ? point.structureTransform[13] * SCALE : this.ground(point)) +
-          elevation,
-        point.y * SCALE
-      )
-      .project(this.camera);
+    return this.projectPosition(
+      point.x * SCALE,
+      (point.structureTransform ? point.structureTransform[13] * SCALE : this.ground(point)) +
+        elevation,
+      point.y * SCALE
+    );
+  }
+  private projectPosition(x: number, y: number, z: number) {
+    this.projector.set(x, y, z).project(this.camera);
     return {
       x: (this.projector.x + 1) * 0.5 * this.width,
       y: (1 - this.projector.y) * 0.5 * this.height,
       visible: this.projector.z > -1 && this.projector.z < 1,
     };
+  }
+  updateShopkeeper(team: Team | null, pointer: Vec2 | null): boolean {
+    const marker = this.shopkeeperMarker;
+    if (!marker) return false;
+    let hovered = false;
+    let visible = false;
+    if (team) {
+      const [x, height, z] = SHOPKEEPER_CENTERS[team];
+      const half = this.battlefield.half;
+      const point = this.projectPosition(
+        (x - half) * SCALE,
+        (height + SHOPKEEPER_MARKER_LIFT) * SCALE,
+        (half - z) * SCALE
+      );
+      const sx = Math.round(point.x);
+      const sy = Math.round(point.y);
+      const radius = SHOPKEEPER_HIT_RADIUS;
+      visible =
+        point.visible &&
+        sx >= radius &&
+        sx <= this.width - radius &&
+        sy >= radius &&
+        sy <= this.height - radius;
+      if (visible) {
+        const transform = `translate(${sx}px, ${sy}px)`;
+        if (marker.style.transform !== transform) marker.style.transform = transform;
+        hovered = pointer !== null && Math.hypot(sx - pointer.x, sy - pointer.y) <= radius;
+        if (hovered) {
+          const captionX = `${clamp(sx, 48, this.width - 48) - sx}px`;
+          if (marker.style.getPropertyValue('--shopkeeper-caption-x') !== captionX)
+            marker.style.setProperty('--shopkeeper-caption-x', captionX);
+          marker.toggleAttribute('data-caption-below', sy < 46);
+        }
+      }
+    }
+    if (marker.hidden === visible) marker.hidden = !visible;
+    marker.toggleAttribute('data-hovered', hovered);
+    return hovered;
   }
   pick(world: World, x: number, y: number, championsOnly = false): Unit | undefined {
     this.ray.setFromCamera(

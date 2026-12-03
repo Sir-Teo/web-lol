@@ -15,7 +15,7 @@ test('HUD and shop show whole spendable gold while purchases preserve the fracti
   await expect(page.locator('#gold')).toHaveText('500');
   await page.locator('#shop-button').click();
   await expect(page.locator('.shop-balance b')).toHaveText('◆ 500');
-  await page.locator('[data-buy="blade"]').click();
+  await page.locator('[data-buy="blade"]').click({ button: 'right' });
   await expect(page.locator('.shop-message')).toHaveText('Item purchased');
   await expect(page.locator('.shop-balance b')).toHaveText('◆ 50');
   expect(await page.evaluate(() => (window as any).__GAME__.world.player.gold)).toBeCloseTo(50.578);

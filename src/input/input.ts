@@ -249,8 +249,15 @@ export class GameInput {
       'pointerdown',
       (e) => {
         if (hud.paused || hud.modal) return;
-        canvas.focus({ preventScroll: true });
         this.pointer = { x: e.clientX, y: e.clientY };
+        if (e.button === 0 && e.isPrimary && this.updateShopkeeper(true) && !this.pick()) {
+          e.preventDefault();
+          this.heldOrder = null;
+          hud.toggleModal('shop');
+          this.updateHover();
+          return;
+        }
+        canvas.focus({ preventScroll: true });
         if (e.button === 1) {
           if (e.pointerType === 'mouse' && e.buttons === 4 && this.canDragCamera()) {
             this.cameraDrag = {
@@ -995,12 +1002,21 @@ export class GameInput {
     this.hitCache = { x: this.pointer.x, y: this.pointer.y, overCanvas };
     return overCanvas;
   }
+  private updateShopkeeper(underPointer: boolean): boolean {
+    const available = !this.readOnly && !this.hud.paused && !this.hud.modal && !this.world.winner;
+    const hover = underPointer && !this.aiming && !this.pointAim && !this.attackMove;
+    return this.view.updateShopkeeper(
+      available ? this.world.hero.team : null,
+      hover ? this.pointer : null
+    );
+  }
   updateHover(): void {
     const canvas = this.view.renderer.domElement;
-    const target =
-      this.inside && !this.hud.modal && this.pointerOverCanvas(canvas) ? this.pick() : undefined;
+    const overCanvas = this.inside && !this.hud.modal && this.pointerOverCanvas(canvas);
+    const target = overCanvas ? this.pick() : undefined;
     this.view.hovered = target?.id ?? null;
     canvas.classList.toggle('enemy-hover', !!target && target.team !== this.world.hero.team);
+    canvas.classList.toggle('shopkeeper-hover', this.updateShopkeeper(overCanvas && !target));
   }
   updateHoverAfterRender(): void {
     // Active gestures already refresh against this frame's poses before drawing.

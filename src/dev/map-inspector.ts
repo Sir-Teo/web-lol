@@ -7,12 +7,34 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { loadRift } from '../render/rift-assets';
 import './map-inspector.css';
 
+const navigationColors = {
+  brush: { label: 'Brush', color: '#58e283' },
+  wall: { label: 'Wall', color: '#f16c58' },
+  transparentWall: { label: 'Wall (lets sight through)', color: '#53d9f5' },
+  structure: { label: 'Structure footprint', color: '#ca9ef4' },
+  blueGate: { label: 'Blue-only passage', color: '#79a7ff' },
+  redGate: { label: 'Red-only passage', color: '#fb81bc' },
+  neutralVision: { label: 'No sight through gate', color: '#ffd36e' },
+} as const;
+type NavigationCategory = keyof typeof navigationColors;
+
 const host = document.querySelector<HTMLDivElement>('#map-root')!;
 host.innerHTML = `<header><div><small>REFERENCE INSPECTION · 16.18</small><h1>Summoner’s Rift</h1></div>
-<nav aria-label="Map viewpoints"><button data-view="overview">Overview</button><button data-view="blue">Blue base</button><button data-view="mid">Mid lane</button><button data-view="river">River</button><button data-view="red">Red base</button><button id="grid" aria-pressed="false">Navigation</button><a href="./">Practice game ↗</a></nav></header>
+<nav aria-label="Map viewpoints"><button data-view="overview">Overview</button><button data-view="blue">Blue base</button><button data-view="mid">Mid lane</button><button data-view="river">River</button><button data-view="red">Red base</button><button id="grid" aria-pressed="false" aria-controls="nav-legend" disabled>Navigation</button><a href="./">Practice game ↗</a></nav></header>
 <div id="status" role="status">Loading the full-resolution map…</div>
-<footer>Drag to orbit · Right-drag to pan · Scroll to zoom<span>Static terrain study · Buildings and effects pending</span></footer>`;
-const status = document.querySelector<HTMLDivElement>('#status')!;
+<footer><ul id="nav-legend" class="navigation-key" aria-label="Navigation legend" hidden>${Object.values(
+  navigationColors
+)
+  .map(({ label, color }) => `<li style="--nav-color:${color}">${label}</li>`)
+  .join(
+    ''
+  )}</ul><div>Drag to orbit · Right-drag to pan · Scroll to zoom</div><span>Static terrain study · Buildings and effects pending</span></footer>`;
+const status = host.querySelector<HTMLDivElement>('#status')!;
+const header = host.querySelector('header')!;
+const footer = host.querySelector('footer')!;
+const navigationButton = host.querySelector<HTMLButtonElement>('#grid')!;
+const navigationLegend = host.querySelector<HTMLUListElement>('#nav-legend')!;
+const viewButtons = [...host.querySelectorAll<HTMLButtonElement>('[data-view]')];
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight);
@@ -43,19 +65,110 @@ const views: Record<string, [number, number, number]> = {
   river: [10000, 4600, 48],
   red: [12500, 12500, 44],
 };
-function viewpoint(name: string): void {
-  const [x, z, distance] = views[name];
-  const target = new THREE.Vector3((x - 7425) * 0.01, 0, (7425 - z) * 0.01);
+let activeView: string | null = null;
+let overviewCorners: THREE.Vector3[] = [];
+let drawPending = true;
+const invalidate = () => {
+  drawPending = true;
+};
+
+function selectView(name: string | null): void {
+  activeView = name;
+  for (const button of viewButtons)
+    button.setAttribute('aria-pressed', String(button.dataset.view === name));
+}
+
+function updateProjection(): void {
+  const width = innerWidth;
+  const height = innerHeight;
+  camera.aspect = width / height;
+  if (activeView === 'jungle-anchor') {
+    const top = header.getBoundingClientRect().bottom;
+    const bottom = footer.getBoundingClientRect().top;
+    const panel = jungle?.panel.getBoundingClientRect();
+    const rightEdge = panel?.width ? panel.right + 12 : 0;
+    const lowerTop = panel?.height ? panel.bottom + 12 : top;
+    const useRight = (width - rightEdge) * (bottom - top) >= width * (bottom - lowerTop);
+    const left = useRight ? rightEdge : 0;
+    const upper = useRight ? top : lowerTop;
+    if (left < width && upper < bottom) {
+      const centerY = (upper + bottom) / 2 + Math.min(16, (bottom - upper) / 4);
+      camera.setViewOffset(width, height, -left / 2, height / 2 - centerY, width, height);
+    } else camera.clearViewOffset();
+    return;
+  }
+  if (activeView !== 'overview' || !overviewCorners.length) {
+    const view = camera.view;
+    if (view?.enabled)
+      camera.setViewOffset(
+        width,
+        height,
+        (view.offsetX * width) / view.fullWidth,
+        (view.offsetY * height) / view.fullHeight,
+        width,
+        height
+      );
+    else camera.updateProjectionMatrix();
+    return;
+  }
+  camera.zoom = 1;
+  camera.clearViewOffset();
+  const top = header.getBoundingClientRect().bottom;
+  const bottom = footer.getBoundingClientRect().top;
+  if (bottom <= top) return;
+
+  camera.updateMatrixWorld();
+  const projected = new THREE.Box2();
+  for (const corner of overviewCorners) {
+    const point = corner.clone().project(camera);
+    projected.expandByPoint(new THREE.Vector2(point.x, point.y));
+  }
+  const size = projected.getSize(new THREE.Vector2());
+  const center = projected.getCenter(new THREE.Vector2());
+  const gutter = Math.min(12, width / 4, (bottom - top) / 4);
+  camera.zoom = Math.min(
+    1,
+    (2 * (width - 2 * gutter)) / (width * size.x),
+    (2 * (bottom - top - 2 * gutter)) / (height * size.y)
+  );
+  // Shift the projection into the unobstructed area without tilting the orbit.
+  const centerY = 1 - (top + bottom) / height;
+  camera.setViewOffset(
+    width,
+    height,
+    (center.x * camera.zoom * width) / 2,
+    ((centerY - center.y * camera.zoom) * height) / 2,
+    width,
+    height
+  );
+}
+
+function aimCamera(target: THREE.Vector3, distance: number, name: string | null = null): void {
+  // Consume the prior orbit's damping before applying a fixed viewpoint.
+  controls.enableDamping = false;
+  controls.update();
   controls.target.copy(target);
   camera.position.copy(target).add(new THREE.Vector3(0, distance * 0.8, distance * 0.6));
   controls.update();
-  for (const button of document.querySelectorAll<HTMLButtonElement>('[data-view]')) {
-    button.setAttribute('aria-pressed', String(button.dataset.view === name));
-  }
+  controls.enableDamping = true;
+  camera.zoom = 1;
+  camera.clearViewOffset();
+  selectView(name);
+  updateProjection();
+  invalidate();
 }
-for (const button of document.querySelectorAll<HTMLButtonElement>('[data-view]')) {
+
+function viewpoint(name: string): void {
+  const [x, z, distance] = views[name];
+  const target = new THREE.Vector3((x - 7425) * 0.01, 0, (7425 - z) * 0.01);
+  aimCamera(target, distance, name);
+}
+for (const button of viewButtons) {
   button.addEventListener('click', () => viewpoint(button.dataset.view!));
 }
+controls.addEventListener('start', () => {
+  if (activeView !== null) selectView(null);
+});
 viewpoint('overview');
 
 interface NavigationMetadata {
@@ -65,11 +178,13 @@ interface NavigationMetadata {
   heightHeight: number;
   heightSpacing: [number, number];
   minimum: [number, number, number];
+  maximum: [number, number, number];
+  heightRange: [number, number];
   cellSize: number;
   sections: { flags: [number, number]; heights: [number, number] };
 }
 
-async function navigationOverlay(): Promise<THREE.Mesh> {
+async function navigationOverlay() {
   const [metadataResponse, bytesResponse] = await Promise.all([
     fetch('assets/maps/rift-nav.json'),
     fetch('assets/maps/rift-nav.bin'),
@@ -80,6 +195,12 @@ async function navigationOverlay(): Promise<THREE.Mesh> {
   const data = new DataView(await bytesResponse.arrayBuffer());
   const positions: number[] = [],
     colors: number[] = [];
+  const swatches = new Map(
+    Object.entries(navigationColors).map(([category, { color }]) => [
+      category,
+      new THREE.Color(color).toArray(),
+    ])
+  );
   function height(x: number, z: number): number {
     const gx = Math.max(
       0,
@@ -107,29 +228,48 @@ async function navigationOverlay(): Promise<THREE.Mesh> {
       tz
     );
   }
+  function addBand(
+    x: number,
+    z: number,
+    left: number,
+    right: number,
+    category: NavigationCategory
+  ) {
+    const color = swatches.get(category)!;
+    for (const [dx, dz] of [
+      [left, 0],
+      [right, 0],
+      [left, 1],
+      [left, 1],
+      [right, 0],
+      [right, 1],
+    ]) {
+      const px = metadata.minimum[0] + (x + dx) * metadata.cellSize;
+      const pz = metadata.minimum[2] + (z + dz) * metadata.cellSize;
+      positions.push(px, height(px, pz) + 12, pz);
+      colors.push(...color);
+    }
+  }
   for (let z = 0; z < metadata.height; z++)
     for (let x = 0; x < metadata.width; x++) {
       const flags = data.getUint16(metadata.sections.flags[0] + 2 * (z * metadata.width + x), true);
-      if (!(flags & 7)) continue;
-      const color = flags & 1 ? [0.1, 1, 0.35] : flags & 64 ? [0.1, 0.8, 1] : [1, 0.25, 0.15];
-      for (const [dx, dz] of [
-        [0, 0],
-        [1, 0],
-        [0, 1],
-        [0, 1],
-        [1, 0],
-        [1, 1],
-      ]) {
-        const px = metadata.minimum[0] + (x + dx) * metadata.cellSize;
-        const pz = metadata.minimum[2] + (z + dz) * metadata.cellSize;
-        positions.push(px, height(px, pz) + 12, pz);
-        colors.push(...color);
-      }
+      // Match the movement and sight bits in simulation/navgrid.ts. Bit 128 is unclassified.
+      const categories: NavigationCategory[] = [];
+      if (flags & 4) categories.push('structure');
+      else if (flags & 2) categories.push(flags & 64 ? 'transparentWall' : 'wall');
+      if (flags & 1) categories.push('brush');
+      if (flags & 1024) categories.push('blueGate');
+      if (flags & 2048) categories.push('redGate');
+      if (flags & 4096) categories.push('neutralVision');
+      // Combined cells retain both colors instead of hiding one of their restrictions.
+      categories.forEach((category, i) =>
+        addBand(x, z, i / categories.length, (i + 1) / categories.length, category)
+      );
     }
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  return new THREE.Mesh(
+  const overlay = new THREE.Mesh(
     geometry,
     new THREE.MeshBasicMaterial({
       vertexColors: true,
@@ -139,17 +279,14 @@ async function navigationOverlay(): Promise<THREE.Mesh> {
       depthWrite: false,
     })
   );
+  return { overlay, metadata };
 }
 
 let ready = false;
 let jungle: JungleMapInspection | undefined;
 let textureResidency: MapTextureResidency | undefined;
 let texturePrefetch: MapTexturePrefetch | undefined;
-let drawPending = true;
 let prefetchPending = false;
-const invalidate = () => {
-  drawPending = true;
-};
 controls.addEventListener('change', invalidate);
 renderer.domElement.addEventListener('webglcontextrestored', invalidate);
 async function load(): Promise<void> {
@@ -160,18 +297,28 @@ async function load(): Promise<void> {
   map.add(terrain);
   textureResidency = terrain.userData.textureResidency;
   texturePrefetch = terrain.userData.texturePrefetch;
-  const overlay = await navigationOverlay();
+  const { overlay, metadata } = await navigationOverlay();
+  overviewCorners = [metadata.minimum[0], metadata.maximum[0]].flatMap((x) =>
+    metadata.heightRange.flatMap((y) =>
+      [metadata.minimum[2], metadata.maximum[2]].map((z) =>
+        map.localToWorld(new THREE.Vector3(x, y, z))
+      )
+    )
+  );
+  updateProjection();
   overlay.visible = false;
   map.add(overlay);
-  const button = document.querySelector<HTMLButtonElement>('#grid')!;
-  button.addEventListener('click', () => {
+  navigationButton.addEventListener('click', () => {
     overlay.visible = !overlay.visible;
-    button.setAttribute('aria-pressed', String(overlay.visible));
+    navigationButton.setAttribute('aria-pressed', String(overlay.visible));
+    navigationLegend.hidden = !overlay.visible;
+    if (activeView === 'overview' || activeView === 'jungle-anchor') updateProjection();
     invalidate();
   });
   await renderer.compileAsync(scene, camera);
   invalidate();
   ready = true;
+  navigationButton.disabled = false;
   status.hidden = true;
   if (import.meta.env.DEV) {
     const button = document.querySelector<HTMLButtonElement>('#jungle-sources');
@@ -197,8 +344,7 @@ renderer.setAnimationLoop(() => {
   if (prefetchPending) prefetchPending = (texturePrefetch?.update(renderer, camera) ?? 0) > 0;
 });
 addEventListener('resize', () => {
-  camera.aspect = innerWidth / innerHeight;
-  camera.updateProjectionMatrix();
+  updateProjection();
   renderer.setSize(innerWidth, innerHeight);
   invalidate();
 });
@@ -234,11 +380,21 @@ if (import.meta.env.DEV) {
     try {
       if (!jungle) {
         const { JungleMapInspection } = await import('./jungle-map-inspection');
-        jungle = new JungleMapInspection(host, scene, camera, controls, renderer.domElement);
-        jungle.panel.addEventListener('change', invalidate);
+        jungle = new JungleMapInspection(
+          host,
+          scene,
+          camera,
+          (target, distance) => aimCamera(target, distance, 'jungle-anchor'),
+          renderer.domElement
+        );
+        jungle.panel.addEventListener('change', () => {
+          if (activeView === 'jungle-anchor') updateProjection();
+          invalidate();
+        });
       }
       const visible = button.getAttribute('aria-pressed') !== 'true';
       jungle.setVisible(visible);
+      if (activeView === 'jungle-anchor') updateProjection();
       invalidate();
       button.setAttribute('aria-pressed', String(visible));
       if (ready) status.hidden = true;

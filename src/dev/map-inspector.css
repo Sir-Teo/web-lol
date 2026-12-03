@@ -11,14 +11,21 @@ body {
   margin: 0;
   overflow: hidden;
 }
+#map-root {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
 canvas {
+  position: absolute;
+  inset: 0;
   display: block;
 }
 header {
-  position: fixed;
+  position: relative;
+  grid-area: 1 / 1;
   z-index: 2;
-  top: 0;
-  width: 100%;
   padding: 22px 28px;
   display: flex;
   align-items: center;
@@ -42,6 +49,7 @@ nav {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
+  justify-content: flex-end;
   pointer-events: auto;
 }
 button,
@@ -74,23 +82,52 @@ a:focus-visible {
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
+  z-index: 4;
+  width: max-content;
+  max-width: calc(100% - 32px);
   padding: 20px 30px;
   background: #0c1e2af0;
   border: 1px solid #89764e;
   border-radius: 5px;
 }
 footer {
-  position: fixed;
-  bottom: 0;
-  width: 100%;
+  position: relative;
+  grid-area: 3 / 1;
   padding: 18px 28px;
-  display: flex;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 12px;
   color: #a7b5bd;
   background: linear-gradient(#07111900, #071119ee);
   font-size: 11px;
   pointer-events: none;
+}
+.navigation-key:not([hidden]) {
+  grid-column: 1 / -1;
+  justify-self: start;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin: 0;
+  padding: 8px 10px;
+  list-style: none;
+  color: #e4ebeb;
+  background: #0c1e2af0;
+  border: 1px solid #36505a;
+  border-radius: 4px;
+}
+.navigation-key li {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.navigation-key li::before {
+  content: '';
+  width: 9px;
+  height: 9px;
+  flex: 0 0 9px;
+  border-radius: 2px;
+  background: var(--nav-color);
 }
 @media (max-width: 800px) {
   header {
@@ -100,17 +137,36 @@ footer {
   h1 {
     font-size: 20px;
   }
-  nav {
-    justify-content: flex-end;
-  }
   button,
   a {
     padding: 6px 8px;
   }
+  @media (max-width: 560px) {
+    header {
+      flex-direction: column;
+      gap: 6px;
+    }
+    h1 {
+      margin: 3px 0 0;
+    }
+    nav {
+      width: 100%;
+      justify-content: flex-start;
+    }
+  }
   footer {
     padding: 12px;
   }
-  footer span {
+  footer > span {
     display: none;
+  }
+}
+@media (max-width: 560px) and (max-height: 420px) {
+  header,
+  footer {
+    padding-block: 8px;
+  }
+  footer {
+    gap: 6px;
   }
 }

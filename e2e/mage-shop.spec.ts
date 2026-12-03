@@ -19,7 +19,7 @@ test('shop loads mage icons and completes Deathcap from two rods with correct AP
   await page.keyboard.press('p');
   const cap = page.locator('[data-buy="deathcap"]');
   await expect(cap.locator('b')).toHaveText('◆ 1100');
-  await expect(cap).toBeEnabled();
+  await expect(cap).not.toHaveAttribute('data-purchase-blocked', '');
   for (const item of ['wand', 'rod', 'deathcap']) {
     await expect(page.locator(`[data-buy="${item}"] img`)).toHaveJSProperty('complete', true);
     expect(
@@ -28,7 +28,7 @@ test('shop loads mage icons and completes Deathcap from two rods with correct AP
         .evaluate((img: HTMLImageElement) => img.naturalWidth)
     ).toBeGreaterThan(0);
   }
-  await cap.click();
+  await cap.click({ button: 'right' });
   await expect(page.locator('#ap')).toHaveText('195');
   const state = await page.evaluate(() => {
     const w = (window as any).__GAME__.world;
@@ -40,7 +40,7 @@ test('shop loads mage icons and completes Deathcap from two rods with correct AP
   await page.evaluate(() => {
     (window as any).__GAME__.world.player.gold = 3500;
   });
-  await expect(cap).toBeDisabled();
+  await expect(cap).toHaveAttribute('data-purchase-blocked', '');
   await expect(cap).toHaveAttribute('title', 'You already own Rabadon’s Deathcap');
   await page.screenshot({ path: 'artifacts/mage-shop.png' });
 });

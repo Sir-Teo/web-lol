@@ -1,10 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from 'vitest';
 import { BARON, RIFT_BARON } from '../src/content/baron';
+import { EPIC_OBJECTIVE_TIMING } from '../src/content/epic-objectives';
 import { createRift } from '../src/content/rift';
 import { createLaneMatch } from '../src/simulation/lane-match';
 import { NavGrid } from '../src/simulation/navgrid';
 import { World } from '../src/simulation/world';
+import { baronCountdownTick } from '../src/ui/minimap-camp-timers';
 
 const bytes = readFileSync('public/assets/maps/rift-nav.bin');
 const rift = createRift(
@@ -64,6 +66,20 @@ test('only admitted lanes run the calendar, with a protected first spawn at the 
   expect(copy.snapshot()).toBe(w.snapshot());
 });
 
+test('the first minimap countdown starts at the end of the Herald window and expires exactly at readiness', () => {
+  const w = match();
+  w.tick = EPIC_OBJECTIVE_TIMING.heraldDespawnTick - 1;
+  expect(baronCountdownTick(w)).toBeNull();
+  w.step();
+  expect(baronCountdownTick(w)).toBe(RIFT_BARON.firstReadyTick);
+  w.tick = firstSpawnTick - 1;
+  w.step(BARON.spawnClipTicks);
+  expect(w.unit(w.riftBaron!.unitId!)?.monster?.phase).toBe('spawning');
+  expect(baronCountdownTick(w)).toBe(RIFT_BARON.firstReadyTick);
+  w.step();
+  expect(baronCountdownTick(w)).toBeNull();
+});
+
 test.each(['blue', 'red'] as const)(
   '%s takes Baron with Smite, pays only that team once, and restores the respawn',
   (team) => {
@@ -112,6 +128,7 @@ test.each(['blue', 'red'] as const)(
     expect(copy.snapshot()).toBe(saved);
     const ready = w.tick + RIFT_BARON.respawnTicks;
     for (const branch of [w, copy]) {
+      expect(baronCountdownTick(branch)).toBe(team === 'blue' ? ready : null);
       branch.step(BARON.policy.corpseLifetimeTicks + 1);
       expect(barons(branch)).toEqual([]);
       branch.tick = ready - BARON.spawnClipTicks - 1;
@@ -120,6 +137,7 @@ test.each(['blue', 'red'] as const)(
       expect(next.id).not.toBe(baron.id);
       expect(next.hp).toBe(next.maxHp);
       expect(branch.vulnerable(next)).toBe(true);
+      expect(baronCountdownTick(branch)).toBeNull();
     }
     expect(copy.snapshot()).toBe(w.snapshot());
   }

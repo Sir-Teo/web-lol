@@ -16,9 +16,9 @@ test('Infinity Edge upgrades a full inventory and retains its modifiers through 
   });
   await page.keyboard.press('p');
   for (const item of ['bf-sword', 'pickaxe', 'agility', 'agility', 'boots', 'sword'])
-    await page.locator(`[data-buy="${item}"]`).click();
+    await page.locator(`[data-buy="${item}"]`).click({ button: 'right' });
   await expect(page.locator('[data-buy="infinity-edge"] b')).toHaveText('◆ 725');
-  await page.locator('[data-buy="infinity-edge"]').click();
+  await page.locator('[data-buy="infinity-edge"]').click({ button: 'right' });
   await expect(page.locator('.shop-balance b')).toHaveText('◆ 1250');
   const icon = page.locator('#inventory img[src$="3031.png"]');
   await expect(icon).toHaveCount(1);
@@ -52,9 +52,10 @@ test('Infinity Edge upgrades a full inventory and retains its modifiers through 
     g.setPaused(true);
   });
   await page.keyboard.press('p');
+  await page.getByRole('button', { name: 'Inventory', exact: true }).click();
   await page
-    .getByRole('button', { name: 'Sell Infinity Edge, slot 1, for 2450 gold', exact: true })
-    .click();
+    .getByRole('button', { name: 'Infinity Edge, slot 1', exact: true })
+    .click({ button: 'right' });
   const after = await read();
   expect(after.damage).toBe(before.damage - 75);
   expect(after.chance).toBe(0.15);

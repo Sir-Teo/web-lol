@@ -1,4 +1,5 @@
 import type { World } from '../simulation/world';
+import { positionTooltip } from './position-tooltip';
 
 /** Public local-player combat stats, refreshed while hovered or keyboard focused. */
 export class AttackStatTooltip {
@@ -7,12 +8,12 @@ export class AttackStatTooltip {
   private focused = false;
   private dismissed = false;
   private lastText = '';
-  private enabled = true;
   private readonly abort = new AbortController();
   constructor(
     private root: HTMLElement,
     private owner: HTMLElement,
-    private world: World
+    private world: World,
+    private isEnabled: () => boolean
   ) {
     const signal = this.abort.signal;
     owner.tabIndex = 0;
@@ -88,8 +89,8 @@ export class AttackStatTooltip {
     this.abort.abort();
     this.tip.remove();
   }
-  refresh(enabled = this.enabled): void {
-    this.enabled = enabled;
+  refresh(): void {
+    const enabled = this.isEnabled();
     if (!enabled) this.hovered = this.focused = false;
     if (!enabled || this.dismissed || (!this.hovered && !this.focused) || !this.root.isConnected) {
       this.tip.hidden = true;
@@ -116,9 +117,6 @@ export class AttackStatTooltip {
     }
     this.tip.hidden = false;
     this.owner.setAttribute('aria-describedby', this.tip.id);
-    const box = this.owner.getBoundingClientRect(),
-      margin = 12;
-    this.tip.style.left = `${Math.max(margin, Math.min(box.left, innerWidth - this.tip.offsetWidth - margin))}px`;
-    this.tip.style.top = `${Math.max(margin, Math.min(box.top - this.tip.offsetHeight - 10, innerHeight - this.tip.offsetHeight - margin))}px`;
+    positionTooltip(this.tip, this.owner, 10);
   }
 }

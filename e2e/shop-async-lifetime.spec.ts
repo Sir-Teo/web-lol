@@ -48,7 +48,7 @@ for (const action of ['purchase', 'trinket'] as const)
           sound: () => {},
           buyItem: (id: string) => prepare(() => world.buy(id)),
           swapTrinket: (kind: any) => prepare(() => swapTrinket(world, kind)),
-        } as any);
+        } as any, { repaint: () => requestAnimationFrame(() => hud.update(null)) });
         hud.drawMinimap = () => {};
         (window as any).__SHOP_ASYNC__ = {
           world,
@@ -60,10 +60,17 @@ for (const action of ['purchase', 'trinket'] as const)
         };
       });
       await page.locator('#shop-button').click();
+      if (action === 'trinket')
+        await page.getByRole('button', { name: 'Consumables', exact: true }).click();
       const selector = action === 'purchase' ? '[data-buy="cloak"]' : '[data-trinket="oracle"]';
       await expect(page.locator(selector)).toBeEnabled();
-      await page.locator(selector).click();
+      await page.locator(selector).click({ button: action === 'purchase' ? 'right' : 'left' });
       await expect(page.locator('.shop-message')).toContainText('Preparing');
+      if (action === 'purchase') {
+        await expect(page.locator(selector)).toHaveAttribute('data-purchase-state', 'pending');
+        const purchase = page.getByRole('button', { name: 'Preparing Purchase…' });
+        await expect(purchase).toBeDisabled();
+      }
       if (destination !== 'same shop') {
         await page.getByRole('button', { name: 'Close menu', exact: true }).click();
         await page.locator(destination === 'help' ? '#help-button' : '#shop-button').click();
@@ -71,12 +78,7 @@ for (const action of ['purchase', 'trinket'] as const)
       const messageBefore = (await page.locator('.shop-message').count())
         ? await page.locator('.shop-message').innerText()
         : null;
-      await page.evaluate(async () => {
-        const p = (window as any).__SHOP_ASYNC__;
-        p.finish();
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        p.hud.update(null);
-      });
+      await page.evaluate(() => (window as any).__SHOP_ASYNC__.finish());
       await page.waitForFunction(() => (window as any).__SHOP_ASYNC__.hud.buyingItem === false);
       const result = await page.evaluate(() => {
         const p = (window as any).__SHOP_ASYNC__;
@@ -88,15 +90,23 @@ for (const action of ['purchase', 'trinket'] as const)
         };
       });
       expect(result.modal).toBe(destination === 'help' ? 'help' : 'shop');
-      if (action === 'purchase') expect(result.inventory).toContain('cloak');
-      else expect(result.trinket).toBe('oracle');
+      if (action === 'purchase') {
+        expect(result.inventory).toContain('cloak');
+        await expect(page.locator('#inventory img[alt="Negatron Cloak"]')).toHaveCount(1);
+      } else {
+        expect(result.trinket).toBe('oracle');
+        await expect(page.locator('#trinket')).toHaveAccessibleName(/^Oracle Lens:/);
+      }
       if (destination === 'same shop')
         await expect(page.locator('.shop-message')).toHaveText(
           action === 'purchase' ? 'Item purchased' : 'Trinket equipped'
         );
       else if (destination === 'shop') {
         await expect(page.locator('.shop-message')).toHaveText(messageBefore!);
-        await expect(page.locator(selector)).not.toHaveAttribute('title', 'Preparing purchase…');
+        await expect(page.locator(selector)).not.toHaveAttribute(
+          action === 'purchase' ? 'data-purchase-reason' : 'title',
+          'Preparing purchase…'
+        );
       }
       expect(errors).toEqual([]);
       writeFileSync(

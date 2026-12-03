@@ -199,7 +199,7 @@ import {
   maxChampionLevelForQuest,
   maxInventorySlotsForQuest,
 } from '../content/role-quests';
-import { DRAGON_ELEMENTS } from '../content/epic-objectives';
+import { DRAGON_ELEMENTS, EPIC_OBJECTIVE_TIMING } from '../content/epic-objectives';
 import { EXTRA_SLOW_POLICY, isExtraSlowKind } from './extra-slow-policy';
 import {
   DEFENSE_SHARD_IDS,
@@ -224,7 +224,9 @@ import type { Command, Order, PlayerState, Projectile, Unit, Team } from './type
 
 declare const __SIMULATION_HASH__: string;
 export const SNAPSHOT_RULESET = __SIMULATION_HASH__;
-export const SNAPSHOT_VERSION = 192;
+export const SNAPSHOT_VERSION = 193;
+const WITNESSED_CAMP_TIMERS_RULESET =
+  '4eb97df72af49f24bab70c831c683b74499a331155093d44fce6e37a4bd459e1';
 const MILESTONE7_RULESETS = [
   '3627a2c16eda1293133601d28228f0cf913af54fd1f2a72aee0349e78ea39e56',
   '2daecf45cc420c7b062fc63c343c530a60450c1501f79fd57fd40256ee333c77',
@@ -573,7 +575,13 @@ const unit = z
     viArmorShredUntil: tick.optional(),
     ptaExposedUntil: tick.optional(),
     voidTouchBurn: z
-      .strictObject({ sourceId: id, dps: z.number().positive(), endTick: tick, nextTick: tick })
+      .strictObject({
+        sourceId: id,
+        dps: z.number().positive(),
+        endTick: tick,
+        nextTick: tick,
+        intervalTicks: z.literal(EPIC_OBJECTIVE_TIMING.voidTouchTickInterval).optional(),
+      })
       .optional(),
     elderBurn: z
       .strictObject({ sourceId: id, dps: z.number().positive(), endTick: tick, nextTick: tick })
@@ -3472,19 +3480,37 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
       (parsed.version === 189 && MILESTONE10_RULESETS.includes(parsed.ruleset)) ||
       (parsed.version === 190 && parsed.ruleset === MILESTONE11_RULESET) ||
       (parsed.version === 191 && parsed.ruleset === FLASH_FACING_RULESET));
-  const result =
-    legacy || compatibleCheckpoint
-      ? legacySnapshot.safeParse({
-          ...(parsed as object),
-          version: SNAPSHOT_VERSION,
-          ruleset: SNAPSHOT_RULESET,
-        })
-      : snapshot.safeParse(parsed);
+  const witnessedCampCheckpoint =
+    parsed !== null &&
+    typeof parsed === 'object' &&
+    'version' in parsed &&
+    parsed.version === 192 &&
+    'ruleset' in parsed &&
+    parsed.ruleset === WITNESSED_CAMP_TIMERS_RULESET;
+  const migrating = legacy || compatibleCheckpoint || witnessedCampCheckpoint;
+  const result = migrating
+    ? (witnessedCampCheckpoint ? snapshot : legacySnapshot).safeParse({
+        ...(parsed as object),
+        version: SNAPSHOT_VERSION,
+        ruleset: SNAPSHOT_RULESET,
+      })
+    : snapshot.safeParse(parsed);
   if (!result.success)
     throw new Error('Saved match is invalid or belongs to a different game version.', {
       cause: result.error,
     });
   const state = result.data;
+  if (migrating && state.riftObjectives) {
+    // Keep groups already on the map and all earned stacks; cancel any queued second group.
+    const grubs = state.riftObjectives.voidgrubs;
+    grubs.nextReadyTick =
+      grubs.spawnsCompleted === 0 && state.tick < EPIC_OBJECTIVE_TIMING.voidgrubDespawnTick
+        ? Math.max(
+            EPIC_OBJECTIVE_TIMING.voidgrubFirstReadyTick,
+            state.tick + EPIC_OBJECTIVE_TIMING.topPitEmergenceTicks + 1
+          )
+        : null;
+  }
   const wardOwners = [state.player, ...state.otherChampions];
   if (legacy && state.riftObjectives) {
     for (const record of state.ahriRecallAudio ?? []) {

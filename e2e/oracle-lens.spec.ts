@@ -10,6 +10,7 @@ async function equip(page: Page, fixture = false) {
   await ready(page);
   await page.evaluate(() => (window as any).__GAME__.setPaused(true));
   await page.keyboard.press('p');
+  await page.getByRole('button', { name: 'Consumables', exact: true }).click();
   await page.locator('[data-trinket="oracle"]').click();
   await expect(page.locator('.shop-message')).toHaveText('Trinket equipped');
   await page.locator('.close-button').click();
@@ -178,7 +179,7 @@ test('real Rift shop and key input detect a hidden ward, restore an active scan,
 
 test('failed and delayed preparation preserves resources, serializes clicks and rechecks fountain access', async ({
   page,
-}) => {
+}, info) => {
   test.setTimeout(120000);
   await page.goto('/?scene=fixture');
   await ready(page);
@@ -189,6 +190,7 @@ test('failed and delayed preparation preserves resources, serializes clicks and 
     await route.fulfill({ status: 503, body: 'temporary failure' });
   });
   await page.keyboard.press('p');
+  await page.getByRole('button', { name: 'Consumables', exact: true }).click();
   const before = await page.evaluate(() => (window as any).__GAME__.world.snapshot());
   expect(requests).toBe(0);
   await page.locator('[data-trinket="oracle"]').click();
@@ -239,12 +241,14 @@ test('failed and delayed preparation preserves resources, serializes clicks and 
     { width: 600, height: 700 },
   ]) {
     await page.setViewportSize(viewport);
+    const quickbuy = page.getByRole('button', { name: 'Quickbuy', exact: true });
+    if (await quickbuy.isVisible()) await quickbuy.click();
     for (const kind of ['ward', 'oracle'])
       await expect(page.locator(`[data-trinket="${kind}"]`)).toBeInViewport({ ratio: 1 });
     expect(await page.locator('.game-dialog').evaluate((e) => e.scrollWidth <= e.clientWidth)).toBe(
       true
     );
-    await page.screenshot({ path: `artifacts/oracle-shop-${viewport.width}.png` });
+    await page.screenshot({ path: info.outputPath(`oracle-shop-${viewport.width}.png`) });
   }
 });
 

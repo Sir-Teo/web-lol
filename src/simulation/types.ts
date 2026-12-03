@@ -272,7 +272,13 @@ export interface UnitBase extends Vec2 {
   grievousWoundsUntil?: number;
   viArmorShredUntil?: number;
   ptaExposedUntil?: number;
-  voidTouchBurn?: { sourceId: number; dps: number; endTick: number; nextTick: number };
+  voidTouchBurn?: {
+    sourceId: number;
+    dps: number;
+    endTick: number;
+    nextTick: number;
+    intervalTicks?: number;
+  };
   elderBurn?: { sourceId: number; dps: number; endTick: number; nextTick: number };
   dariusWRefundPending?: { casterId: number; tick: number; rank: number };
   lastCombatTick?: number;

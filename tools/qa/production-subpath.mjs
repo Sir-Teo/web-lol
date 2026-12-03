@@ -659,23 +659,22 @@ try {
   await page.keyboard.press('p');
   await page.locator('.shop-catalog').waitFor({ state: 'visible' });
   await page.waitForFunction(
-    () => document.querySelector('[data-buy="boots"]')?.title === 'Buy a jungle companion first'
+    () => document.querySelector('[data-buy="boots"]')?.getAttribute('data-purchase-reason') === 'Buy a jungle companion first'
   );
   assert.equal(
-    await page.locator('[data-buy="boots"]').getAttribute('title'),
+    await page.locator('[data-buy="boots"]').getAttribute('data-purchase-reason'),
     'Buy a jungle companion first'
   );
-  await page.locator('[data-buy="gustwalker"]').click();
+  await page.locator('[data-buy="gustwalker"]').click({ button: 'right' });
   await page.waitForFunction(
     () => document.querySelector('.shop-message')?.textContent === 'Item purchased'
   );
   await page.waitForFunction(() =>
     document.querySelector('#companion-status')?.textContent.includes('Gustwalker Hatchling')
   );
-  assert.equal(
-    await page.locator('.shop-owned [data-item="gustwalker"]').getAttribute('aria-disabled'),
-    'true'
-  );
+  await page.getByRole('button', { name: 'Inventory', exact: true }).click();
+  await page.locator('.shop-owned [data-item="gustwalker"]').click();
+  assert(await page.locator('[data-confirm-sale]').isDisabled(), 'Companions cannot be sold');
   await page.locator('.close-button').click();
   await page.mouse.move(980, 480);
   await page.keyboard.down('4');
@@ -710,6 +709,7 @@ try {
   assert.equal(oracleRigRequests.length, 0, 'Unequipped Oracle assets must not preload');
   assert.equal(oracleAudioRequests.length, 0, 'Unequipped Oracle audio must not preload');
   await page.keyboard.press('p');
+  await page.getByRole('button', { name: 'Consumables', exact: true }).click();
   await page.locator('[data-trinket="oracle"]').click();
   await page.waitForFunction(
     () => document.querySelector('.shop-message')?.textContent === 'Trinket equipped'

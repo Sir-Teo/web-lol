@@ -2,6 +2,8 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './e2e',
+  // These byte-pinned capture scripts run against their historical milestone checkouts.
+  testIgnore: ['**/milestone5-browser-acceptance.spec.ts', '**/milestone6-reference-expansion.spec.ts'],
   timeout: 120000,
   workers: 1,
   retries: 0,

@@ -90,16 +90,16 @@ test('pause freezes simulation and clears a held cast', async ({ page }) => {
   await expect.poll(async () => (await state(page)).tick).toBeGreaterThan(tick);
 });
 
-test('shop purchases change stats and inventory, then reject overspending', async ({ page }) => {
+test('shop purchases change stats and inventory, then reject overspending', async ({ page }, info) => {
   await boot(page);
   await page.keyboard.press('p');
-  await page.locator('[data-buy="blade"]').click();
+  await page.locator('[data-buy="blade"]').click({ button: 'right' });
   await expect(page.locator('.shop-message')).toHaveText('Item purchased');
   expect((await state(page)).player.inventory).toEqual(['blade']);
   expect((await state(page)).units[0].damage).toBe(69);
-  await expect(page.locator('[data-buy="pickaxe"]')).toBeDisabled();
-  await expect(page.locator('[data-buy="pickaxe"]')).toHaveAttribute('title', 'Not enough gold');
-  await page.screenshot({ path: 'artifacts/browser-shop.png' });
+  await expect(page.locator('[data-buy="pickaxe"]')).toHaveAttribute('data-purchase-blocked', '');
+  await expect(page.locator('[data-buy="pickaxe"]')).toHaveAttribute('data-purchase-reason', 'Not enough gold');
+  await page.screenshot({ path: info.outputPath('browser-shop.png') });
   await page.keyboard.press('Escape');
   await expect(page.locator('#inventory img')).toHaveCount(1);
 });

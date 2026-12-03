@@ -21,7 +21,7 @@ test('Codex completion updates live spell cooldown and Hawkshot recharge tooltip
   await expect
     .poll(() => codex.locator('img').evaluate((img: HTMLImageElement) => img.naturalWidth))
     .toBeGreaterThan(0);
-  await codex.click();
+  await codex.click({ button: 'right' });
   await expect(page.locator('#ap')).toHaveText('25');
   await page.keyboard.press('p');
   await page.locator('[data-ability="w"]').hover();

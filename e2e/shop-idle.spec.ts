@@ -30,6 +30,7 @@ test('closed shop stops purchase validation and refreshes current state when reo
   await page.keyboard.press('p');
   await expect(page.locator('.shop-balance b')).toHaveText('◆ 450');
   await expect(page.locator('[data-buy="cloak"] b')).toHaveText('◆ 450');
-  await expect(page.locator('[data-buy="cloak"]')).toBeEnabled();
-  await expect(page.locator('[data-sell="0"] strong')).toHaveText('Null-Magic Mantle');
+  await expect(page.locator('[data-buy="cloak"]')).not.toHaveAttribute('data-purchase-blocked', '');
+  await page.getByRole('button', { name: 'Inventory', exact: true }).press('Enter');
+  await expect(page.locator('[data-sell="0"]')).toHaveAccessibleName('Null-Magic Mantle, slot 1');
 });

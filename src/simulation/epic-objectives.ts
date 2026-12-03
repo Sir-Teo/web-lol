@@ -11,6 +11,7 @@ import {
   type DragonElement,
 } from '../content/epic-objectives';
 import { TICK_RATE } from '../content/rules';
+import { isMeleeChampion } from '../content/champion-profiles';
 import { championItemBonusAd } from './champion-stats';
 import { distance, type Vec2 } from './math';
 import { statPrecision } from './progression';
@@ -95,6 +96,15 @@ export function isElementalRiftTransformed(w: World): boolean {
   return !!w.riftObjectives?.dragon.lockedRiftElement;
 }
 
+function shouldDespawnFromTopPit(tick: number, deadline: number, unit: Unit): boolean {
+  return (
+    unit.kind === 'monster' &&
+    tick >= deadline &&
+    (unit.monster.phase !== 'engaged' ||
+      tick >= deadline + EPIC_OBJECTIVE_TIMING.pitDespawnCombatGraceTicks)
+  );
+}
+
 export function advanceRiftObjectives(w: World): void {
   const obj = w.riftObjectives;
   if (!obj || w.winner) return;
@@ -108,7 +118,7 @@ export function advanceRiftObjectives(w: World): void {
     obj.herald.chargeHolder = null;
   }
 
-  // 2. Voidgrubs (06:00 -> 14:45)
+  // 2. Voidgrubs (08:00 -> 14:45)
   obj.voidgrubs.unitIds = obj.voidgrubs.unitIds.filter((id) => {
     const u = w.unit(id);
     return !!u && w.alive(u);
@@ -117,20 +127,21 @@ export function advanceRiftObjectives(w: World): void {
     obj.voidgrubs.nextReadyTick = null;
     for (const id of [...obj.voidgrubs.unitIds]) {
       const u = w.unit(id);
-      if (u && u.kind === 'monster' && u.monster.phase !== 'engaged') {
+      if (u && shouldDespawnFromTopPit(w.tick, EPIC_OBJECTIVE_TIMING.voidgrubDespawnTick, u)) {
         u.hp = 0;
         u.deadAt = w.tick;
         obj.voidgrubs.unitIds = obj.voidgrubs.unitIds.filter((x) => x !== id);
       }
     }
   } else if (
-    obj.voidgrubs.unitIds.length === 0 &&
+    obj.voidgrubs.spawnsCompleted === 0 &&
     obj.voidgrubs.nextReadyTick !== null &&
-    w.tick >= obj.voidgrubs.nextReadyTick - 72
+    w.tick >= obj.voidgrubs.nextReadyTick - EPIC_OBJECTIVE_TIMING.topPitEmergenceTicks
   ) {
-    const readyTick = Math.max(obj.voidgrubs.nextReadyTick, w.tick + 72);
-    const startTick = readyTick - 72;
-    obj.voidgrubs.nextReadyTick = null;
+    const lead = EPIC_OBJECTIVE_TIMING.topPitEmergenceTicks;
+    const readyTick = Math.max(obj.voidgrubs.nextReadyTick, w.tick + lead);
+    const startTick = readyTick - lead;
+    obj.voidgrubs.nextReadyTick = readyTick;
     obj.voidgrubs.spawnsCompleted++;
     const scaled = scaleEpicMonsterAtLevel('voidgrub', avgLvl);
     for (const offset of VOIDGRUB_OFFSETS) {
@@ -142,6 +153,8 @@ export function advanceRiftObjectives(w: World): void {
       Object.assign(grub, scaled, { hp: scaled.maxHp });
       obj.voidgrubs.unitIds.push(grub.id);
     }
+  } else if (obj.voidgrubs.nextReadyTick !== null && w.tick >= obj.voidgrubs.nextReadyTick) {
+    obj.voidgrubs.nextReadyTick = null;
   }
 
   // 3. Rift Herald (15:00 -> 19:45)
@@ -149,11 +162,7 @@ export function advanceRiftObjectives(w: World): void {
     const h = w.unit(obj.herald.unitId);
     if (!h || !w.alive(h)) {
       obj.herald.unitId = null;
-    } else if (
-      w.tick >= EPIC_OBJECTIVE_TIMING.heraldDespawnTick &&
-      h.kind === 'monster' &&
-      h.monster.phase !== 'engaged'
-    ) {
+    } else if (shouldDespawnFromTopPit(w.tick, EPIC_OBJECTIVE_TIMING.heraldDespawnTick, h)) {
       h.hp = 0;
       h.deadAt = w.tick;
       obj.herald.unitId = null;
@@ -161,11 +170,13 @@ export function advanceRiftObjectives(w: World): void {
   } else if (
     !obj.herald.spawned &&
     obj.voidgrubs.unitIds.length === 0 &&
-    w.tick >= EPIC_OBJECTIVE_TIMING.heraldFirstReadyTick - 72 &&
+    w.tick >=
+      EPIC_OBJECTIVE_TIMING.heraldFirstReadyTick - EPIC_OBJECTIVE_TIMING.topPitEmergenceTicks &&
     w.tick < EPIC_OBJECTIVE_TIMING.heraldDespawnTick
   ) {
-    const readyTick = Math.max(EPIC_OBJECTIVE_TIMING.heraldFirstReadyTick, w.tick + 72);
-    const startTick = readyTick - 72;
+    const lead = EPIC_OBJECTIVE_TIMING.topPitEmergenceTicks;
+    const readyTick = Math.max(EPIC_OBJECTIVE_TIMING.heraldFirstReadyTick, w.tick + lead);
+    const startTick = readyTick - lead;
     obj.herald.spawned = true;
     const point = w.battlefield.reachable(TOP_PIT_POINT, 110);
     const herald = w.spawnMonster(point, { startTick, readyTick, clip: 'spawn' }, 'riftherald');
@@ -205,9 +216,11 @@ export function advanceRiftObjectives(w: World): void {
     if (u.voidTouchBurn) {
       if (!w.alive(u) || u.voidTouchBurn.endTick < w.tick) u.voidTouchBurn = undefined;
       else if (w.tick >= u.voidTouchBurn.nextTick) {
-        u.voidTouchBurn.nextTick += TICK_RATE;
+        const interval = u.voidTouchBurn.intervalTicks ?? TICK_RATE;
+        u.voidTouchBurn.nextTick += interval;
         const owner = w.unit(u.voidTouchBurn.sourceId);
-        if (owner) w.damage(owner, u, u.voidTouchBurn.dps, 'true', 'objective');
+        if (owner)
+          w.damage(owner, u, (u.voidTouchBurn.dps * interval) / TICK_RATE, 'true', 'objective');
       }
     }
     if (u.elderBurn) {
@@ -316,17 +329,6 @@ export function onEpicObjectiveKilled(w: World, victim: Unit, killer: Unit | und
           team,
         });
       }
-    }
-    if (
-      obj.voidgrubs.unitIds.length === 0 &&
-      obj.voidgrubs.spawnsCompleted === 1 &&
-      w.tick + EPIC_OBJECTIVE_TIMING.voidgrubRespawnTicks <
-        EPIC_OBJECTIVE_TIMING.voidgrubDespawnTick
-    ) {
-      obj.voidgrubs.nextReadyTick = Math.min(
-        EPIC_OBJECTIVE_TIMING.voidgrubLastRespawnStartTick,
-        w.tick + EPIC_OBJECTIVE_TIMING.voidgrubRespawnTicks
-      );
     }
     return;
   }
@@ -565,37 +567,60 @@ export function onObjectivePostHitEffects(
   const isStructure =
     target.kind === 'turret' || target.kind === 'inhibitor' || target.kind === 'nexus';
 
-  // Touch of the Void, Voidmites (4+ stacks), & Herald Siege Charge against structures
-  if (isStructure && isBasicAttack) {
+  // Touch of the Void, Hunger of the Void and Herald Siege Charge against structures.
+  if (isStructure) {
     const grubStacks = obj.voidgrubs.stacks[team];
-    if (grubStacks > 0) {
+    // Checkpoints with rewards already earned from two groups keep their old high-stack effects.
+    const legacyStacks = grubStacks > 3;
+    if (grubStacks > 0 && (!legacyStacks || isBasicAttack)) {
+      const interval = legacyStacks ? TICK_RATE : EPIC_OBJECTIVE_TIMING.voidTouchTickInterval;
+      const damagePerTick = legacyStacks
+        ? 4 * grubStacks
+        : EPIC_OBJECTIVE_TIMING.voidTouchMeleeDamagePerTick[grubStacks - 1] *
+          (isMeleeChampion(source.champion) ? 1 : 0.5);
+      const burn = target.voidTouchBurn;
       target.voidTouchBurn = {
         sourceId: source.id,
-        dps: grubStacks * EPIC_OBJECTIVE_TIMING.voidTouchStructureTrueDpsPerStack,
+        dps: (damagePerTick * TICK_RATE) / interval,
         endTick: w.tick + EPIC_OBJECTIVE_TIMING.voidTouchDurationTicks,
-        nextTick: w.tick + TICK_RATE,
+        nextTick:
+          !legacyStacks && burn && burn.endTick >= w.tick && burn.intervalTicks === interval
+            ? burn.nextTick
+            : w.tick + interval,
+        ...(legacyStacks ? {} : { intervalTicks: interval }),
       };
-      if (grubStacks >= 4) {
+      if (grubStacks >= 3) {
         const cooldowns = (obj.voidgrubs.miteCooldowns ??= {});
         const readyAt = cooldowns[source.id] ?? 0;
         if (w.tick >= readyAt) {
-          cooldowns[source.id] = w.tick + 12 * TICK_RATE;
+          cooldowns[source.id] =
+            w.tick + (legacyStacks ? 12 * TICK_RATE : EPIC_OBJECTIVE_TIMING.voidmiteCooldownTicks);
           const miteCount = grubStacks >= 5 ? 2 : 1;
           for (let i = 0; i < miteCount; i++) {
             const offset = i === 0 ? -45 : 45;
+            const radius = legacyStacks ? 28 : 30;
             const mitePos = w.battlefield.reachable(
               { x: source.x + offset, y: source.y + offset },
-              28,
+              radius,
               team
             );
             const mite = w.spawn('melee', team, mitePos);
             mite.name = 'Voidmite';
             mite.summonedObjective = 'voidmite';
-            mite.maxHp = 220;
-            mite.hp = 220;
-            mite.damage = 14;
-            mite.speed = 360;
-            mite.radius = 28;
+            if (legacyStacks) {
+              mite.maxHp = 220;
+              mite.hp = 220;
+              mite.damage = 14;
+              mite.speed = 360;
+            } else {
+              const melee = w.battlefield.unitStats?.melee?.[team];
+              mite.maxHp = melee?.maxHp ?? mite.maxHp;
+              mite.hp = mite.maxHp;
+              mite.speed = (melee?.speed ?? mite.speed) * 1.5;
+              mite.attackPeriod = Math.round(mite.attackPeriod / 0.4);
+              mite.range = 125;
+            }
+            mite.radius = radius;
             mite.goldBounty = 0;
             mite.experienceBounty = 0;
             mite.order = { type: 'attack', target: target.id };
@@ -604,6 +629,7 @@ export function onObjectivePostHitEffects(
       }
     }
     if (
+      isBasicAttack &&
       target.kind === 'turret' &&
       obj.herald.chargeHolder?.unitId === source.id &&
       obj.herald.chargeHolder.endTick > w.tick
@@ -621,8 +647,6 @@ export function onObjectivePostHitEffects(
     }
     return;
   }
-
-  if (isStructure) return;
 
   // Dragon Soul combat procs against champions
   if (target.kind === 'champion' && obj.dragon.soulTeam === team) {

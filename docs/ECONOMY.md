@@ -45,7 +45,7 @@ See [the assist-gold reconstruction audit](ASSIST-GOLD.md) for verified cross-ve
 
 ## Selling owned items
 
-The shop now lists owned items with explicit sell actions and prices. Sales remove one selected inventory slot, credit its owner and remove that item's currently implemented flat stats. Duplicate copies remain independent. Selling Boots frees the unique boots restriction. Both teams use their own fountain radius (the existing local 400-unit shop boundary), and dead champions can sell without moving. Invalid slots, unknown champions, out-of-shop living champions and ended matches reject the transaction without mutation.
+The shop lists owned items with explicit sell actions and prices. While it is open, right-click an owned slot in Quickbuy or in the visible desktop HUD to sell it. Both paths verify the item's identity before trading and share the same sale and Undo rules. A sale credits the owner and removes one item from the selected slot. Duplicate copies remain independent. Selling Boots frees the unique boots restriction. Both teams use their own fountain radius (the existing local 400-unit shop boundary), and dead champions can sell without moving. Invalid slots, unknown champions, out-of-shop living champions and ended matches reject the transaction without mutation.
 
 Pinned Data Dragon 16.18.1 sell values are Doran's Blade 180, Boots 210, Long Sword 245 and Pickaxe 613. Use the explicit integer amounts rather than a generic percentage: starter items and rounding differ. [Source](https://ddragon.leagueoflegends.com/cdn/16.18.1/data/en_US/item.json), [pin](reference/item-selling.json). `python3 tools/assets/verify-item-selling.py` validates the cached source hash, version and complete selected gold records; scenario tests compare the runtime table against the pin.
 
@@ -70,9 +70,9 @@ The shop displays the same quoted cost as the transaction and refreshes it after
 
 ## Live purchase availability
 
-The shop queries the same `purchaseError` validation used by `buy`, covering match outcome, owner/item validity, fountain access, capacity after component consumption, exact fractional funds and boots uniqueness. Unavailable cards use muted icon/price styling, `aria-disabled` and a reason in their title. The transaction still revalidates at activation; the display never authorizes a stale purchase. Availability and quoted recipe cost refresh while the shop is open, including changes in funds, position or components.
+The shop queries the same `purchaseError` validation used by `buy`, covering match outcome, owner/item validity, fountain access, capacity after component consumption, exact fractional funds and uniqueness. The presentation also checks restrictions masked by the transaction's earlier range or gold errors. Unaffordable and out-of-range tiles are muted but keep their prices; a lock replaces the price when item eligibility blocks purchase. Tiles are still selectable for inspection, and the tooltip and recipe footer explain the reason. Locked items cannot queue. The transaction still revalidates at activation; the display never authorizes a stale purchase. Availability and quoted recipe cost refresh while the shop is open, including changes in funds, position or components.
 
-The validation query does not change match state. Full inventories can still enable a recipe whose owned component frees a slot. Visual styling is a local presentation treatment pending native calibration; a full build-tree/selection interface and permanent visible reason panel remain unfinished.
+The validation query does not change match state. Full inventories can still enable a recipe whose owned component frees a slot. The lock glyph and range highlight are local presentation treatments pending native visual calibration.
 
 
 ## Doran's Blade omnivamp

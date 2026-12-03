@@ -369,18 +369,18 @@ function buildReferenceCoverage(): readonly ReferenceCoverageEntry[] {
     {
       id: 'objective:voidgrubs',
       category: 'objective',
-      name: 'Voidgrubs (SRU_Horde) & Touch of the Void (06:00–14:45)',
+      name: 'Voidgrubs (SRU_Horde) & Touch of the Void (08:00–14:45)',
       patch: '26.18',
       status: 'verified-data',
       implementationEvidence: 'verified-unit-and-sim',
       referenceEvidence: 'pinned-wad-and-ddragon',
       presentationEvidence: 'authored-local-rig-and-synth',
       assetProvenance: 'authored-local-milestone6',
-      sourceReference: 'docs/reference/epic-character-source.json#sru_horde',
+      sourceReference: 'docs/REFERENCE-VALIDATION.md#minimap-top-pit-rotation',
       implementationRef: 'src/simulation/epic-objectives.ts',
-      testScenario: 'tests/milestone6-systems.test.ts',
+      testScenario: 'tests/rift-top-pit.test.ts',
       playerDeviationNote:
-        'Uses pinned 16.18 Map11 spawn/despawn coordinates and SRU_Horde stats with an authored GLB rig; Voidmites spawn on structure hits at 4+ stacks alongside Touch of the Void true-damage burn.',
+        'One wave of three, with up to 10 seconds of combat grace. Three stacks unlock one Voidmite. Grubs and mites use authored rigs; mite targeting and emergence are simplified.',
     },
     {
       id: 'objective:rift-herald',

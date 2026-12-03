@@ -65,7 +65,7 @@ test('scoreboard mirrors the left-side layout without changing data or inspectio
   await ready();
   await resume();
   await page.locator('#shop-button').click();
-  await page.locator('[data-buy="boots"]').click();
+  await page.locator('[data-buy="boots"]').click({ button: 'right' });
   await page.keyboard.press('Escape');
 
   await showBoard();

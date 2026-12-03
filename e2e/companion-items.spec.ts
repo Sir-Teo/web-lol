@@ -118,9 +118,11 @@ for (const mode of ['practice', 'lanes'] as const)
         'title',
         'Buy a jungle companion first'
       );
-      await page.locator(`[data-buy="${kind}"]`).click();
+      await page.locator(`[data-buy="${kind}"]`).click({ button: 'right' });
       await expect(page.locator('.shop-message')).toHaveText('Item purchased');
-      await expect(page.locator(`.shop-owned [data-item="${kind}"]`)).toBeDisabled();
+      await page.getByRole('button', { name: 'Inventory', exact: true }).click();
+      await page.locator(`.shop-owned [data-item="${kind}"]`).click();
+      await expect(page.locator('[data-confirm-sale]')).toBeDisabled();
       const paid = await page.evaluate(() => {
         const g = (window as any).__GAME__,
           w = g.world;
@@ -256,8 +258,8 @@ for (const mode of ['practice', 'lanes'] as const)
         'title',
         'Your jungle companion occupies the starter item group'
       );
-      await expect(page.locator('[data-buy="boots"]')).toBeEnabled();
-      await page.locator('[data-buy="boots"]').click();
+      await expect(page.locator('[data-buy="boots"]')).not.toHaveAttribute('data-purchase-blocked', '');
+      await page.locator('[data-buy="boots"]').click({ button: 'right' });
       await expect(page.locator('.shop-message')).toHaveText('Item purchased');
       await page.locator('.close-button').click();
       await page.evaluate(() => (window as any).__GAME__.setPaused(true));
@@ -297,7 +299,7 @@ for (const mode of ['practice', 'lanes'] as const)
 
 test('failed companion asset preparation spends nothing and retry creates one purchased companion', async ({
   page,
-}) => {
+}, info) => {
   test.setTimeout(120000);
   await start(page);
   let attempts = 0;
@@ -307,12 +309,12 @@ test('failed companion asset preparation spends nothing and retry creates one pu
     else await route.continue();
   });
   const before = await page.evaluate(() => (window as any).__GAME__.world.snapshot());
-  await page.locator('[data-buy="gustwalker"]').click();
+  await page.locator('[data-buy="gustwalker"]').click({ button: 'right' });
   await expect(page.locator('.shop-message')).toHaveText(
     'Companion could not be prepared. Try again.'
   );
   expect(await page.evaluate(() => (window as any).__GAME__.world.snapshot())).toBe(before);
-  await page.locator('[data-buy="gustwalker"]').click();
+  await page.locator('[data-buy="gustwalker"]').click({ button: 'right' });
   await expect(page.locator('.shop-message')).toHaveText('Item purchased');
   expect(attempts).toBe(2);
   expect(
@@ -329,11 +331,13 @@ test('failed companion asset preparation spends nothing and retry creates one pu
   ]) {
     await page.setViewportSize(viewport);
     await page.locator('[data-buy="mosstomper"]').scrollIntoViewIfNeeded();
+    const inventory = page.getByRole('button', { name: 'Inventory', exact: true });
+    if (await inventory.isVisible()) await inventory.click();
     await expect(page.locator('.shop-owned [data-item="gustwalker"]')).toBeInViewport();
     expect(
       await page.locator('.game-dialog').evaluate((el) => el.scrollWidth <= el.clientWidth)
     ).toBe(true);
-    await page.screenshot({ path: `artifacts/companion-item-shop-${viewport.width}.png` });
+    await page.screenshot({ path: info.outputPath(`companion-item-shop-${viewport.width}.png`) });
   }
 });
 
@@ -358,10 +362,10 @@ test('pending companion preparation serializes clicks and revalidates the purcha
     await route.continue();
   });
   const button = page.locator('[data-buy="gustwalker"]');
-  await button.click();
+  await button.click({ button: 'right' });
   await blocked;
-  await expect(button).toBeDisabled();
-  await button.dispatchEvent('click');
+  await expect(button).toHaveAttribute('data-purchase-blocked', '');
+  await button.dispatchEvent('contextmenu');
   expect(
     await page.evaluate(
       () =>
@@ -375,8 +379,8 @@ test('pending companion preparation serializes clicks and revalidates the purcha
   await expect(page.locator('.shop-message')).toHaveText('Not enough gold');
   expect(await page.evaluate(() => (window as any).__GAME__.world.player.inventory)).toEqual([]);
   await page.evaluate(() => ((window as any).__GAME__.world.player.gold = 500));
-  await expect(button).toBeEnabled();
-  await button.click();
+  await expect(button).not.toHaveAttribute('data-purchase-blocked', '');
+  await button.click({ button: 'right' });
   await expect(page.locator('.shop-message')).toHaveText('Item purchased');
   expect(requests).toBe(1);
   expect(

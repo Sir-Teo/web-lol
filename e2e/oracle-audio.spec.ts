@@ -7,6 +7,7 @@ async function ready(page: Page) {
 }
 async function equip(page: Page) {
   await page.keyboard.press('p');
+  await page.getByRole('button', { name: 'Consumables', exact: true }).click();
   await page.locator('[data-trinket="oracle"]').click();
   await expect(page.locator('.shop-message')).toHaveText('Trinket equipped');
   await page.locator('.close-button').click();

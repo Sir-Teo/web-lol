@@ -223,6 +223,7 @@ test('active Oracle instance buffers recover after real WebGL context loss witho
   await page.waitForFunction(() => (window as any).__GAME__?.ready);
   await page.locator('#loading').waitFor({ state: 'detached' });
   await page.keyboard.press('p');
+  await page.getByRole('button', { name: 'Consumables', exact: true }).click();
   await page.locator('[data-trinket="oracle"]').click();
   await expect(page.locator('.shop-message')).toHaveText('Trinket equipped');
   await page.locator('.close-button').click();

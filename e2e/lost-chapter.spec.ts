@@ -20,7 +20,7 @@ test('Lost Chapter completes in the shop and its level-up restoration updates th
   await expect
     .poll(() => chapter.locator('img').evaluate((img: HTMLImageElement) => img.naturalWidth))
     .toBeGreaterThan(0);
-  await chapter.click();
+  await chapter.click({ button: 'right' });
   await expect(page.locator('#ap')).toHaveText('40');
   await expect(page.locator('.shop-balance b')).toHaveText('◆ 0');
   await page.keyboard.press('p');

@@ -10,13 +10,38 @@ import { alliedChampionIntent } from './allied-intent';
 import { cameraKeyTarget } from '../input/camera-targets';
 import { AHRI_R } from '../content/ahri-r';
 import { mountOfflinePack } from './offline-pack';
+import { itemSetManagerMarkup, mountItemSetManager } from './item-set-manager';
+import { mountShopCatalog, shopCatalogMarkup } from './shop-catalog';
+import { mountShopPing, SHOP_PING_KEYS } from './shop-ping';
+import {
+  queuedItemProgress,
+  recipeAction,
+  shopItemPingMessage,
+  shopItemQuote,
+  shopItems,
+} from './shop-queue';
+import {
+  mountShopQuickbuy,
+  shopInventoryControl,
+  shopPurchaseControls,
+  shopPurchaseItemId,
+  shopQuickbuyNavigation,
+  shopQuickbuyRail,
+  updateShopTilePrice,
+} from './shop-quickbuy';
+import {
+  mountShopRecipe,
+  shopRecipePanel,
+  type ShopRecipeSelection,
+} from './shop-recipe';
+import { itemSetApplies, loadItemSets, type ItemSet } from '../storage/item-sets';
 import { ROLE_LABELS } from '../content/bot-roles';
 import { WARD_SOURCE } from '../content/warding-totem';
 import { TRINKETS, ORACLE_SOURCE, type TrinketKind } from '../content/trinkets';
 import { trinketSwapError } from '../simulation/trinkets';
 import { shrinePoint } from '../simulation/scuttler';
 import { RIVER_SIDES, SCUTTLER_POLICY } from '../content/scuttler-policy';
-import { RIFT_BARON, baronReadyTick } from '../content/baron';
+import { RIFT_BARON } from '../content/baron';
 import {
   BOT_DIFFICULTIES,
   DEFAULT_BOT_DIFFICULTY,
@@ -56,6 +81,7 @@ import { FARSIGHT_POLICY, FAELIGHT_NODES } from '../content/faelights';
 import {
   DRAGON_ELEMENT_NAMES,
   DRAGON_SOUL_NAMES,
+  DRAGON_PIT_POINT,
   EPIC_OBJECTIVE_TIMING,
 } from '../content/epic-objectives';
 import {
@@ -83,6 +109,7 @@ import {
   garenPreviewResources,
 } from './garen-spells';
 import { AttackStatTooltip } from './attack-stat-tooltip';
+import { positionTooltip } from './position-tooltip';
 import { LUX_SPELLS, isLuxSpell, luxDescription, luxPreviewResources } from './lux-spells';
 import {
   LEONA_HUD_SPELLS,
@@ -113,9 +140,13 @@ import { DEFAULT_SOUND_MIX, type SoundMixPreferences } from '../storage/sound-pr
 import type { PreparedMatchImport } from '../storage/match-files';
 import { ScoreboardItemTooltip } from './scoreboard-item-tooltip';
 import {
+  baronCountdownTick,
   dragonCountdownTick,
+  drawMinimapCampCountdowns,
   drawMinimapCampMarkers,
-  drawMinimapDragonTimer,
+  drawMinimapObjectiveCountdown,
+  scuttlerCountdowns,
+  topPitCountdown,
   minimapCampMarkers,
 } from './minimap-camp-timers';
 import { ABILITIES, ITEMS, TICK_RATE, crystalArrowDescription } from '../content/rules';
@@ -159,7 +190,7 @@ import {
   type SummonerSpell,
 } from '../content/summoners';
 import { experienceToNextLevel, growthAtLevel, statPrecision } from '../simulation/progression';
-import { isStructureKind, type Ability, type ChampionIdentity } from '../simulation/types';
+import { isStructureKind, type Ability, type ChampionIdentity, type Unit } from '../simulation/types';
 import type { World } from '../simulation/world';
 import type { GameView } from '../render/view';
 import { recommendedSpellUpgrade } from './spell-recommendation';
@@ -179,6 +210,7 @@ import {
   DEDICATED_CAST_SLOTS,
   DEDICATED_POINT_CAST_SLOTS,
   HUD_SCALES,
+  INTERFACE_SCALE_PERCENT,
   ITEM_CAST_SLOTS,
   ITEM_HOTKEY_SLOTS,
   POINT_CAST_SLOTS,
@@ -210,6 +242,24 @@ const CAMERA_SPEED_CONTROLS = [
   ['mouseCameraSpeed', 'Camera move speed (Mouse)'],
   ['keyboardCameraSpeed', 'Camera move speed (Keyboard)'],
 ] as const;
+
+const INTERFACE_SCALE_CONTROLS = [
+  ['minimapScale', 'Minimap Scale'],
+  ['shopScale', 'Shop Scale'],
+] as const;
+
+const MINIMAP_LOGICAL_SIZE = 256;
+
+type PercentageSetting = (typeof CAMERA_SPEED_CONTROLS | typeof INTERFACE_SCALE_CONTROLS)[number][0];
+
+function percentageControl(
+  label: string,
+  key: PercentageSetting,
+  value: number,
+  { min, max, step }: { min: number; max: number; step: number }
+): string {
+  return `<label class="keybind-row percentage-row"><span>${label}</span><input type="range" min="${min}" max="${max}" step="${step}" value="${value}" aria-valuetext="${value}%" data-percentage-setting="${key}"><span aria-hidden="true">${value}%</span></label>`;
+}
 
 function abilityCooldownText(cd: number, mode: AbilityCooldownDisplay): string {
   if (cd <= 0 || mode === 'none') return '';
@@ -356,6 +406,7 @@ export class Hud {
   private replacingMatch = false;
   private importError = '';
   private mini: HTMLCanvasElement;
+  private minimapDisplayWidth = MINIMAP_LOGICAL_SIZE;
   private scoreboardOpen = false;
   private minimapPointer: number | null = null;
   private allyCameraGroup: HTMLDivElement;
@@ -375,14 +426,25 @@ export class Hud {
   private lastInventory = '';
   private lastScoreboard = '';
   private buyingItem = false;
+  private queuedShopItem: string | null = null;
+  private shopSale: { slot: number; item: string } | null = null;
+  private shopHudItemAction: ((selection: NonNullable<Hud['shopSale']>, sell: boolean) => void) | null = null;
+  private shopRecipeSelection: ShopRecipeSelection | null = null;
+  private shopItemSetSelection: string | null = null;
+  private refreshShopRecipe: (() => void) | null = null;
+  private refreshShopCatalog: ReturnType<typeof mountShopCatalog> | null = null;
+  private readonly shopPingStatus: HTMLElement;
+  private shopPingTimer: number | undefined;
   private toastUntil = 0;
+  private readonly minimapPortraits = new Map<ChampionIdentity, HTMLImageElement>();
   private readonly rosterPlaytest: boolean;
+  private readonly updateBottomHudLayout: () => void;
   constructor(
     host: HTMLElement,
     private world: World,
     private view: GameView,
     private actions: HudActions,
-    options: { soundEnabled?: boolean; rosterPlaytest?: boolean } = {}
+    private options: { soundEnabled?: boolean; rosterPlaytest?: boolean; repaint?: () => void } = {}
   ) {
     this.sound = options.soundEnabled ?? true;
     this.rosterPlaytest = options.rosterPlaytest ?? false;
@@ -414,7 +476,7 @@ export class Hud {
       <div id="toast" role="status" aria-live="polite"></div>
       <div class="targeting-mode" role="status">Champions only</div>
       <div class="target-panel" id="target-panel" hidden><span class="target-label">SELECTED TARGET</span><strong id="target-name"></strong><div class="target-health"><i></i></div><span id="target-hp"></span></div>
-      <div class="practice-corner"><button class="quiet-button" id="practice-button">◇ <span>Practice tools</span></button><button class="quiet-button" id="help-button">? <span>Controls</span></button><small>REFERENCE BUILD 0.1</small></div>
+      <div class="practice-corner"><div id="shop-item-ping" role="status" aria-label="Shop ping"></div><button class="quiet-button" id="practice-button">◇ <span>Practice tools</span></button><button class="quiet-button" id="help-button">? <span>Controls</span></button><small>REFERENCE BUILD 0.1</small></div>
       <dl class="advanced-player-stats" aria-label="Advanced player stats" hidden>
         <div><dt>Attack range</dt><dd id="player-attack-range"></dd></div>
         <div><dt>Ability haste</dt><dd id="player-ability-haste"></dd></div>
@@ -423,6 +485,7 @@ export class Hud {
         <div><dt>Lethality</dt><dd id="player-lethality"></dd></div>
         <div><dt>Magic penetration</dt><dd id="player-magic-pen"></dd></div>
       </dl>
+      <div class="hud-bottom">
       <section class="champion-hud" aria-label="Champion controls">
         <div class="champion-portrait"><img src="assets/icons/${world.hero.champion}.png" alt="${championProfile(world.hero.champion!).name}"><span id="level">1</span><div class="portrait-frame"></div></div>
         <div class="champion-stats"><span title="Attack damage" aria-label="Attack damage"><i class="stat-icon stat-ad" aria-hidden="true"></i><b id="ad">59</b></span><span title="Ability power" aria-label="Ability power"><i class="stat-icon stat-ap" aria-hidden="true"></i><b id="ap">0</b></span><span title="Armor" aria-label="Armor"><i class="stat-icon stat-armor" aria-hidden="true"></i><b id="armor">26</b></span><span title="Magic resistance" aria-label="Magic resistance"><i class="stat-icon stat-mr" aria-hidden="true"></i><b id="mr">33</b></span><span title="Attack speed" aria-label="Attack speed"><i class="stat-icon stat-as" aria-hidden="true"></i><b id="as">0.66</b></span><span title="Movement speed" aria-label="Movement speed"><i class="stat-icon stat-ms" aria-hidden="true"></i><b id="ms">325</b></span></div>
@@ -433,13 +496,15 @@ export class Hud {
           <div class="resource garen-resource" ${world.hero.champion === 'garen' ? '' : 'hidden'}><span id="garen-passive"></span></div>
           <div class="experience"><i id="xp-fill"></i></div>
         </div>
-        <div class="inventory-panel"><div class="inventory-tools"><div class="inventory-grid" id="inventory">${Array.from({ length: 6 }, (_, i) => `<div class="item-slot"><span>${[1, 2, 3, 5, 6, 7][i]}</span></div>`).join('')}</div><button id="trinket" class="item-slot trinket-slot" aria-label="Stealth Ward"><img src="assets/icons/3340.png" alt="Stealth Ward"><b class="trinket-charges"></b><time class="trinket-cooldown"></time><span>4</span></button></div><button id="shop-button" class="gold-button" title="Open shop (P)" aria-keyshortcuts="P"><span>◆</span><b id="gold">500</b><kbd>P</kbd></button></div>
+        <div class="inventory-panel"><div class="inventory-tools"><div class="inventory-grid" id="inventory">${Array.from({ length: 6 }, (_, i) => `<div class="item-slot"><span>${[1, 2, 3, 5, 6, 7][i]}</span></div>`).join('')}</div><button id="trinket" class="item-slot trinket-slot" aria-label="Stealth Ward"><img src="assets/icons/3340.png" alt="Stealth Ward"><b class="trinket-charges"></b><time class="trinket-cooldown"></time><span>4</span></button></div><button id="shop-button" class="gold-button" title="Open shop (P)" aria-keyshortcuts="P"><span class="shop-gold-mark" aria-hidden="true">◆</span><span class="shop-queue-icon" aria-hidden="true" hidden><img alt=""></span><b id="gold">500</b><kbd>P</kbd></button></div>
       </section>
-      <div class="minimap-shell"><div class="ally-portraits" role="group" aria-label="Teammate cameras" hidden>${[2, 3, 4, 5].map((slot) => `<button class="ally-portrait" data-ally-camera="f${slot}" type="button"><img alt=""><kbd>F${slot}</kbd><span class="ally-respawn"></span><span class="ally-health"><i></i></span></button>`).join('')}</div><div class="map-controls"><button id="camera-button" aria-label="Toggle camera lock" aria-pressed="${view.locked}" title="${view.locked ? 'Unlock' : 'Lock'} camera (Y)">▣</button><button id="sound-button" aria-label="Toggle sound" aria-pressed="${this.sound}" title="${this.sound ? 'Mute' : 'Unmute'} sound">♫</button></div><canvas id="minimap" width="256" height="256" aria-label="Minimap. Left-click or drag to move the camera; right-click to move your champion."></canvas><span class="map-caption">SUMMONER’S RIFT</span></div>
+      <div class="minimap-shell"><div class="ally-portraits" role="group" aria-label="Teammate cameras" hidden>${[2, 3, 4, 5].map((slot) => `<button class="ally-portrait" data-ally-camera="f${slot}" type="button"><img alt=""><kbd>F${slot}</kbd><span class="ally-respawn"></span><span class="ally-health"><i></i></span></button>`).join('')}</div><div class="map-controls"><button id="camera-button" aria-label="Toggle camera lock" aria-pressed="${view.locked}" title="${view.locked ? 'Unlock' : 'Lock'} camera (Y)">▣</button><button id="sound-button" aria-label="Toggle sound" aria-pressed="${this.sound}" title="${this.sound ? 'Mute' : 'Unmute'} sound">♫</button></div><canvas id="minimap" width="${MINIMAP_LOGICAL_SIZE}" height="${MINIMAP_LOGICAL_SIZE}" aria-label="Minimap. Left-click or drag to move the camera; right-click to move your champion."></canvas></div>
+      </div>
       <div class="recall-progress" hidden><span>RECALLING</span><div><i></i></div><small>Taking damage or moving cancels recall</small></div>
       <div class="death-overlay" hidden><span>You have been slain</span><strong id="respawn-count"></strong></div>
       <div class="modal-backdrop" id="modal" hidden></div>
     `;
+    this.shopPingStatus = this.root.querySelector<HTMLElement>('#shop-item-ping')!;
     this.root
       .querySelector('#champion-buffs')!
       .insertAdjacentHTML(
@@ -481,12 +546,59 @@ export class Hud {
     this.attackStatTooltip = new AttackStatTooltip(
       this.root,
       this.root.querySelector<HTMLElement>('[aria-label="Attack damage"]')!,
-      world
+      world,
+      () => this.modal === null
     );
     this.floating = document.createElement('div');
     this.floating.className = 'floating-layer';
     host.append(this.floating);
     this.mini = this.root.querySelector('#minimap')!;
+    const bottom = this.root.querySelector<HTMLElement>('.hud-bottom')!;
+    const championHud = bottom.querySelector<HTMLElement>('.champion-hud')!;
+    const minimap = this.mini.parentElement!;
+    this.updateBottomHudLayout = () => {
+      const naturalWidth = championHud.offsetWidth;
+      if (!naturalWidth) return;
+      const gap = Number.parseFloat(getComputedStyle(bottom).getPropertyValue('--hud-gutter'));
+      const sideBySide = getComputedStyle(championHud).gridRowStart === '1';
+      const minimapBounds = minimap.getBoundingClientRect();
+      const minimapWidth = sideBySide ? minimapBounds.width : 0;
+      const available = bottom.clientWidth - minimapWidth - 2 * gap;
+      const fit = String(Math.max(0, available) / naturalWidth);
+      if (bottom.style.getPropertyValue('--champion-hud-fit') !== fit)
+        bottom.style.setProperty('--champion-hud-fit', fit);
+      const offset = `${Math.max(0, this.root.clientHeight - minimapBounds.bottom)}px`;
+      if (this.root.style.getPropertyValue('--minimap-bottom-offset') !== offset)
+        this.root.style.setProperty('--minimap-bottom-offset', offset);
+      const clearance = `${Math.ceil(this.root.clientHeight - championHud.getBoundingClientRect().top)}px`;
+      if (this.root.style.getPropertyValue('--shop-hud-clearance') !== clearance)
+        this.root.style.setProperty('--shop-hud-clearance', clearance);
+      const { width } = this.mini.getBoundingClientRect();
+      if (width > 0 && this.minimapDisplayWidth !== width) {
+        this.minimapDisplayWidth = width;
+        this.options.repaint?.();
+      }
+    };
+    let fitFrame = 0;
+    const bottomResize = new ResizeObserver(() => {
+      if (fitFrame) return;
+      fitFrame = requestAnimationFrame(() => {
+        fitFrame = 0;
+        this.updateBottomHudLayout();
+        this.positionTooltip();
+      });
+    });
+    bottomResize.observe(this.root);
+    bottomResize.observe(championHud, { box: 'border-box' });
+    bottomResize.observe(minimap, { box: 'border-box' });
+    this.abort.signal.addEventListener(
+      'abort',
+      () => {
+        bottomResize.disconnect();
+        cancelAnimationFrame(fitFrame);
+      },
+      { once: true }
+    );
     this.renderedHeroKey = this.heroIdentityKey();
     this.bind();
     this.root.querySelector<HTMLButtonElement>('#practice-button')!.hidden =
@@ -535,7 +647,12 @@ export class Hud {
     const controlsChanged =
       this.world.hero.champion !== world.hero.champion || this.replaying !== replaying;
     this.world = world;
+    this.queuedShopItem = null;
+    window.clearTimeout(this.shopPingTimer);
+    this.shopPingStatus.textContent = '';
+    this.shopRecipeSelection = null;
     this.replaying = replaying;
+    this.updateGold();
     this.attackStatTooltip.setWorld(world);
     this.hoveredAbility = null;
     this.focusedAbility = null;
@@ -734,6 +851,8 @@ export class Hud {
     if (settings.reducedMotion) doc.dataset.reducedMotion = 'true';
     else delete doc.dataset.reducedMotion;
     doc.style.setProperty('--hud-scale', String(settings.hudScale));
+    this.root.style.setProperty('--minimap-scale', String(settings.minimapScale / 100));
+    this.root.style.setProperty('--shop-scale', String(settings.shopScale / 100));
     doc.style.setProperty('--text-scale', String(settings.textScale));
     this.root.dataset.colorVision = settings.colorVision;
     this.root.dataset.reducedMotion = String(settings.reducedMotion);
@@ -749,6 +868,7 @@ export class Hud {
     this.root.dataset.cooldownDisplay = settings.abilityCooldownDisplay;
     this.root.dataset.minimapSide = settings.showMinimapOnLeft ? 'left' : 'right';
     this.root.dataset.scoreboardMirrored = String(settings.mirrorScoreboardLayout);
+    this.updateBottomHudLayout();
     const teamFramesParent = settings.showTeamFramesOnLeft ? this.root : this.mini.parentElement!;
     if (this.allyCameraGroup.parentElement !== teamFramesParent)
       teamFramesParent.prepend(this.allyCameraGroup);
@@ -776,7 +896,7 @@ export class Hud {
     if (shopBtn) {
       const shopKey = formatKeybinding(settings.keybindings.shop);
       shopBtn.title = `Open shop (${shopKey})`;
-      shopBtn.setAttribute('aria-keyshortcuts', shopKey);
+      shopBtn.setAttribute('aria-keyshortcuts', `${shopKey} ${SHOP_PING_KEYS}`);
       const kbd = shopBtn.querySelector('kbd');
       if (kbd) kbd.textContent = shopKey;
     }
@@ -800,10 +920,7 @@ export class Hud {
       `button[data-ability="${this.tip.dataset.tooltipAbility}"]`
     );
     if (!button) return;
-    const rect = button.getBoundingClientRect();
-    const margin = 12;
-    this.tip.style.left = `${Math.max(margin, Math.min(rect.left, window.innerWidth - this.tip.offsetWidth - margin))}px`;
-    this.tip.style.top = `${Math.max(margin, Math.min(rect.top - this.tip.offsetHeight - 14, window.innerHeight - this.tip.offsetHeight - margin))}px`;
+    positionTooltip(this.tip, button, 14);
   }
   private abilityDescription(ability: Ability): string {
     const learned = this.world.abilityRank(ability);
@@ -907,21 +1024,35 @@ export class Hud {
   }
   private updateShopPurchases(): void {
     if (this.modal !== 'shop') return;
-    this.root.querySelectorAll<HTMLButtonElement>('[data-buy]').forEach((button) => {
-      const id = button.dataset.buy!;
-      const reason = this.buyingItem ? 'Preparing purchase…' : this.world.purchaseError(id);
-      const unavailable = String(!!reason);
-      if (button.getAttribute('aria-disabled') !== unavailable)
-        button.setAttribute('aria-disabled', unavailable);
-      const title = reason ?? 'Purchase item';
-      if (button.title !== title) button.title = title;
-      const price = `◆ ${this.world.purchasePlan(id)!.cost}`;
-      if (button.querySelector('b')!.textContent !== price)
-        button.querySelector('b')!.textContent = price;
+    const canShop = this.world.canShop();
+    const quotes = new Map<string, ReturnType<typeof shopItemQuote>>();
+    this.root.querySelectorAll<HTMLButtonElement>(shopPurchaseControls).forEach((button) => {
+      const id = shopPurchaseItemId(button);
+      let quote = quotes.get(id);
+      const item = shopItems.get(id)!;
+      if (!quote) {
+        quote = shopItemQuote(this.world, item, canShop);
+        quotes.set(id, quote);
+      }
+      const state = quote.state === 'ready' && this.buyingItem ? 'pending' : quote.state;
+      const reason = quote.reason ?? (this.buyingItem ? 'Preparing purchase…' : null);
+      const price = `◆ ${quote.cost}`;
+      const locked = state === 'locked';
+      if (button.dataset.purchaseState !== state) button.dataset.purchaseState = state;
+      button.toggleAttribute('data-purchase-blocked', !!reason);
+      const instruction = reason ?? 'Select item. Double-click or right-click to purchase.';
+      if (button.dataset.quickBuy) {
+        const title = `${item.name} · ${locked ? 'Item unavailable' : price}\n${item.description}\n${instruction}`;
+        if (button.title !== title) button.title = title;
+      } else if (button.dataset.purchaseReason !== instruction) {
+        button.dataset.purchaseReason = instruction;
+      }
+      updateShopTilePrice(button, price, locked);
     });
     this.root.querySelectorAll<HTMLButtonElement>('[data-trinket]').forEach((button) => {
       const kind = button.dataset.trinket as TrinketKind;
-      const reason = this.buyingItem ? 'Preparing purchase…' : trinketSwapError(this.world, kind);
+      const reason =
+        trinketSwapError(this.world, kind) ?? (this.buyingItem ? 'Preparing purchase…' : null);
       button.setAttribute('aria-disabled', String(!!reason));
       button.title =
         reason ??
@@ -930,78 +1061,135 @@ export class Hud {
           : kind === 'farsight'
             ? 'Free (Level 9+). Place untargetable long-range vision up to 4,000 units away.'
             : 'Free. Scan for 8 seconds to reveal and disable enemy wards and warn of hidden champions.');
-      button.querySelector('b')!.textContent =
-        this.world.player.trinket.kind === kind ? 'Equipped' : 'Free';
+      const equipped = this.world.player.trinket.kind === kind;
+      button.classList.toggle('equipped', equipped);
+      updateShopTilePrice(button, 'Free', !equipped && this.world.player.level < TRINKETS[kind].minLevel);
+      const label = `${TRINKETS[kind].name}${equipped ? ', equipped' : reason ? `, ${reason}` : ', free'}`;
+      if (button.getAttribute('aria-label') !== label) button.setAttribute('aria-label', label);
     });
     const undoBtn = this.root.querySelector<HTMLButtonElement>('[data-action="undo-shop"]');
     if (undoBtn) {
-      const canUndo =
-        !this.buyingItem &&
-        !!this.world.player.itemState?.undoHistory.length &&
-        this.world.canShop();
+      const canUndo = !this.buyingItem && !!this.world.player.itemState?.undoHistory.length && canShop;
       undoBtn.disabled = !canUndo;
+    }
+    this.updateShopSale();
+    this.refreshShopRecipe?.();
+    this.refreshShopCatalog?.(
+      this.world.player.inventory,
+      !!ownedCompanion(this.world, this.world.player.id),
+      !!this.world.summonerSlot('smite'),
+      quotes
+    );
+  }
+  private updateShopSale(): void {
+    const sell = this.root.querySelector<HTMLButtonElement>('[data-confirm-sale]')!;
+    if (this.shopSale && this.world.player.inventory[this.shopSale.slot] !== this.shopSale.item)
+      this.shopSale = null;
+    const selection = this.shopSale;
+    const item = selection ? shopItems.get(selection.item)! : null;
+    const reason = !item
+      ? 'Select an owned item'
+      : companionItemKind(item.id)
+        ? 'Jungle companions cannot be sold'
+        : this.buyingItem
+          ? 'Preparing purchase…'
+          : this.world.canShop()
+            ? ''
+            : 'Return to your fountain to sell items';
+    const label = item && !companionItemKind(item.id) ? `Sell · ◆ ${item.sell}` : 'Sell';
+    if (sell.textContent !== label) sell.textContent = label;
+    sell.disabled = !!reason;
+    sell.title = reason || `Sell ${item!.name}`;
+    const ariaLabel = item && !companionItemKind(item.id) ? `Sell ${item.name} for ${item.sell} gold` : 'Sell';
+    if (sell.getAttribute('aria-label') !== ariaLabel) sell.setAttribute('aria-label', ariaLabel);
+    this.root.querySelectorAll<HTMLButtonElement>('[data-sell]').forEach((button) => {
+      const pressed = String(!!selection && Number(button.dataset.sell) === selection.slot);
+      if (button.getAttribute('aria-pressed') !== pressed) button.setAttribute('aria-pressed', pressed);
+    });
+    const inventory = this.root.querySelector('#inventory')!;
+    const previous = inventory.querySelector('[data-shop-selected]');
+    const next = selection ? inventory.children[selection.slot] : null;
+    if (previous !== next) {
+      previous?.removeAttribute('data-shop-selected');
+      next?.setAttribute('data-shop-selected', '');
     }
   }
   private updateShopOwnedItems(): void {
     const owned = this.root.querySelector<HTMLElement>('.shop-owned');
     if (!owned) return;
     const stacks = this.world.player.itemState?.slotStacks ?? {};
-    const key = JSON.stringify({ inv: this.world.player.inventory, stacks });
+    const count = maxInventorySlotsForQuest(this.world.player.roleQuest);
+    const key = JSON.stringify({ inv: this.world.player.inventory, stacks, count });
     if (owned.dataset.inventory === key) return;
     const focused = owned.contains(document.activeElement)
       ? (document.activeElement as HTMLButtonElement)
       : null;
     const focusedSlot = Number(focused?.dataset.sell);
-    const existing = Array.from(owned.querySelectorAll<HTMLButtonElement>('[data-sell]'));
-    const buttons: HTMLButtonElement[] = [];
-    this.world.player.inventory.forEach((id, slot) => {
-      if (!id) return;
-      const item = ITEMS.find((entry) => entry.id === id)!;
+    const controls: HTMLElement[] = [];
+    for (let slot = 0; slot < count; slot++) {
+      const id = this.world.player.inventory[slot];
       const stackCount = stacks[slot] ?? 1;
-      const stackTag = `${id}:${stackCount}`;
-      let button = existing.find(
-        (entry) => entry.dataset.sell === String(slot) && entry.dataset.stackTag === stackTag
-      );
-      if (!button) {
-        button = document.createElement('button');
-        button.className = 'shop-item';
+      const slotKey = id ? `${id}:${stackCount}` : '';
+      const previous = owned.children[slot] as HTMLElement | undefined;
+      if (previous?.dataset.slotKey === slotKey) {
+        controls.push(previous);
+        continue;
+      }
+      if (id) {
+        const item = shopItems.get(id)!;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'shop-quick-icon';
+        button.dataset.slotKey = slotKey;
         button.dataset.sell = String(slot);
         button.dataset.item = id;
-        button.dataset.stackTag = stackTag;
-        const unsellable = !!companionItemKind(item.id);
-        button.setAttribute('aria-disabled', String(unsellable));
-        button.title = unsellable ? 'Jungle companions cannot be sold' : 'Sell item';
-        button.setAttribute(
-          'aria-label',
-          unsellable
-            ? `${item.name}, slot ${slot + 1}, cannot be sold`
-            : `Sell ${item.name}${stackCount > 1 ? ` (${stackCount} stacked)` : ''}, slot ${slot + 1}, for ${item.sell} gold`
-        );
-        button.innerHTML = `<img src="assets/icons/${item.icon}.png" alt=""><span><strong>${item.name}${stackCount > 1 ? ` ×${stackCount}` : ''}</strong><small>${unsellable ? 'Cannot be sold' : `Sell · slot ${slot + 1}`}</small></span><b>${unsellable ? '—' : `◆ ${item.sell}`}</b>`;
+        const label = `${item.name}${stackCount > 1 ? ` (${stackCount} stacked)` : ''}, slot ${slot + 1}`;
+        button.setAttribute('aria-label', label);
+        button.title = companionItemKind(id)
+          ? `${label}. Jungle companions cannot be sold.`
+          : `${label}. Right-click to sell for ${item.sell} gold.`;
+        button.innerHTML = `<img src="assets/icons/${item.icon}.png" alt="">${stackCount > 1 ? `<b aria-hidden="true">${stackCount}</b>` : ''}`;
+        controls.push(button);
+      } else {
+        const empty = document.createElement('span');
+        empty.className = 'shop-quick-icon empty';
+        empty.dataset.slotKey = '';
+        empty.setAttribute('aria-hidden', 'true');
+        controls.push(empty);
       }
-      buttons.push(button);
+    }
+    controls.forEach((control, index) => {
+      const previous = owned.children[index];
+      if (!previous) owned.append(control);
+      else if (previous !== control) previous.replaceWith(control);
     });
-    // Keep surviving controls in place, preserving focus and scroll during purchases.
-    for (const child of Array.from(owned.children))
-      if (!buttons.includes(child as HTMLButtonElement)) child.remove();
-    buttons.forEach((button, index) => {
-      if (owned.children[index] !== button)
-        owned.insertBefore(button, owned.children[index] ?? null);
-    });
-    if (!buttons.length) owned.innerHTML = '<p>No items owned.</p>';
+    while (owned.children.length > count) owned.lastElementChild!.remove();
     owned.dataset.inventory = key;
     if (focused && !focused.isConnected) {
-      const next =
-        buttons.find((button) => Number(button.dataset.sell) >= focusedSlot) ?? buttons.at(-1);
-      (next ?? this.root.querySelector<HTMLButtonElement>('.close-button'))?.focus({
-        preventScroll: true,
-      });
+      const buttons = [...owned.querySelectorAll<HTMLButtonElement>('button')];
+      const next = buttons.find((button) => Number(button.dataset.sell) >= focusedSlot) ?? buttons.at(-1);
+      (next ?? shopInventoryControl(this.root)).focus({ preventScroll: true });
     }
   }
   private bind(): void {
     const signal = this.abort.signal;
     window.addEventListener('resize', () => this.positionTooltip(), { signal });
     const inventory = this.root.querySelector<HTMLElement>('#inventory')!;
+    inventory.addEventListener('mousedown', (event) => {
+      // Shop shortcuts should not move focus out of the dialog.
+      if (this.shopHudItemAction) event.preventDefault();
+    });
+    for (const eventName of ['click', 'contextmenu'] as const) {
+      inventory.addEventListener(eventName, (event) => {
+        const slot = (event.target as Element).closest<HTMLElement>('[data-inventory-item]');
+        if (!slot || this.modal !== 'shop' || !this.shopHudItemAction) return;
+        if (eventName === 'contextmenu') event.preventDefault();
+        this.shopHudItemAction(
+          { slot: Number(slot.dataset.inventorySlot), item: slot.dataset.inventoryItem! },
+          eventName === 'contextmenu'
+        );
+      });
+    }
     let dragged: { slot: number; item: string } | null = null;
     inventory.addEventListener('dragstart', (event) => {
       const slot = (event.target as HTMLElement).closest<HTMLElement>('[data-inventory-slot]');
@@ -1043,7 +1231,33 @@ export class Hud {
       this.root.querySelector(`#${id}`)!.addEventListener('click', fn);
     on('pause-button', () => this.toggleModal('pause'));
     on('shop-button', () => {
-      if (!this.replaying) this.toggleModal('shop');
+      if (this.replaying) return;
+      if (this.modal !== 'shop' && this.queuedShopItem)
+        this.shopRecipeSelection = { root: this.queuedShopItem, path: '0' };
+      this.toggleModal('shop');
+    });
+    const shopButton = this.root.querySelector<HTMLButtonElement>('#shop-button')!;
+    mountShopPing(shopButton, '#shop-button', () => {
+      if (this.replaying || this.paused || this.modal) return;
+      const item = this.queuedShopItem ? shopItems.get(this.queuedShopItem) : null;
+      this.shopPingStatus.textContent = item
+        ? shopItemPingMessage(this.world, item)
+        : `${Math.floor(this.world.player.gold)} gold`;
+      window.clearTimeout(this.shopPingTimer);
+      this.shopPingTimer = window.setTimeout(() => {
+        this.shopPingStatus.textContent = '';
+      }, 6000);
+    });
+    const clearQueue = (event: Event) => {
+      if (!this.queuedShopItem) return;
+      event.preventDefault();
+      this.queuedShopItem = null;
+      this.updateGold();
+      this.refreshShopRecipe?.();
+    };
+    shopButton.addEventListener('contextmenu', clearQueue);
+    shopButton.addEventListener('keydown', (event) => {
+      if (event.key === 'Delete') clearQueue(event);
     });
     on('help-button', () => this.toggleModal('help'));
     on('practice-button', () => {
@@ -1203,7 +1417,30 @@ export class Hud {
     const text = this.root.querySelector<HTMLElement>('#gold')!;
     if (text.textContent !== gold) text.textContent = gold;
     const button = this.root.querySelector<HTMLButtonElement>('#shop-button')!;
-    const label = `Open item shop, ${gold} gold`;
+    button.toggleAttribute('data-shop-in-range', !this.replaying && this.world.canShop());
+    const queued = this.queuedShopItem ? shopItems.get(this.queuedShopItem)! : null;
+    const icon = button.querySelector<HTMLElement>('.shop-queue-icon')!;
+    if (icon.hidden === !!queued) {
+      icon.hidden = !queued;
+      button.querySelector<HTMLElement>('.shop-gold-mark')!.hidden = !!queued;
+    }
+    let label = `Open item shop, ${gold} gold`;
+    const key = button.querySelector('kbd')!.textContent;
+    let title = `Open shop (${key}). Alt/Ctrl-click or Alt/Ctrl+Enter to ping gold.`;
+    if (queued) {
+      const { remaining, percent } = queuedItemProgress(this.world, queued);
+      const progress = `${percent}%`;
+      const src = `assets/icons/${queued.icon}.png`;
+      const image = icon.querySelector('img')!;
+      if (image.getAttribute('src') !== src) image.src = src;
+      if (icon.style.getPropertyValue('--queue-progress') !== progress)
+        icon.style.setProperty('--queue-progress', progress);
+      icon.classList.toggle('ready', remaining === 0);
+      const status = remaining ? `${remaining} gold needed` : 'enough gold';
+      label = `Open queued recipe: ${queued.name}, ${status}. ${gold} gold available`;
+      title = `${queued.name} · ${status}. Alt/Ctrl-click or Alt/Ctrl+Enter to ping. Right-click or press Delete to clear.`;
+    }
+    if (button.title !== title) button.title = title;
     if (button.getAttribute('aria-label') !== label) button.setAttribute('aria-label', label);
   }
   private updateResourceMeter(id: string, value: number, maximum: number): void {
@@ -1256,8 +1493,14 @@ export class Hud {
     this.keybindCleanup?.();
     this.keybindCleanup = null;
     this.capturingKeybind = false;
+    this.refreshShopRecipe = null;
+    this.refreshShopCatalog = null;
+    this.shopHudItemAction = null;
+    this.shopSale = null;
     this.modal = which;
+    this.updateHudInventory();
     this.itemTooltip.clear();
+    this.attackStatTooltip.refresh();
     this.hoveredAbility = null;
     this.focusedAbility = null;
     this.refreshTooltip();
@@ -1322,6 +1565,14 @@ export class Hud {
     let content = '',
       title = '',
       subtitle = '';
+    let shopSets: ItemSet[] = [];
+    let shopSetsError = '';
+    const setApplies = (set: ItemSet) =>
+      itemSetApplies(set, {
+        champion: currentChampion ?? 'ashe',
+        map: this.world.battlefield.id,
+        mode: this.world.matchMode,
+      });
     if (which === 'graphics') {
       title =
         this.graphicsState === 'failed'
@@ -1348,7 +1599,11 @@ export class Hud {
         : 'A moment of clarity before the next move.';
       content = this.replaying
         ? '<button class="primary-button" data-action="resume">Return to replay</button><button class="menu-button" data-action="replay">Replay files</button><button class="menu-button" data-action="settings">Controls &amp; accessibility</button><button class="menu-button" data-action="audio">Sound & mix</button><button class="menu-button" data-action="reference-audit">Reference &amp; patch 26.18</button><button class="menu-button" data-action="help">Controls & keybindings</button><button class="menu-button" data-action="exit-replay">Exit replay</button>'
-        : `<button class="primary-button" data-action="resume">Return to the Rift</button><button class="menu-button" data-action="save">Save match</button><button class="menu-button" data-action="files">Match files</button><button class="menu-button" data-action="replay">Replay</button><button class="menu-button" data-action="settings">Controls &amp; accessibility</button><button class="menu-button" data-action="audio">Sound & mix</button><button class="menu-button" data-action="offline">Offline files</button><button class="menu-button" data-action="reference-audit">Reference &amp; patch 26.18</button>${this.world.battlefield.id === 'rift' ? '<button class="menu-button" data-action="new-match">New match</button>' : ''}<button class="menu-button" data-action="help">Controls & keybindings</button><button class="menu-button" data-action="reset">${this.world.matchMode === 'lanes' ? 'Restart 5v5 match' : 'Restart practice'}</button>`;
+        : `<button class="primary-button" data-action="resume">Return to the Rift</button><button class="menu-button" data-action="save">Save match</button><button class="menu-button" data-action="files">Match files</button><button class="menu-button" data-action="replay">Replay</button><button class="menu-button" data-action="item-sets">Item Sets</button><button class="menu-button" data-action="settings">Controls &amp; accessibility</button><button class="menu-button" data-action="audio">Sound & mix</button><button class="menu-button" data-action="offline">Offline files</button><button class="menu-button" data-action="reference-audit">Reference &amp; patch 26.18</button>${this.world.battlefield.id === 'rift' ? '<button class="menu-button" data-action="new-match">New match</button>' : ''}<button class="menu-button" data-action="help">Controls & keybindings</button><button class="menu-button" data-action="reset">${this.world.matchMode === 'lanes' ? 'Restart 5v5 match' : 'Restart practice'}</button>`;
+    } else if (which === 'item-sets') {
+      title = 'Item Sets';
+      subtitle = 'Create or import a build to use in the shop. Sets are saved only in this browser.';
+      content = itemSetManagerMarkup;
     } else if (which === 'settings') {
       const base = this.currentSettings();
       const champion = this.editingChampion();
@@ -1440,7 +1695,7 @@ export class Hud {
           <p class="practice-note" id="default-camera-note">Applies the next time a match loads. The live camera lock can still be toggled separately.</p>
           <label class="keybind-row"><span>Camera lock mode</span><select class="menu-button keybind-btn cast-mode-select" data-setting-camera-lock-mode aria-describedby="lock-mode-note">${CAMERA_LOCK_MODES.map((mode) => `<option value="${mode}"${s.cameraLockMode === mode ? ' selected' : ''}>${CAMERA_LOCK_MODE_LABELS[mode]}</option>`).join('')}</select></label>
           <p class="practice-note" id="lock-mode-note">Fixed centers your champion. Per-Side shows more of the Rift toward the enemy base. Semi-Locked lets you pan while keeping your champion in view.</p>
-          ${CAMERA_SPEED_CONTROLS.map(([key, label]) => `<label class="keybind-row camera-speed-row"><span>${label}</span><input type="range" min="0" max="100" step="1" value="${s[key]}" aria-valuetext="${s[key]}%" data-camera-speed="${key}"><span aria-hidden="true">${s[key]}%</span></label>`).join('')}
+          ${CAMERA_SPEED_CONTROLS.map(([key, label]) => percentageControl(label, key, s[key], { min: 0, max: 100, step: 1 })).join('')}
           <button type="button" class="menu-button" data-action="toggle-smooth-camera" aria-pressed="${s.smoothCamera}" aria-describedby="smooth-camera-note">Enable smooth camera</button>
           <p class="practice-note" id="smooth-camera-note">Ease into mouse edge scrolling and keyboard panning. The camera stops when input ends.</p>
           <button type="button" class="menu-button" data-action="toggle-drag-scroll" aria-pressed="${s.mouseButtonDragScroll}" aria-describedby="drag-scroll-note">Mouse button drag scroll</button>
@@ -1451,6 +1706,10 @@ export class Hud {
         </div>
         <div class="mix-group" role="group" aria-label="Target champions only"><span class="mix-label">Target champions only</span><div class="mix-presets">${tcoOptions.map(([id, label]) => `<button type="button" class="menu-button mix-preset" data-setting-tco="${id}" aria-pressed="${s.targetChampionsOnlyMode === id}">${label}</button>`).join('')}</div></div>
         <button type="button" class="menu-button" data-action="toggle-self-cast" aria-pressed="${s.selfCastModifier}">${s.selfCastModifier ? 'Alt + ability self-cast: On' : 'Alt + ability self-cast: Off'}</button>
+        <div class="mix-group" role="group" aria-label="Item shop">
+          <button type="button" class="menu-button" data-action="toggle-component-purchasing" aria-pressed="${s.enableItemComponentPurchasing}" aria-describedby="component-purchasing-note">Enable Item Component Purchasing</button>
+          <p class="practice-note" id="component-purchasing-note">Allow shop item double-click and right-click to purchase affordable components. The explicit Purchase Components button works either way.</p>
+        </div>
         <div class="mix-group" role="group" aria-label="HUD abilities">
           <button type="button" class="menu-button" data-action="toggle-attack-range" aria-pressed="${s.showAttackRange}" aria-describedby="attack-range-note">Show Attack Range</button>
           <p class="practice-note" id="attack-range-note">Draw the range ring during attack-move aiming, while holding Shift, or while holding Ctrl+C for advanced statistics.</p>
@@ -1491,6 +1750,10 @@ export class Hud {
         </div>
         <div class="mix-group" role="group" aria-label="Color vision palette"><span class="mix-label">Color vision palette</span><div class="mix-presets">${COLOR_VISION_MODES.map((mode) => `<button type="button" class="menu-button mix-preset" data-setting-color="${mode}" aria-pressed="${s.colorVision === mode}">${COLOR_VISION_LABELS[mode]}</button>`).join('')}</div></div>
         <div class="mix-group" role="group" aria-label="HUD scale"><span class="mix-label">HUD scale</span><div class="mix-presets">${HUD_SCALES.map((scale) => `<button type="button" class="menu-button mix-preset" data-setting-hud-scale="${scale}" aria-pressed="${s.hudScale === scale}">${Math.round(scale * 100)}%</button>`).join('')}</div></div>
+        <div class="mix-group" role="group" aria-label="Interface size">
+          ${INTERFACE_SCALE_CONTROLS.map(([key, label]) => percentageControl(label, key, s[key], INTERFACE_SCALE_PERCENT)).join('')}
+          <p class="practice-note">Resize the minimap or shop independently of the champion HUD. Small windows may limit their displayed size.</p>
+        </div>
         <div class="mix-group" role="group" aria-label="Text scale"><span class="mix-label">Text scale</span><div class="mix-presets">${TEXT_SCALES.map((scale) => `<button type="button" class="menu-button mix-preset" data-setting-text-scale="${scale}" aria-pressed="${s.textScale === scale}">${Math.round(scale * 100)}%</button>`).join('')}</div></div>
         <button type="button" class="menu-button" data-action="toggle-reduced-motion" aria-pressed="${s.reducedMotion}">${s.reducedMotion ? 'Reduced motion: On' : 'Reduced motion: Off'}</button>
         <div class="mix-group keybind-section"><span class="mix-label">Keybindings (click a binding, then press a new key; Esc cancels)</span><p class="practice-note keybind-status" role="status">Saved per browser. Assigning an in-use key swaps bindings cleanly.</p><div class="keybind-grid">${REBINDABLE_ACTIONS.map((act) => `<div class="keybind-row"><span>${REBINDABLE_ACTION_LABELS[act]}</span><button type="button" class="menu-button keybind-btn" data-rebind="${act}" aria-label="Rebind ${REBINDABLE_ACTION_LABELS[act]}"><kbd>${formatKeybinding(s.keybindings[act])}</kbd></button></div>`).join('')}</div></div>
@@ -1501,7 +1764,7 @@ export class Hud {
       title = 'Reference & Patch 26.18';
       subtitle =
         'Separated implementation, reference-source, and presentation evidence with explicit player deviations.';
-      content = `<div class="audit-summary" role="group" aria-label="Reference ledger summary">
+      content = `<div class="audit-content"><div class="audit-summary" role="group" aria-label="Reference ledger summary">
         <span class="audit-pill"><b>${summary.byCategory.champion}</b> champions (${summary.byCategory.ability} abilities)</span>
         <span class="audit-pill"><b>${summary.byStatus['verified-behavior']}</b> verified behavior</span>
         <span class="audit-pill"><b>${summary.byStatus['verified-data']}</b> verified data</span>
@@ -1515,7 +1778,7 @@ export class Hud {
       </div>
       <div class="audit-scroll" id="audit-list">
         ${REFERENCE_COVERAGE_LEDGER.map((entry) => `<div class="audit-entry" data-audit-kind="${entry.status}" data-impl-evidence="${entry.implementationEvidence}" data-ref-evidence="${entry.referenceEvidence}" data-pres-evidence="${entry.presentationEvidence}"><div><span class="audit-badge">${entry.status}</span><strong>${entry.name}</strong></div><small>${entry.category} · Impl: ${entry.implementationEvidence} · Ref: ${entry.referenceEvidence} · Pres: ${entry.presentationEvidence} · Source: ${entry.sourceReference}${entry.playerDeviationNote ? ` · Deviation: ${entry.playerDeviationNote}` : ''}</small></div>`).join('')}
-      </div>
+      </div></div>
       <button class="menu-button" data-action="back">Back to pause menu</button>`;
     } else if (which === 'replay') {
       title = 'Match replay';
@@ -1648,7 +1911,7 @@ export class Hud {
         ...(this.world.matchMode === 'lanes'
           ? [
               ['F2–F5', 'Hold to follow a teammate'],
-              ['Ally portraits', 'Click above the minimap to view a teammate'],
+              ['Ally portraits', 'Click a teammate portrait to follow their camera'],
             ]
           : []),
         ['Shift', 'Hold to preview attack range when enabled'],
@@ -1667,41 +1930,20 @@ export class Hud {
       subtitle = 'Prepare for the fight ahead.';
       const role =
         this.world.player.role ?? PLAYER_CHAMPION_ROLES[this.world.hero.champion ?? 'ashe'];
-      const shopCategories = [
-        ['all', 'All'],
-        ['recommended', 'Recommended'],
-        ['starter', 'Starter & Consumable'],
-        ['boots', 'Boots'],
-        ['attack', 'Attack'],
-        ['magic', 'Magic'],
-        ['defense', 'Defense'],
-        ['support', 'Support'],
-      ] as const;
-      content = `<div class="shop-balance"><span>Available gold <b>◆ ${Math.floor(this.world.player.gold)}</b></span><button type="button" class="menu-button shop-undo-button" data-action="undo-shop" ${this.world.player.itemState?.undoHistory.length && this.world.canShop() ? '' : 'disabled'}>↶ Undo</button></div><div class="shop-panels"><section class="shop-catalog-panel" aria-label="Item catalog"><h3>All items</h3><div class="shop-categories" role="group" aria-label="Item categories">${shopCategories.map(([id, label]) => `<button type="button" class="menu-button shop-category-btn" data-shop-category="${id}" aria-pressed="${id === 'all'}">${label}</button>`).join('')}</div><div class="shop-catalog shop-items">${ITEMS.map(
-        (item) => {
-          const exp = getExpandedItem(item.id);
-          const cat =
-            exp?.category ??
-            (item.id === 'boots'
-              ? 'boots'
-              : item.id === 'blade'
-                ? 'starter'
-                : companionItemKind(item.id)
-                  ? 'starter'
-                  : 'component');
-          const rec =
-            exp?.recommendedRoles?.includes(role) ||
-            (role === 'jungle' && !!companionItemKind(item.id)) ||
-            (role === 'carry' && (item.id === 'infinity-edge' || item.id === 'blade')) ||
-            (role === 'mid' && (item.id === 'chapter' || item.id === 'deathcap'));
-          return `<button class="shop-item" data-buy="${item.id}" data-item-category="${cat}" data-item-recommended="${rec ? 'true' : 'false'}"><img src="assets/icons/${item.icon}.png" alt=""><span><strong>${item.name}</strong><small>${item.description}</small></span><b>◆ ${this.world.purchasePlan(item.id)!.cost}</b></button>`;
-        }
-      ).join(
-        ''
-      )}</div></section><section class="shop-inventory-panel" aria-label="Owned items"><h3>Owned items</h3><div class="shop-owned shop-items"></div><h3>Trinkets</h3><div class="shop-trinkets shop-items">${(Object.keys(TRINKETS) as TrinketKind[]).map((kind) => `<button class="shop-item" data-trinket="${kind}"><img src="assets/icons/${TRINKETS[kind].icon}.png" alt=""><span><strong>${TRINKETS[kind].name}</strong><small>${kind === 'ward' ? 'Place wards' : kind === 'farsight' ? 'Lv. 9+ 4k sight' : '8s sweep'}</small></span><b>Free</b></button>`).join('')}</div></section></div><p class="shop-message" role="status">Buy and sell at your fountain, or while dead.</p>`;
+      try {
+        shopSets = loadItemSets().filter(setApplies);
+      } catch (error) {
+        console.warn('Could not read saved item sets.', error);
+        shopSetsError = 'Saved item sets could not be read.';
+      }
+      content = `<div class="shop-balance"><span class="shop-wallet"><span class="shop-balance-label">Available gold </span><b>◆ ${Math.floor(this.world.player.gold)}</b></span><button type="button" class="menu-button shop-undo-button" data-action="undo-shop" ${this.world.player.itemState?.undoHistory.length && this.world.canShop() ? '' : 'disabled'}>↶ Undo</button></div>
+      <div class="shop-panels">
+        ${shopQuickbuyRail}
+        ${shopCatalogMarkup(role, shopSets.length > 0)}
+        ${shopRecipePanel}</div><div class="shop-foot">${shopQuickbuyNavigation}<p class="shop-message" role="status">${shopSetsError || 'Buy at base or while dead.'}</p></div>`;
     }
     if (which !== 'shop') this.actions.pause(true);
-    backdrop.innerHTML = `<section class="game-dialog ${which}${which === 'result' ? (this.world.winner === 'blue' ? ' victory' : ' defeat') : ''}" role="dialog" tabindex="-1" aria-modal="true" aria-labelledby="dialog-title"><button class="close-button" aria-label="Close menu">×</button><span class="dialog-kicker">SUMMONER’S RIFT</span><h2 id="dialog-title">${title}</h2><p class="dialog-subtitle">${subtitle}</p><div class="dialog-rule">◈</div>${content}</section>`;
+    backdrop.innerHTML = `<section class="game-dialog ${which}${which === 'result' ? (this.world.winner === 'blue' ? ' victory' : ' defeat') : ''}" role="dialog" tabindex="-1" aria-modal="true" aria-labelledby="dialog-title"><div class="dialog-dismiss"><button class="close-button" aria-label="Close menu">×</button></div><span class="dialog-kicker">SUMMONER’S RIFT</span><h2 id="dialog-title">${title}</h2><p class="dialog-subtitle">${subtitle}</p><div class="dialog-rule">◈</div>${content}</section>`;
     backdrop
       .querySelector('[data-action="start-practice"]')
       ?.classList.toggle('practice-unavailable', !canPractice());
@@ -1715,8 +1957,18 @@ export class Hud {
     if (which === 'result' || which === 'graphics')
       backdrop.querySelector<HTMLButtonElement>('.close-button')!.hidden = true;
     backdrop.querySelector('.close-button')!.addEventListener('click', () => this.closeModal());
+    backdrop.onmousedown = (event) => {
+      if (which === 'shop' && event.target === backdrop) event.preventDefault();
+    };
     backdrop.onkeydown = (event) => {
-      if (event.key === 'Escape' && event.target instanceof HTMLSelectElement) {
+      if (
+        event.key === 'Escape' &&
+        !event.isComposing &&
+        (event.target instanceof HTMLSelectElement ||
+          event.target instanceof HTMLTextAreaElement ||
+          (event.target instanceof HTMLInputElement &&
+            (which === 'item-sets' || event.target.type === 'search')))
+      ) {
         event.preventDefault();
         this.closeModal();
         return;
@@ -1724,8 +1976,13 @@ export class Hud {
       if (event.key !== 'Tab') return;
       const controls = Array.from(
         backdrop.querySelectorAll<HTMLElement>(
-          'button:not([disabled]):not([hidden]), select:not([disabled]):not([hidden])'
+          'button:not([disabled]), select:not([disabled]), textarea:not([disabled]), input[type="search"]:not([disabled]), .item-set-editor input:not([disabled]), .item-set-editor summary'
         )
+      ).filter(
+        (control) =>
+          control.tabIndex >= 0 &&
+          control.getClientRects().length > 0 &&
+          (!control.closest('details:not([open])') || control.matches('summary'))
       );
       const active = document.activeElement;
       const index = controls.findIndex((control) => control === active);
@@ -1916,18 +2173,12 @@ export class Hud {
         if (action === 'reference-audit') this.toggleModal('reference-audit');
         if (action === 'undo-shop') {
           const err = this.world.undoShop();
-          const msgEl = backdrop.querySelector<HTMLElement>('.shop-message');
-          if (msgEl) {
-            msgEl.textContent = err ?? 'Last shop transaction undone';
-            msgEl.classList.toggle('error', !!err);
-          }
-          const bal = backdrop.querySelector('.shop-balance b');
-          if (bal) bal.textContent = `◆ ${Math.floor(this.world.player.gold)}`;
-          this.updateShopOwnedItems();
-          this.updateShopPurchases();
+          showShopResult(err, 'Last shop transaction undone');
+          if (err === null) this.options.repaint?.();
         }
         if (action === 'offline') this.toggleModal('offline');
         if (action === 'files') this.toggleModal('files');
+        if (action === 'item-sets') this.toggleModal('item-sets');
         if (action === 'replay') this.toggleModal('replay');
         if (action === 'audio') this.toggleModal('audio');
         if (action === 'settings') this.toggleModal('settings');
@@ -2198,15 +2449,16 @@ export class Hud {
         const mode = CAMERA_LOCK_MODES.find((value) => value === cameraLockMode.value);
         if (mode) commitSettings({ ...this.currentSettings(), cameraLockMode: mode });
       });
-      for (const [key] of CAMERA_SPEED_CONTROLS) {
-        const slider = backdrop.querySelector<HTMLInputElement>(`[data-camera-speed="${key}"]`);
-        if (!slider) continue;
-        const readout = slider.nextElementSibling;
+      for (const [key] of [...CAMERA_SPEED_CONTROLS, ...INTERFACE_SCALE_CONTROLS]) {
+        const slider = backdrop.querySelector<HTMLInputElement>(
+          `[data-percentage-setting="${key}"]`
+        )!;
+        const readout = slider.nextElementSibling!;
         slider.addEventListener('focus', stopCapture);
         slider.addEventListener('input', () => {
           const value = `${slider.value}%`;
           slider.setAttribute('aria-valuetext', value);
-          if (readout) readout.textContent = value;
+          readout.textContent = value;
         });
         slider.addEventListener('change', () => {
           commitSettings({ ...this.currentSettings(), [key]: slider.valueAsNumber });
@@ -2278,6 +2530,16 @@ export class Hud {
         const cur = this.currentSettings();
         const updated = commitSettings({ ...cur, disableHudSpellClick: !cur.disableHudSpellClick });
         btn.setAttribute('aria-pressed', String(updated.disableHudSpellClick));
+      });
+      backdrop.querySelector<HTMLButtonElement>('[data-action="toggle-component-purchasing"]')?.addEventListener('click', (ev) => {
+        stopCapture();
+        const btn = ev.currentTarget as HTMLButtonElement;
+        const cur = this.currentSettings();
+        const updated = commitSettings({
+          ...cur,
+          enableItemComponentPurchasing: !cur.enableItemComponentPurchasing,
+        });
+        btn.setAttribute('aria-pressed', String(updated.enableItemComponentPurchasing));
       });
       backdrop.querySelector<HTMLButtonElement>('[data-action="toggle-spell-costs"]')?.addEventListener('click', (ev) => {
         stopCapture();
@@ -2554,28 +2816,6 @@ export class Hud {
         });
       });
     }
-    if (which === 'shop') {
-      backdrop.querySelectorAll<HTMLButtonElement>('[data-shop-category]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const cat = btn.dataset.shopCategory!;
-          backdrop
-            .querySelectorAll<HTMLButtonElement>('[data-shop-category]')
-            .forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.shopCategory === cat)));
-          backdrop.querySelectorAll<HTMLButtonElement>('[data-buy]').forEach((itemBtn) => {
-            const itemCat = itemBtn.dataset.itemCategory!;
-            const isRec = itemBtn.dataset.itemRecommended === 'true';
-            itemBtn.hidden =
-              cat === 'all'
-                ? false
-                : cat === 'recommended'
-                  ? !isRec
-                  : cat === 'starter'
-                    ? itemCat !== 'starter' && itemCat !== 'consumable'
-                    : itemCat !== cat;
-          });
-        });
-      });
-    }
     if (which === 'audio') {
       backdrop.querySelectorAll<HTMLButtonElement>('[data-mix-channel]').forEach((preset) => {
         preset.addEventListener('click', () => {
@@ -2713,59 +2953,218 @@ export class Hud {
       message.classList.toggle('error', !!result);
       backdrop.querySelector('.shop-balance b')!.textContent =
         `◆ ${Math.floor(this.world.player.gold)}`;
+      this.updateHudInventory();
       this.updateShopOwnedItems();
-      backdrop.querySelectorAll<HTMLButtonElement>('[data-buy]').forEach((button) => {
-        button.querySelector('b')!.textContent =
-          `◆ ${this.world.purchasePlan(button.dataset.buy!)!.cost}`;
-      });
+      this.updateShopPurchases();
     };
     this.updateShopOwnedItems();
     backdrop.querySelectorAll<HTMLButtonElement>('[data-trinket]').forEach((button) => {
       button.addEventListener('click', async () => {
         if (this.buyingItem) return;
+        const world = this.world;
         this.buyingItem = true;
         this.updateShopPurchases();
         backdrop.querySelector<HTMLElement>('.shop-message')!.textContent = 'Preparing trinket…';
         try {
           const result = await this.actions.swapTrinket(button.dataset.trinket as TrinketKind);
-          if (this.modal === 'shop' && button.isConnected)
-            showShopResult(result, 'Trinket equipped');
+          if (this.world === world) {
+            if (result === null) this.options.repaint?.();
+            if (this.modal === 'shop' && button.isConnected)
+              showShopResult(result, 'Trinket equipped');
+          }
         } finally {
           this.buyingItem = false;
           this.updateShopPurchases();
         }
       });
     });
-    backdrop.querySelector('.shop-owned')?.addEventListener('click', (event) => {
-      const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-sell]');
-      if (!button) return;
-      if (this.world.player.inventory[Number(button.dataset.sell)] !== button.dataset.item) {
-        showShopResult('Inventory changed. Select the item again.', '');
-        return;
-      }
-      showShopResult(this.world.sell(Number(button.dataset.sell)), 'Item sold');
-    });
-    backdrop.querySelectorAll<HTMLButtonElement>('[data-buy]').forEach((button) =>
-      button.addEventListener('click', async () => {
+    if (which === 'shop') {
+      this.refreshShopCatalog = mountShopCatalog(
+        backdrop,
+        this.currentSettings().shopCatalogTab,
+        (tab) => this.saveSettings({ ...this.currentSettings(), shopCatalogTab: tab }),
+        shopSets,
+        this.shopItemSetSelection,
+        (key) => {
+          this.shopItemSetSelection = key;
+          recipe.syncSelection();
+          this.updateShopPurchases();
+        }
+      );
+      const buy = async (id: string, button: HTMLButtonElement, firstComponent?: string) => {
         if (this.buyingItem) return;
+        const world = this.world;
         this.buyingItem = true;
         this.updateShopPurchases();
         backdrop.querySelector<HTMLElement>('.shop-message')!.textContent = 'Preparing purchase…';
+        let count = 0;
         try {
-          const result = await this.actions.buyItem(button.dataset.buy!);
-          if (this.modal === 'shop' && button.isConnected) showShopResult(result, 'Item purchased');
+          let next = firstComponent ?? id;
+          let result: string | null;
+          for (;;) {
+            result = await this.actions.buyItem(next);
+            if (result !== null || this.world !== world) break;
+            count++;
+            if (!firstComponent) {
+              if (this.queuedShopItem === id) this.queuedShopItem = null;
+              break;
+            }
+            if (this.modal !== 'shop' || !button.isConnected) break;
+            const action = recipeAction(world, shopItems.get(id)!, id);
+            if (action.kind !== 'components') break;
+            next = action.next.id;
+          }
+          if (this.world === world && this.modal === 'shop' && button.isConnected) {
+            const status = firstComponent
+              ? `${count} component${count === 1 ? '' : 's'} purchased`
+              : 'Item purchased';
+            showShopResult(result, status);
+          }
         } finally {
           this.buyingItem = false;
+          this.updateGold();
           this.updateShopPurchases();
+          if (count && this.world === world) this.options.repaint?.();
         }
-      })
-    );
+      };
+      const panels = backdrop.querySelector<HTMLElement>('.shop-panels')!;
+      const shopMessage = backdrop.querySelector<HTMLElement>('.shop-message')!;
+      mountShopPing(
+        panels,
+        `${shopPurchaseControls}, [data-recipe-id], [data-recipe-upgrade]`,
+        (button) => {
+          const item = shopItems.get(
+            button.dataset.recipeId ?? button.dataset.recipeUpgrade ?? shopPurchaseItemId(button)
+          )!;
+          shopMessage.classList.remove('error');
+          shopMessage.textContent = shopItemPingMessage(this.world, item);
+        }
+      );
+      const quick = mountShopQuickbuy(backdrop, this.currentSettings().shopQuickbuyPins, (group, pinned) => {
+        const settings = this.currentSettings();
+        this.saveSettings({
+          ...settings,
+          shopQuickbuyPins: { ...settings.shopQuickbuyPins, [group]: pinned },
+        });
+      });
+      const recipe = mountShopRecipe(
+        panels,
+        this.shopRecipeSelection,
+        {
+          world: () => this.world,
+          busy: () => this.buyingItem,
+          queued: () => this.queuedShopItem,
+          componentShortcuts: () => this.currentSettings().enableItemComponentPurchasing,
+          activate: (id, action, button) => {
+            if (action.kind === 'purchase') {
+              void buy(id, button);
+            } else if (action.kind === 'components') {
+              this.queuedShopItem = id;
+              void buy(id, button, action.next.id);
+            } else if (action.kind === 'queue' || action.kind === 'replace') {
+              this.queuedShopItem = id;
+              this.updateGold();
+              showShopResult(null, `${shopItems.get(id)!.name} queued`);
+            } else if (action.kind === 'unavailable') {
+              showShopResult(action.reason, '');
+            }
+          },
+          select: (selection) => {
+            this.shopRecipeSelection = selection;
+          },
+          syncQuickbuy: quick.syncCompact,
+        }
+      );
+      this.refreshShopRecipe = recipe.refresh;
+      const shopOwned = panels.querySelector<HTMLElement>('.shop-owned')!;
+      const sell = ({ slot, item }: NonNullable<Hud['shopSale']>) => {
+        if (this.buyingItem) {
+          showShopResult('Wait for the current purchase to finish.', '');
+          return;
+        }
+        if (this.world.player.inventory[slot] !== item) {
+          showShopResult('Inventory changed. Select the item again.', '');
+          return;
+        }
+        const result = this.world.sell(slot);
+        showShopResult(result, 'Item sold');
+        if (result === null) this.options.repaint?.();
+      };
+      const selectOwned = (selection: NonNullable<Hud['shopSale']>, source?: HTMLButtonElement) => {
+        if (this.world.player.inventory[selection.slot] !== selection.item) {
+          showShopResult('Inventory changed. Select the item again.', '');
+          return;
+        }
+        if (!source) {
+          this.updateShopOwnedItems();
+          quick.openInventory();
+          source = shopOwned.querySelector<HTMLButtonElement>(`[data-sell="${selection.slot}"]`)!;
+          source.focus({ preventScroll: true });
+        }
+        this.shopSale = selection;
+        recipe.inspect(selection.item, source);
+        this.updateShopSale();
+      };
+      this.shopHudItemAction = (selection, immediate) => {
+        if (immediate) sell(selection);
+        else selectOwned(selection);
+      };
+      for (const eventName of ['click', 'contextmenu'] as const) {
+        shopOwned.addEventListener(eventName, (event) => {
+          const button = (event.target as Element).closest<HTMLButtonElement>('[data-sell]');
+          if (!button) return;
+          const selection = { slot: Number(button.dataset.sell), item: button.dataset.item! };
+          if (eventName === 'contextmenu') {
+            event.preventDefault();
+            button.focus({ preventScroll: true });
+            sell(selection);
+          } else {
+            selectOwned(selection, button);
+          }
+        });
+      }
+      const confirmSale = panels.querySelector<HTMLButtonElement>('[data-confirm-sale]')!;
+      confirmSale.addEventListener('click', () => {
+        if (!this.shopSale) return;
+        const wasFocused = document.activeElement === confirmSale;
+        const { slot } = this.shopSale;
+        sell(this.shopSale);
+        if (!this.shopSale && wasFocused) {
+          const buttons = [...shopOwned.querySelectorAll<HTMLButtonElement>('[data-sell]')];
+          const next = buttons.find((button) => Number(button.dataset.sell) >= slot) ?? buttons.at(-1);
+          (next ?? shopInventoryControl(backdrop)).focus();
+        }
+      });
+      panels.closest<HTMLElement>('.game-dialog')!.addEventListener('keydown', (event) => {
+        if (
+          event.defaultPrevented || event.isComposing || event.repeat ||
+          event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+          event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement
+        ) return;
+        const key = normalizeBindingKey(event.key, event.code);
+        const settings = this.controlsSettings();
+        const slot = key === BONUS_ITEM_KEY
+          ? ITEM_HOTKEY_SLOTS.length
+          : ITEM_HOTKEY_SLOTS.findIndex((action) => settings.keybindings[action] === key);
+        const button = shopOwned.querySelector<HTMLButtonElement>(`[data-sell="${slot}"]`);
+        if (!button) return;
+        event.preventDefault();
+        selectOwned({ slot, item: button.dataset.item! });
+      });
+      this.updateShopPurchases();
+    }
+    if (which === 'item-sets')
+      mountItemSetManager(backdrop.querySelector<HTMLElement>('.game-dialog')!, setApplies);
     if (which === 'offline')
       this.offlineCleanup = mountOfflinePack(
         backdrop.querySelector<HTMLElement>('.offline-panel')!
       );
     const initialFocus =
-      (which === 'graphics' || which === 'offline'
+      (which === 'graphics' ||
+      which === 'offline' ||
+      which === 'new-match' ||
+      which === 'help' ||
+      which === 'shop'
         ? backdrop.querySelector<HTMLElement>('.game-dialog')
         : null) ??
       backdrop.querySelector<HTMLButtonElement>('.primary-button:not([hidden])') ??
@@ -2857,7 +3256,12 @@ export class Hud {
     this.keybindCleanup?.();
     this.keybindCleanup = null;
     this.capturingKeybind = false;
+    this.refreshShopRecipe = null;
+    this.refreshShopCatalog = null;
+    this.shopHudItemAction = null;
+    this.shopSale = null;
     this.modal = null;
+    this.updateHudInventory();
     this.importError = '';
     this.root.querySelector<HTMLElement>('#modal')!.hidden = true;
     this.actions.pause(false);
@@ -2878,13 +3282,13 @@ export class Hud {
     panel.hidden = !objective;
     if (!objective) return;
     const boss = objective.unitId === null ? undefined : w.unit(objective.unitId);
-    const readyTick = baronReadyTick(objective.lastClear?.tick ?? null);
+    const readyTick = baronCountdownTick(w);
     const message =
       w.tick < RIFT_BARON.firstReadyTick
-        ? `Baron Nashor in ${this.objectiveTimeLeft(readyTick)}`
+        ? `Baron Nashor in ${this.objectiveTimeLeft(RIFT_BARON.firstReadyTick)}`
         : boss && w.alive(boss) && w.vulnerable(boss) && w.visible(boss, w.hero.team)
           ? 'Baron Nashor in sight'
-          : objective.lastClear?.team === w.hero.team && w.tick < readyTick
+          : readyTick !== null
             ? `Baron Nashor respawns in ${this.objectiveTimeLeft(readyTick)}`
             : 'Scout the top river pit for Baron Nashor.';
     if (panel.textContent !== message) panel.textContent = message;
@@ -2898,6 +3302,8 @@ export class Hud {
       statuses.push(`First Scuttlers in ${this.objectiveTimeLeft(SCUTTLER_POLICY.firstReadyTick)}`);
     } else {
       const names = { dragon: 'Bottom river', baron: 'Top river' };
+      for (const { side, readyTick } of scuttlerCountdowns(w))
+        statuses.push(`${names[side]}: Scuttler in ${this.objectiveTimeLeft(readyTick)}`);
       for (const side of RIVER_SIDES) {
         const id = w.scuttlers.unitIds[side];
         const crab = id === null ? undefined : w.unit(id);
@@ -2956,19 +3362,19 @@ export class Hud {
       parts.push(`Scout bottom pit for ${DRAGON_ELEMENT_NAMES[elem]}`);
     }
     parts.push(`Drakes B:${obj.dragon.stacks.blue.length} R:${obj.dragon.stacks.red.length}`);
-    if (w.tick < EPIC_OBJECTIVE_TIMING.voidgrubDespawnTick && obj.voidgrubs.spawnsCompleted < 2) {
-      if (obj.voidgrubs.unitIds.length > 0) parts.push('Voidgrubs active');
-      else if (obj.voidgrubs.nextReadyTick !== null && w.tick < obj.voidgrubs.nextReadyTick)
-        parts.push(`Voidgrubs in ${this.objectiveTimeLeft(obj.voidgrubs.nextReadyTick)}`);
-    } else if (
-      w.tick < EPIC_OBJECTIVE_TIMING.heraldDespawnTick &&
-      obj.herald.clearedTick === null
-    ) {
-      if (w.tick < EPIC_OBJECTIVE_TIMING.heraldFirstReadyTick)
-        parts.push(
-          `Rift Herald in ${this.objectiveTimeLeft(EPIC_OBJECTIVE_TIMING.heraldFirstReadyTick)}`
-        );
-      else parts.push('Rift Herald in top pit');
+    const topPit = topPitCountdown(w);
+    if (topPit && topPit.objective !== 'Baron Nashor') {
+      parts.push(`${topPit.objective} in ${this.objectiveTimeLeft(topPit.readyTick)}`);
+    } else if (w.tick < EPIC_OBJECTIVE_TIMING.voidgrubDespawnTick) {
+      const visible = obj.voidgrubs.unitIds.some((id) => {
+        const grub = w.unit(id);
+        return grub && w.alive(grub) && w.visible(grub, w.hero.team);
+      });
+      if (visible) parts.push('Voidgrubs in sight');
+    } else if (obj.herald.unitId !== null) {
+      const herald = w.unit(obj.herald.unitId);
+      if (herald && w.alive(herald) && w.visible(herald, w.hero.team))
+        parts.push('Rift Herald in sight');
     }
     if (obj.voidgrubs.stacks.blue || obj.voidgrubs.stacks.red) {
       parts.push(`Grubs B:${obj.voidgrubs.stacks.blue} R:${obj.voidgrubs.stacks.red}`);
@@ -3136,6 +3542,46 @@ export class Hud {
     this.itemTooltip.refresh(focusedItem);
   }
 
+  private updateHudInventory(settings = this.controlsSettings()): void {
+    const { player, tick } = this.world;
+    const inShop = this.modal === 'shop';
+    const maxSlots = maxInventorySlotsForQuest(player.roleQuest);
+    this.root.querySelector('.inventory-panel')!.classList.toggle('seven-slots', maxSlots === 7);
+    const stacks = player.itemState?.slotStacks;
+    const cooldowns = player.itemState?.activeCooldowns;
+    const secondsLeft = (id: string) =>
+      Math.max(0, Math.ceil(((cooldowns?.[id] ?? 0) - tick) / TICK_RATE));
+    const contents = player.inventory.map((id, i) =>
+      id ? `${id}:${stacks?.[i] ?? 1}:${secondsLeft(id)}` : ''
+    );
+    const key = `${maxSlots}:${inShop}:${contents.join('|')}`;
+    if (this.lastInventory === key) return;
+    this.lastInventory = key;
+    const keys = [
+      ...ITEM_HOTKEY_SLOTS.map((slot) => formatKeybinding(settings.keybindings[slot])),
+      BONUS_ITEM_KEY,
+    ];
+    this.root.querySelector('#inventory')!.innerHTML = Array.from({ length: maxSlots }, (_, i) => {
+      const id = player.inventory[i];
+      const item = id ? shopItems.get(id)! : null;
+      const stack = item ? (stacks?.[i] ?? 1) : 1;
+      const cd = item ? secondsLeft(item.id) : 0;
+      const active = item ? getExpandedItem(item.id)?.active : undefined;
+      const hint = !item
+        ? ''
+        : inShop
+          ? companionItemKind(item.id)
+            ? ' · Click to inspect. Jungle companions cannot be sold.'
+            : ` · Click to inspect. Right-click to sell for ${item.sell} gold.`
+          : active?.targetedPoint
+            ? ` · ${pointCastInstruction(keys[i], pointCastMode(settings, ITEM_CAST_SLOTS[i]), 'a location on the battlefield')} · Drag to move`
+            : active
+              ? ` · Press ${keys[i]} to activate ${active.name} · Drag to move`
+              : ' · Drag to move';
+      const title = item ? `${item.name}${stack > 1 ? ` ×${stack}` : ''}${hint}` : 'Empty item slot';
+      return `<div class="item-slot${active && cd === 0 && !inShop ? ' active-ready' : ''}" data-inventory-slot="${i}"${item ? ` data-inventory-item="${item.id}"` : ''} draggable="${!!item && !inShop}" title="${title}">${item ? `<img draggable="false" src="assets/icons/${item.icon}.png" alt="${item.name}">` : ''}${stack > 1 ? `<b class="item-stack">×${stack}</b>` : ''}${cd > 0 ? `<time class="item-cooldown">${cd}</time>` : ''}<span>${keys[i]}</span></div>`;
+    }).join('');
+  }
   update(fps: number | null): void {
     const originalPassive = this.root.querySelector('#original-passive');
     if (originalPassive && this.world.player.original) {
@@ -3144,7 +3590,7 @@ export class Hud {
     }
     if (!this.replaying && this.world.winner && this.modal !== 'result') this.toggleModal('result');
     this.updateAllyCameras();
-    this.attackStatTooltip.refresh(this.modal === null);
+    this.attackStatTooltip.refresh();
     this.floating.hidden = !!this.world.winner;
     const w = this.world,
       p = w.player,
@@ -3337,6 +3783,7 @@ export class Hud {
     width('xp-fill', p.level >= maxHeroLevel ? 1 : p.xp / experienceToNextLevel(p.level));
     text('level', p.level);
     this.updateGold();
+    this.updateHudInventory(settings);
     const shopBalance = this.modal === 'shop' ? this.root.querySelector('.shop-balance b') : null;
     if (shopBalance) {
       this.updateShopPurchases();
@@ -3608,40 +4055,6 @@ export class Hud {
       (panel.querySelector('.target-health i') as HTMLElement).style.width =
         `${(target.hp / target.maxHp) * 100}%`;
     }
-    const maxSlots = maxInventorySlotsForQuest(p.roleQuest);
-    this.root.querySelector('.inventory-panel')?.classList.toggle('seven-slots', maxSlots === 7);
-    const activeCdSignature = p.inventory
-      .map((id, idx) => {
-        if (!id) return '';
-        const st = p.itemState?.slotStacks[idx] ?? 1;
-        const cdReady = p.itemState?.activeCooldowns[id] ?? 0;
-        const cdSec = cdReady > w.tick ? Math.ceil((cdReady - w.tick) / TICK_RATE) : 0;
-        return `${id}:${st}:${cdSec}`;
-      })
-      .join('|');
-    const invKey = `${maxSlots}::${p.inventory.join(',')}::${activeCdSignature}`;
-    if (this.lastInventory !== invKey) {
-      this.lastInventory = invKey;
-    const slotKeys = [...ITEM_HOTKEY_SLOTS.map((slot) => formatKeybinding(settings.keybindings[slot])), BONUS_ITEM_KEY];
-    this.root.querySelector('#inventory')!.innerHTML = Array.from(
-        { length: maxSlots },
-        (_, i) => {
-          const item = ITEMS.find((item) => item.id === p.inventory[i]);
-          const exp = item ? getExpandedItem(item.id) : undefined;
-          const stacks = item ? (p.itemState?.slotStacks[i] ?? 1) : 1;
-          const cdReady = item ? (p.itemState?.activeCooldowns[item.id] ?? 0) : 0;
-          const cdSec = cdReady > w.tick ? Math.ceil((cdReady - w.tick) / TICK_RATE) : 0;
-          const activeReady = !!exp?.active && cdSec === 0;
-          const activeHint = exp?.active?.targetedPoint
-            ? ` · ${pointCastInstruction(slotKeys[i], pointCastMode(settings, ITEM_CAST_SLOTS[i]), 'a location on the battlefield')}`
-            : exp?.active ? ` · Press ${slotKeys[i]} to activate ${exp.active.name}` : '';
-          const title = item
-            ? `${item.name}${stacks > 1 ? ` ×${stacks}` : ''}${activeHint} · Drag to move`
-            : 'Empty item slot';
-          return `<div class="item-slot${activeReady ? ' active-ready' : ''}" data-inventory-slot="${i}" draggable="${!!item}" title="${title}">${item ? `<img draggable="false" src="assets/icons/${item.icon}.png" alt="${item.name}">` : ''}${stacks > 1 ? `<b class="item-stack">×${stacks}</b>` : ''}${cdSec > 0 ? `<time class="item-cooldown">${cdSec}</time>` : ''}<span>${slotKeys[i]}</span></div>`;
-        }
-      ).join('');
-    }
     if (Math.floor(w.time) !== this.lastSecond) {
       this.lastSecond = Math.floor(w.time);
       text(
@@ -3708,25 +4121,74 @@ export class Hud {
     }
     this.drawMinimap();
   }
+  private minimapPortrait(champion: ChampionIdentity): HTMLImageElement {
+    let image = this.minimapPortraits.get(champion);
+    if (!image) {
+      image = new Image();
+      const { signal } = this.abort;
+      image.addEventListener('load', () => this.options.repaint?.(), { once: true, signal });
+      image.addEventListener(
+        'error',
+        () => console.warn(`Could not load the minimap portrait for ${champion}`),
+        { once: true, signal }
+      );
+      image.src = `assets/icons/${champion}.png`;
+      this.minimapPortraits.set(champion, image);
+    }
+    return image;
+  }
+  private drawMinimapChampion(
+    ctx: CanvasRenderingContext2D,
+    unit: Unit,
+    { x, y }: { x: number; y: number },
+    radius: number,
+    color: string
+  ): void {
+    const image = unit.champion && this.minimapPortrait(unit.champion);
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    if (image && image.complete && image.naturalWidth > 0) {
+      ctx.save();
+      ctx.clip();
+      ctx.drawImage(image, x - radius, y - radius, 2 * radius, 2 * radius);
+      ctx.restore();
+    } else {
+      ctx.fillStyle = color;
+      ctx.fill();
+    }
+    ctx.strokeStyle = '#102228';
+    ctx.lineWidth = 3.5;
+    ctx.stroke();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
   private drawMinimap(): void {
+    const n = MINIMAP_LOGICAL_SIZE;
+    const pixels = Math.max(
+      n,
+      Math.round(this.minimapDisplayWidth * Math.min(window.devicePixelRatio, 2))
+    );
+    if (this.mini.width !== pixels) this.mini.width = this.mini.height = pixels;
     const ctx = this.mini.getContext('2d')!,
-      n = this.mini.width,
       w = this.world,
       settings = this.currentSettings(),
       palette = MINIMAP_PALETTES[settings.colorVision] ?? MINIMAP_PALETTES.default;
-    ctx.drawImage(this.view.mapTexture.image as HTMLCanvasElement, 0, 0, n, n);
+    ctx.clearRect(0, 0, pixels, pixels);
+    ctx.drawImage(this.view.mapTexture.image as HTMLCanvasElement, 0, 0, pixels, pixels);
     ctx.fillStyle = 'rgba(4,16,18,.38)';
-    ctx.fillRect(0, 0, n, n);
-    ctx.drawImage(this.view.fogCanvas, 0, 0, n, n);
+    ctx.fillRect(0, 0, pixels, pixels);
+    ctx.drawImage(this.view.fogCanvas, 0, 0, pixels, pixels);
+    ctx.save();
+    ctx.scale(pixels / n, pixels / n);
     const xy = (p: { x: number; y: number }) => ({
-      x: (p.x / (this.world.battlefield.half * 2) + 0.5) * n,
-      y: (p.y / (this.world.battlefield.half * 2) + 0.5) * n,
+      x: (p.x / (w.battlefield.half * 2) + 0.5) * n,
+      y: (p.y / (w.battlefield.half * 2) + 0.5) * n,
     });
-    if (settings.showNeutralCamps)
-      drawMinimapCampMarkers(
-        ctx, minimapCampMarkers(w), xy, settings.enableAllCampTimers || this.scoreboardOpen,
-        palette.neutral, palette.player
-      );
+    const camps = settings.showNeutralCamps ? minimapCampMarkers(w) : [];
+    const textTimers = settings.enableAllCampTimers || this.scoreboardOpen;
+    if (camps.length)
+      drawMinimapCampMarkers(ctx, camps, xy, textTimers, palette.neutral, palette.player);
     for (const shrine of w.scuttlers?.shrines ?? []) {
       const point = shrinePoint(shrine.river, w.battlefield);
       if (shrine.endTick <= w.tick || !w.pointVisible(point)) continue;
@@ -3750,10 +4212,15 @@ export class Hud {
         ctx.stroke();
       }
     }
+    const champions: Unit[] = [];
     for (const u of w.units) {
       const knownDestroyed = w.knownStructureDestroyed(u);
       if (knownDestroyed === true || (knownDestroyed === null && (!w.alive(u) || !w.visible(u))))
         continue;
+      if (u.kind === 'champion') {
+        champions.push(u);
+        continue;
+      }
       const isEpicMonster =
         u.kind === 'monster' &&
         (u.monster.species === 'baron' ||
@@ -3762,28 +4229,12 @@ export class Hud {
           u.monster.species === 'riftherald' ||
           u.monster.species === 'voidgrub');
       const p = xy(u),
-        r =
-          u.kind === 'champion'
-            ? 5
-            : isStructureKind(u.kind)
-              ? 4
-              : isEpicMonster
-                ? 4
-                : u.kind === 'ward'
-                  ? 3
-                  : 1.5;
-      ctx.fillStyle =
-        u.id === w.player.id
-          ? palette.player
-          : isEpicMonster
-            ? u.monster!.species.startsWith('dragon-') || u.monster!.species === 'elder-dragon'
-              ? palette.dragon
-              : palette.baron
-            : u.team === 'neutral'
-              ? palette.neutral
-              : u.team === 'blue'
-                ? palette.blue
-                : palette.red;
+        r = isStructureKind(u.kind) || isEpicMonster ? 4 : u.kind === 'ward' ? 3 : 1.5;
+      ctx.fillStyle = isEpicMonster
+        ? u.monster.species.startsWith('dragon-') || u.monster.species === 'elder-dragon'
+          ? palette.dragon
+          : palette.baron
+        : palette[u.team];
       ctx.strokeStyle = '#102228';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
@@ -3826,6 +4277,31 @@ export class Hud {
     }
     ctx.closePath();
     ctx.stroke();
-    if (settings.showNeutralCamps) drawMinimapDragonTimer(ctx, w, xy, palette.player);
+    for (const champion of champions) {
+      if (champion.id !== w.player.id)
+        this.drawMinimapChampion(ctx, champion, xy(champion), 6, palette[champion.team]);
+    }
+    const player = champions.find((champion) => champion.id === w.player.id);
+    if (player) this.drawMinimapChampion(ctx, player, xy(player), 7, palette.player);
+    if (settings.showNeutralCamps) {
+      if (textTimers && camps.length) drawMinimapCampCountdowns(ctx, camps, xy, palette.player);
+      drawMinimapObjectiveCountdown(
+        ctx,
+        w.tick,
+        dragonCountdownTick(w),
+        xy(DRAGON_PIT_POINT),
+        palette.player
+      );
+      const topPit = topPitCountdown(w);
+      if (topPit)
+        drawMinimapObjectiveCountdown(
+          ctx,
+          w.tick,
+          topPit.readyTick,
+          xy(topPit.point),
+          palette.player
+        );
+    }
+    ctx.restore();
   }
 }

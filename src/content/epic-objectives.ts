@@ -45,17 +45,19 @@ export const EPIC_OBJECTIVE_TIMING = {
   elderExecuteThreshold: 0.2,
   elderBurnTotalTrueDamage: 150,
   elderBurnDurationTicks: 3 * TICK_RATE,
-  voidgrubFirstReadyTick: 6 * 60 * TICK_RATE,
-  voidgrubRespawnTicks: 4 * 60 * TICK_RATE,
-  voidgrubLastRespawnStartTick: Math.round(13.75 * 60 * TICK_RATE),
+  voidgrubFirstReadyTick: 8 * 60 * TICK_RATE,
   voidgrubDespawnTick: 885 * TICK_RATE, // 14:45 from NeutralCampGeComponentDef StopSpawnTimeSecs
   heraldFirstReadyTick: 15 * 60 * TICK_RATE,
   heraldDespawnTick: 1185 * TICK_RATE, // 19:45 from NeutralCampGeComponentDef StopSpawnTimeSecs
+  topPitEmergenceTicks: 72,
+  pitDespawnCombatGraceTicks: 10 * TICK_RATE,
   heraldChargeDurationTicks: 180 * TICK_RATE,
   heraldTurretBaseTrueDamage: 1200,
   heraldTurretMaxHpTrueFraction: 0.15,
-  voidTouchStructureTrueDpsPerStack: 4,
+  voidTouchMeleeDamagePerTick: [4, 12, 16],
+  voidTouchTickInterval: TICK_RATE / 2,
   voidTouchDurationTicks: 4 * TICK_RATE,
+  voidmiteCooldownTicks: 15 * TICK_RATE,
 } as const;
 
 export const DRAGON_SLAYER_BUFFS = {

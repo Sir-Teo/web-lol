@@ -36,7 +36,8 @@ test('dragging swaps occupied inventory slots and moves an item into an empty sl
     speed: 350,
   });
   await page.keyboard.press('p');
+  await page.getByRole('button', { name: 'Inventory', exact: true }).press('Enter');
   await expect(page.locator('[data-sell="5"]')).toHaveAccessibleName(
-    'Sell Long Sword, slot 6, for 245 gold'
+    'Long Sword, slot 6'
   );
 });

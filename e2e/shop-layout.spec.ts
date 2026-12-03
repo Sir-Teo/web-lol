@@ -5,7 +5,7 @@ for (const viewport of [
   { width: 1366, height: 768 },
   { width: 600, height: 700 },
 ]) {
-  test(`shop keeps controls visible while browsing at ${viewport.width}`, async ({ page }) => {
+  test(`shop keeps controls visible while browsing at ${viewport.width}`, async ({ page }, info) => {
     await page.setViewportSize(viewport);
     await page.goto('/?scene=fixture');
     await page.waitForFunction(() => (window as any).__GAME__?.ready);
@@ -20,8 +20,10 @@ for (const viewport of [
     const close = page.getByRole('button', { name: 'Close menu' });
     const originalClose = await close.boundingBox();
     await page.locator('[data-buy="vest"]').scrollIntoViewIfNeeded();
+    const inventory = page.getByRole('button', { name: 'Inventory', exact: true });
+    if (await inventory.isVisible()) await inventory.click();
     await page.locator('[data-sell="5"]').scrollIntoViewIfNeeded();
-    for (const selector of ['.close-button', '.shop-balance', '.shop-message', '.shop-panels h3']) {
+    for (const selector of ['.close-button', '.shop-balance', '.shop-message', '.shop-quick h3:visible', '.shop-details h3:visible']) {
       for (const locator of await page.locator(selector).all()) {
         await expect(locator).toBeInViewport({ ratio: 1 });
       }
@@ -31,9 +33,9 @@ for (const viewport of [
     expect(
       await page.locator('.game-dialog').evaluate((el) => el.scrollWidth <= el.clientWidth)
     ).toBe(true);
-    await page.locator('[data-sell="5"]').click();
+    await page.locator('[data-sell="5"]').click({ button: 'right' });
     await expect(page.locator('[data-sell]')).toHaveCount(5);
-    await page.screenshot({ path: `artifacts/shop-layout-${viewport.width}.png` });
+    await page.screenshot({ path: info.outputPath(`shop-layout-${viewport.width}.png`) });
     await close.click();
     await expect(page.getByRole('dialog')).toHaveCount(0);
   });

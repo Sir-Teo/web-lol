@@ -18,6 +18,10 @@ export const TEXT_SCALE_OPTIONS = [0.9, 1, 1.1, 1.25] as const;
 export const TEXT_SCALES = TEXT_SCALE_OPTIONS;
 export type TextScale = (typeof TEXT_SCALE_OPTIONS)[number];
 
+export const INTERFACE_SCALE_PERCENT = { min: 75, max: 125, step: 5 } as const;
+export type ShopQuickbuyPanel = 'consumables' | 'boots' | 'inventory';
+export type ShopCatalogTab = 'recommended' | 'all' | 'sets';
+
 export const CAST_MODES: readonly CastMode[] = ['quick-indicator', 'quick', 'normal'];
 export const ABILITY_COOLDOWN_DISPLAYS = ['none', 'seconds', 'minutes-seconds', 'minutes'] as const;
 export type AbilityCooldownDisplay = (typeof ABILITY_COOLDOWN_DISPLAYS)[number];
@@ -130,6 +134,7 @@ export interface PlayerSettings {
   moveCameraOnRevive: boolean;
   zoomCameraOnWheel: boolean;
   disableHudSpellClick: boolean;
+  enableItemComponentPurchasing: boolean;
   showSpellCosts: boolean;
   lineMissileDisplay: boolean;
   showSpellRecommendation: boolean;
@@ -146,6 +151,10 @@ export interface PlayerSettings {
   selfCastModifier: boolean;
   keybindings: Keybindings;
   hudScale: HudScale;
+  minimapScale: number;
+  shopScale: number;
+  shopQuickbuyPins: Record<ShopQuickbuyPanel, boolean>;
+  shopCatalogTab: ShopCatalogTab;
   textScale: TextScale;
   colorVision: ColorVisionMode;
   reducedMotion: boolean;
@@ -294,6 +303,7 @@ export function defaultPlayerSettings(
     moveCameraOnRevive: false,
     zoomCameraOnWheel: true,
     disableHudSpellClick: false,
+    enableItemComponentPurchasing: true,
     showSpellCosts: true,
     lineMissileDisplay: true,
     showSpellRecommendation: true,
@@ -310,6 +320,10 @@ export function defaultPlayerSettings(
     selfCastModifier: true,
     keybindings: { ...DEFAULT_KEYBINDINGS },
     hudScale: 1,
+    minimapScale: 100,
+    shopScale: 100,
+    shopQuickbuyPins: { consumables: false, boots: false, inventory: false },
+    shopCatalogTab: 'all',
     textScale: 1,
     colorVision: 'default',
     reducedMotion,
@@ -537,6 +551,13 @@ function sanitizeCameraSpeed(value: unknown, fallback: number): number {
     : fallback;
 }
 
+function sanitizeInterfaceScale(value: unknown, fallback: number): number {
+  const { min, max, step } = INTERFACE_SCALE_PERCENT;
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(min, Math.min(max, Math.round(value / step) * step))
+    : fallback;
+}
+
 export function sanitizePlayerSettings(
   raw: unknown,
   fallbackReducedMotion = prefersReducedMotionSystem()
@@ -549,6 +570,12 @@ export function sanitizePlayerSettings(
     championControls: sanitizeChampionControls(obj.championControls),
   };
   const legacyCastKeys = obj.dedicatedCastKeys === undefined;
+  const hudScale = HUD_SCALE_OPTIONS.find((scale) => scale === obj.hudScale) ?? defaults.hudScale;
+  const rawPins = obj.shopQuickbuyPins;
+  const pins =
+    rawPins && typeof rawPins === 'object'
+      ? (rawPins as Partial<Record<ShopQuickbuyPanel, unknown>>)
+      : {};
   return {
     ...primary,
     castMode: CAST_MODES.find((mode) => mode === obj.castMode) ?? defaults.castMode,
@@ -591,6 +618,7 @@ export function sanitizePlayerSettings(
     zoomCameraOnWheel:
       typeof obj.zoomCameraOnWheel === 'boolean' ? obj.zoomCameraOnWheel : defaults.zoomCameraOnWheel,
     disableHudSpellClick: obj.disableHudSpellClick === true,
+    enableItemComponentPurchasing: obj.enableItemComponentPurchasing !== false,
     showSpellCosts: typeof obj.showSpellCosts === 'boolean' ? obj.showSpellCosts : defaults.showSpellCosts,
     lineMissileDisplay:
       typeof obj.lineMissileDisplay === 'boolean'
@@ -631,9 +659,21 @@ export function sanitizePlayerSettings(
       : defaults.targetChampionsOnlyMode,
     selfCastModifier:
       typeof obj.selfCastModifier === 'boolean' ? obj.selfCastModifier : defaults.selfCastModifier,
-    hudScale: HUD_SCALE_OPTIONS.includes(obj.hudScale as HudScale)
-      ? (obj.hudScale as HudScale)
-      : defaults.hudScale,
+    hudScale,
+    minimapScale:
+      obj.minimapScale === undefined
+        ? Math.round(hudScale * 100)
+        : sanitizeInterfaceScale(obj.minimapScale, defaults.minimapScale),
+    shopScale: sanitizeInterfaceScale(obj.shopScale, defaults.shopScale),
+    shopQuickbuyPins: {
+      consumables: pins.consumables === true,
+      boots: pins.boots === true,
+      inventory: pins.inventory === true,
+    },
+    shopCatalogTab:
+      obj.shopCatalogTab === 'recommended' || obj.shopCatalogTab === 'sets'
+        ? obj.shopCatalogTab
+        : defaults.shopCatalogTab,
     textScale: TEXT_SCALE_OPTIONS.includes(obj.textScale as TextScale)
       ? (obj.textScale as TextScale)
       : defaults.textScale,

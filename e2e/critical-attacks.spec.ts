@@ -68,16 +68,18 @@ test('Cloak of Agility is purchasable and sellable with its source icon', async 
     g.world.player.gold = 600;
   });
   await page.keyboard.press('p');
-  await page.locator('[data-buy="agility"]').click();
+  await page.locator('[data-buy="agility"]').click({ button: 'right' });
   expect(await page.evaluate(() => (window as any).__GAME__.world.criticalChance())).toBe(0.15);
   const icon = page.locator('#inventory img[src$="1018.png"]');
   await expect(icon).toHaveCount(1);
   expect(
     await icon.evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth === 64)
   ).toBe(true);
+  await page.getByRole('button', { name: 'Inventory', exact: true }).click();
   await page
-    .getByRole('button', { name: 'Sell Cloak of Agility, slot 1, for 420 gold', exact: true })
-    .click();
+    .getByRole('button', { name: 'Cloak of Agility, slot 1', exact: true })
+    .click({ button: 'right' });
   expect(await page.evaluate(() => (window as any).__GAME__.world.criticalChance())).toBe(0);
   await expect(page.locator('.shop-balance b')).toHaveText('◆ 420');
+  await expect(icon).toHaveCount(0);
 });

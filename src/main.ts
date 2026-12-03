@@ -614,7 +614,7 @@ async function boot(): Promise<void> {
         requestFrame();
       },
     },
-    { soundEnabled, rosterPlaytest }
+    { soundEnabled, rosterPlaytest, repaint: () => requestFrame() }
   );
   checkpoints = new RecoveryCheckpoints(
     world.tick,

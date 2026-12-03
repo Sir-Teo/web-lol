@@ -19,14 +19,14 @@ test('Sapphire Crystal shop purchase and sale update the visible mana pool', asy
   await expect
     .poll(() => crystal.locator('img').evaluate((img: HTMLImageElement) => img.naturalWidth))
     .toBeGreaterThan(0);
-  await crystal.click();
+  await crystal.click({ button: 'right' });
   await expect(page.locator('#mana-text')).toHaveText(`340 / ${base + 300}`);
   await expect(page.locator('.shop-balance b')).toHaveText('◆ 0');
   await page.screenshot({ path: 'artifacts/mana-shop.png' });
   await page
-    .getByRole('button', { name: 'Sell Sapphire Crystal, slot 1, for 210 gold', exact: true })
-    .click();
+    .getByRole('button', { name: 'Sapphire Crystal, slot 1', exact: true })
+    .click({ button: 'right' });
   await expect(page.locator('#mana-text')).toHaveText(`40 / ${base}`);
   await expect(page.locator('.shop-balance b')).toHaveText('◆ 210');
-  await expect(page.locator('.shop-owned')).toHaveText('No items owned.');
+  await expect(page.locator('.shop-owned [data-sell]')).toHaveCount(0);
 });

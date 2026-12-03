@@ -1,4 +1,5 @@
 import { ITEMS } from '../content/rules';
+import { positionTooltip } from './position-tooltip';
 
 /** Inspect only the displayed item, never the live enemy inventory behind it. */
 export class ScoreboardItemTooltip {
@@ -112,10 +113,7 @@ export class ScoreboardItemTooltip {
     this.tip.querySelector('p')!.textContent = item.description;
     this.tip.hidden = false;
     owner.setAttribute('aria-describedby', this.tip.id);
-    const box = owner.getBoundingClientRect(),
-      margin = 12;
-    this.tip.style.left = `${Math.max(margin, Math.min(box.left, innerWidth - this.tip.offsetWidth - margin))}px`;
-    this.tip.style.top = `${Math.max(margin, Math.min(box.top - this.tip.offsetHeight - 10, innerHeight - this.tip.offsetHeight - margin))}px`;
+    positionTooltip(this.tip, owner, 10);
     if (this.focused && this.focused !== previousFocus) this.focused.focus({ preventScroll: true });
   }
 }
