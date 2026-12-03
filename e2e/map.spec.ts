@@ -2,6 +2,25 @@ import { expect, test } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { Color, type BufferGeometry, type Group, type Mesh } from 'three';
 
+test('map shows recovery instructions instead of waiting indefinitely without WebGL 2', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 450 });
+  await page.addInitScript(() => {
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = new Proxy(getContext, {
+      apply: (original, canvas, args) =>
+        args[0] === 'webgl2' ? null : Reflect.apply(original, canvas, args),
+    });
+  });
+  await page.goto('/map.html');
+  await expect(page.getByRole('status')).toContainText('Enable WebGL 2 and hardware acceleration');
+  await expect(page.getByRole('status')).toBeInViewport({ ratio: 1 });
+  await expect(page.getByRole('button', { name: 'Overview', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Navigation', exact: true })).toBeDisabled();
+  await expect(page.getByRole('link', { name: 'Practice game' })).toBeInViewport({ ratio: 1 });
+});
+
 test('a settled map redraws after input without continuously submitting terrain', async ({
   page,
 }) => {
@@ -70,14 +89,28 @@ test('full map loads original compressed mips, preserves alpha, and overlays nav
       body: await readFile('public/assets/maps/textures/grasstint_srx.dds.gz'),
     })
   );
-  await page.route('**/rift-geometry.bin.gz', async (route) =>
-    route.fulfill({
+  let releaseGeometry!: () => void;
+  const geometryGate = new Promise<void>((resolve) => (releaseGeometry = resolve));
+  await page.route('**/rift-geometry.bin.gz', async (route) => {
+    await geometryGate;
+    await route.fulfill({
       status: 200,
       contentType: 'application/octet-stream',
       body: await readFile('public/assets/maps/rift-geometry.bin.gz'),
-    })
-  );
-  await page.goto('/map.html');
+    });
+  });
+  try {
+    await page.goto('/map.html');
+    await expect
+      .poll(() =>
+        ['json', 'bin'].every((extension) =>
+          requests.some((url) => url.endsWith(`/rift-nav.${extension}`))
+        )
+      )
+      .toBe(true);
+  } finally {
+    releaseGeometry();
+  }
   await page.waitForFunction(() => (window as any).__MAP__?.ready);
   const state = await page.evaluate(() => {
     const map = (window as any).__MAP__;

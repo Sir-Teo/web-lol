@@ -21,6 +21,50 @@ async function noHorizontalScroll(locator: Locator) {
   expect(await locator.evaluate((element) => element.scrollWidth - element.clientWidth)).toBe(0);
 }
 
+test('the compact match header and scoreboard keep long scores and names legible', async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 320, height: 450 });
+  await page.addInitScript(
+    (key) =>
+      localStorage.setItem(key, JSON.stringify({ textScale: 1.25, mirrorScoreboardLayout: true })),
+    PLAYER_SETTINGS_STORAGE_KEY
+  );
+  await page.goto('/?scene=fixture');
+  await ready(page);
+  await page.evaluate(() => {
+    const { world, hud } = (window as GameFixture).__GAME__;
+    world.hero.name = 'Oona Vale';
+    Object.assign(world.player, { kills: 12, deaths: 15, assists: 23, cs: 324 });
+    hud.update(60);
+  });
+
+  const pause = page.getByRole('button', { name: 'Pause game' });
+  const header = await box(page.locator('.match-top'));
+  expect(header.x).toBeGreaterThanOrEqual(0);
+  expect(header.x + header.width).toBeLessThanOrEqual(320);
+  await expect(page.locator('.personal-score')).toHaveText('12 / 15 / 23');
+  await expect(pause).toBeInViewport({ ratio: 1 });
+  await pause.click();
+  await expect(page.getByRole('dialog', { name: 'Game paused' })).toBeVisible();
+  await page.getByRole('button', { name: 'Return to the Rift' }).click();
+
+  await page.locator('#battlefield').focus();
+  await page.keyboard.down('Tab');
+  const playerRow = page
+    .getByRole('region', { name: 'Blue team' })
+    .locator('.scoreboard-row')
+    .first();
+  const name = playerRow.locator('strong');
+  await expect(name).toContainText('Oona Vale');
+  await noHorizontalScroll(name);
+  await noHorizontalScroll(playerRow);
+  await expect(playerRow.locator('.scoreboard-kda')).toHaveText('12 / 15 / 23');
+  await expect(playerRow.locator('.scoreboard-cs')).toHaveText('324 CS');
+  await page.screenshot({ path: info.outputPath('scoreboard-320px.png') });
+  await page.keyboard.up('Tab');
+});
+
 test('enlarged champion controls, mirrored minimap, and replay transport stay separated', async ({
   page,
 }) => {
@@ -72,17 +116,27 @@ test('enlarged champion controls, mirrored minimap, and replay transport stay se
   await page.getByRole('button', { name: 'Replay', exact: true }).click();
   await page.getByRole('button', { name: 'Watch current replay' }).click();
   const replay = page.getByRole('region', { name: 'Match replay controls' });
+  await expect(replay).toBeVisible();
+  const pauseReplay = replay.getByRole('button', { name: 'Pause replay' });
+  if (await pauseReplay.isVisible()) await pauseReplay.click();
+  await expect(replay.getByRole('button', { name: 'Play replay' })).toBeVisible();
   for (const width of [360, 1024, 1280, 1440]) {
     await page.setViewportSize({ width, height: 600 });
     await expect
-      .poll(async () => {
-        const [bar, score] = await Promise.all([box(replay), box(page.locator('.match-corner'))]);
-        return (
-          bar.x >= 0 &&
-          bar.x + bar.width <= width &&
-          (bar.x + bar.width <= score.x || bar.y >= score.y + score.height)
-        );
-      })
+      .poll(
+        () =>
+          replay.evaluate((transport, expectedWidth) => {
+            const bar = transport.getBoundingClientRect();
+            const score = document.querySelector('.match-corner')!.getBoundingClientRect();
+            return (
+              innerWidth === expectedWidth &&
+              bar.left >= 0 &&
+              bar.right <= expectedWidth &&
+              (bar.right <= score.left || bar.top >= score.bottom)
+            );
+          }, width),
+        { message: `Replay transport clears the match header at ${width}px` }
+      )
       .toBe(true);
   }
   await page.getByRole('button', { name: 'Exit replay' }).click();

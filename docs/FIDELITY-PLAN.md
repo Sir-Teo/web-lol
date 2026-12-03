@@ -43,6 +43,29 @@ Fit camera and scale before compensating through model resizing or texture edits
 
 Use separate comparisons for terrain, units, effects, and UI, then a full composited review. Assess temporal continuity with clips. Exact pixel identity across different renderers and graphics settings remains unproven; pursue documented discrepancies rather than claiming it from recognizable assets.
 
+The [registered still workflow](REFERENCE-VALIDATION.md#compare-registered-stills-locally)
+checks dimensions, capture setup, and file hashes before comparing pixels or
+landmarks. Start with the two bases, mid lane, and river; use the landmark
+offsets to diagnose projection before using pixel differences to tune color
+or UI. Local browser baselines and synthetic fixtures remain separate from
+authorized native stills.
+
+Local presentation checks and native comparison are separate gates. The
+[browser capture matrix](REFERENCE-VALIDATION.md#capture-and-compare-the-browser-matrix)
+records desktop and compact stills from both routes and produces an exact
+local diff for each registered scenario. The
+[viewport suite](../e2e/viewport-layout.spec.ts) covers the game's HUD,
+scoreboard, menus, replay, and map framing, including a 320 CSS-pixel-wide match
+display with enlarged text. The [shop checks](../e2e/shop-layout.spec.ts) cover
+compact and desktop browsing and inventory actions. The
+[map checks](../e2e/map.spec.ts) cover the ready and WebGL-unavailable states
+and check that navigation assets request in parallel with terrain, without
+changing the rendered overlay.
+These guard the browser implementation, not equivalence to the native client.
+The frozen [capture packets](reference/milestone7-capture-packets.json) still
+need registered, authorized Patch 26.18 captures before any native visual
+comparison can pass.
+
 ## Gameplay implementation contract
 
 Define every champion through an executable behavior matrix. Required dimensions include ranks, levels, attack speeds, resources, cast modes, cancellation, target loss, collision boundaries, shields/resistances, crowd control, and relevant item/rune interactions. Full passive and four abilities, animations, effects, audio, and bot support are the unit of roster completion.

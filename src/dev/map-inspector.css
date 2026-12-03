@@ -69,12 +69,16 @@ a {
   text-decoration: none;
   cursor: pointer;
 }
-button:hover,
+button:not(:disabled):hover,
 a:hover,
-button[aria-pressed='true'] {
+button[aria-pressed='true']:not(:disabled) {
   color: #fff2cc;
   border-color: #c6a867;
   background: #283c42;
+}
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 button:focus-visible,
 a:focus-visible {

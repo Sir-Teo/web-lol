@@ -4,6 +4,7 @@ for (const viewport of [
   { width: 1440, height: 900 },
   { width: 1366, height: 768 },
   { width: 600, height: 700 },
+  { width: 320, height: 450 },
 ]) {
   test(`shop keeps controls visible while browsing at ${viewport.width}`, async ({ page }, info) => {
     await page.setViewportSize(viewport);
@@ -19,6 +20,18 @@ for (const viewport of [
     await page.keyboard.press('p');
     const close = page.getByRole('button', { name: 'Close menu' });
     const originalClose = await close.boundingBox();
+    if (viewport.height <= 480) {
+      const [title, undo] = await Promise.all([
+        page.getByRole('heading', { name: 'Item shop' }).boundingBox(),
+        page.getByRole('button', { name: 'Undo' }).boundingBox(),
+      ]);
+      if (!title || !undo || !originalClose)
+        throw new Error('Expected the shop header to be visible');
+      expect(title.y).toBeLessThan(undo.y + undo.height / 2);
+      expect(originalClose.y).toBeLessThan(undo.y + undo.height / 2);
+      expect(title.x + title.width).toBeLessThan(undo.x);
+      expect(undo.x + undo.width).toBeLessThanOrEqual(originalClose.x);
+    }
     await page.locator('[data-buy="vest"]').scrollIntoViewIfNeeded();
     const inventory = page.getByRole('button', { name: 'Inventory', exact: true });
     if (await inventory.isVisible()) await inventory.click();

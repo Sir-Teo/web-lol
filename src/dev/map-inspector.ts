@@ -35,7 +35,15 @@ const footer = host.querySelector('footer')!;
 const navigationButton = host.querySelector<HTMLButtonElement>('#grid')!;
 const navigationLegend = host.querySelector<HTMLUListElement>('#nav-legend')!;
 const viewButtons = [...host.querySelectorAll<HTMLButtonElement>('[data-view]')];
-const renderer = new THREE.WebGLRenderer({ antialias: true });
+for (const button of viewButtons) button.disabled = true;
+let renderer: THREE.WebGLRenderer;
+try {
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+} catch (error) {
+  status.textContent =
+    'Unable to open the map. Enable WebGL 2 and hardware acceleration, then reload.';
+  throw error;
+}
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -233,15 +241,21 @@ interface NavigationMetadata {
   sections: { flags: [number, number]; heights: [number, number] };
 }
 
-async function navigationOverlay() {
+async function loadNavigationData() {
   const [metadataResponse, bytesResponse] = await Promise.all([
     fetch('assets/maps/rift-nav.json'),
     fetch('assets/maps/rift-nav.bin'),
   ]);
   if (!metadataResponse.ok || !bytesResponse.ok)
     throw new Error('Navigation assets could not be loaded');
-  const metadata = (await metadataResponse.json()) as NavigationMetadata;
-  const data = new DataView(await bytesResponse.arrayBuffer());
+  const [metadata, bytes] = await Promise.all([
+    metadataResponse.json() as Promise<NavigationMetadata>,
+    bytesResponse.arrayBuffer(),
+  ]);
+  return { metadata, data: new DataView(bytes) };
+}
+
+function navigationOverlay(metadata: NavigationMetadata, data: DataView): THREE.Mesh {
   const positions: number[] = [],
     colors: number[] = [];
   const swatches = new Map(
@@ -318,7 +332,7 @@ async function navigationOverlay() {
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  const overlay = new THREE.Mesh(
+  return new THREE.Mesh(
     geometry,
     new THREE.MeshBasicMaterial({
       vertexColors: true,
@@ -328,7 +342,6 @@ async function navigationOverlay() {
       depthWrite: false,
     })
   );
-  return { overlay, metadata };
 }
 
 let ready = false;
@@ -339,14 +352,14 @@ let prefetchPending = false;
 controls.addEventListener('change', invalidate);
 renderer.domElement.addEventListener('webglcontextrestored', invalidate);
 async function load(): Promise<void> {
-  const terrain = await loadRift(
-    renderer,
-    new URLSearchParams(location.search).get('textures') === 'webp'
-  );
+  const [terrain, { metadata, data }] = await Promise.all([
+    loadRift(renderer, new URLSearchParams(location.search).get('textures') === 'webp'),
+    loadNavigationData(),
+  ]);
   map.add(terrain);
   textureResidency = terrain.userData.textureResidency;
   texturePrefetch = terrain.userData.texturePrefetch;
-  const { overlay, metadata } = await navigationOverlay();
+  const overlay = navigationOverlay(metadata, data);
   overviewCorners = [metadata.minimum[0], metadata.maximum[0]].flatMap((x) =>
     metadata.heightRange.flatMap((y) =>
       [metadata.minimum[2], metadata.maximum[2]].map((z) =>
@@ -368,6 +381,7 @@ async function load(): Promise<void> {
   invalidate();
   ready = true;
   canvas.tabIndex = 0;
+  for (const button of viewButtons) button.disabled = false;
   navigationButton.disabled = false;
   status.hidden = true;
   if (import.meta.env.DEV) {

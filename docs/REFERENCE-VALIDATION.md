@@ -68,6 +68,128 @@ Use at least five repeats for the first timing experiment as a proposed screenin
 
 Keep raw observations, normalized values and implementation choices in separate fields. Unknown probability distributions remain unknown even when a source supplies a minimum and maximum.
 
+### Compare registered stills locally
+
+Use the [still comparator](../tools/qa/compare-visual.mjs) on one matched pair at
+a time. Start CAM-01 with blue base, red base, mid lane, and river as separate
+scenarios. For HUD, scoreboard, shop, and other surfaces with native
+counterparts, register the open panel, interaction state, text/scale settings,
+and viewport separately. The map inspector and browser-only menus and dialogs
+use browser baselines; they do not have a native visual gate.
+
+```sh
+node tools/qa/compare-visual.mjs artifacts/visual/packet.json \
+  --diff artifacts/visual/heatmap.png > artifacts/visual/report.json
+```
+
+In the comparison JSON (`format: 1`), set `scenario` to a stable identifier and
+`route` to `/` or `/map.html`. The `reference` and `candidate` objects each have
+an `image` path relative to the packet (absolute paths also work), that
+file's lowercase `sha256` (for example, from `shasum -a 256`), a `provenance`
+note identifying the capture and its detailed sidecar, and a `setup` record.
+Record these keys independently for both captures:
+
+| `setup` key | Record |
+|---|---|
+| `viewport` | `{ "width": 1920, "height": 1080 }` in actual image pixels, not browser CSS pixels |
+| `deviceScale`, `hudScale` | Numeric factors, where `1` means 100%; record how platform settings map to them |
+| `colorSpace` | `"srgb"`; confirm both captures use sRGB |
+| `camera` | Comparable pose/target, orientation, lock mode and zoom; use a named setup for repeated captures |
+| `graphics` | Comparable graphics, post-processing, and capture settings |
+| `state` | Team, location, units, panel state and animation time relevant to the shot |
+
+Use agreed descriptions for matched conditions and preserve each platform's
+original settings in its sidecar. Actual projected positions are measured,
+not part of setup equality. Keep originals intact. Inputs are opaque,
+non-interlaced, 8-bit RGB or RGBA still PNGs (up to 32 Mi pixels). The
+comparator uses raw samples without profile conversion, cropping, registration
+transforms, resampling, or masks. If a capture needs color normalization or
+extraction from video, retain the original and use the derived still as
+`image`. Record the original's hash, the transform, and any source frame
+timestamp in the capture sidecar.
+
+For browser captures, use `"source": "browser"` and record `build` (commit,
+pack ID, or equivalent unique local build identifier). Generated fixtures use
+`"source": "synthetic"`. Native references instead require `"source": "native"`,
+`"authorized": true`, `"patch": "26.18"`, `"clientBuild": "16.18.8175716"`,
+and `"hotfixCutoff": "2026-09-09"`. The native mode requires an independently
+captured still, a browser candidate, and landmarks for a scenario on `/`.
+`authorized` and the setup entries are the operator's attestations, not
+facts the tool can independently verify. Keep authorized captures local and
+do not include them in the offline pack or repository.
+
+Add `limits: { "channelDeltaThreshold": 0, "maxOutlierFraction": 0, "basis": "..." }`.
+Choose limits from repeat captures and record the calibration in `basis`.
+Setting both limits to zero requires exact equality, which is appropriate for
+deterministic local fixtures but not a default native tolerance.
+An outlier has at least one absolute RGB channel
+delta **greater than** `channelDeltaThreshold` (0–255). `maxOutlierFraction`
+is a fraction of all viewport pixels (0–1). Optionally add
+`landmarks: { "maxErrorPx": 1.5, "points": [{ "id": "tower-base", "reference": [840.5, 310], "candidate": [841, 310.5] }] }`.
+Mark corresponding positions independently in image pixels from the top left.
+CAM-01 should include several landmarks spread across each view to reveal
+scale and orientation errors.
+
+The JSON report gives counts, the maximum channel delta, an outlier bounding
+box, and signed offsets and Euclidean errors for any landmarks. The optional
+heatmap uses black for identical pixels, amber for changed pixels within the
+channel threshold, and red above it. The heatmap path is relative to the
+working directory, and existing files are not overwritten. Exit `0` means both configured
+limits passed, `1` means a measured limit failed (the report is still emitted),
+and `2` means invalid input or an I/O failure. `local-only` never satisfies a
+native gate. `native-reference` describes the registered inputs; even a
+passing pair is not parity certification. Keep timing and input comparisons
+separate.
+
+### Capture and compare the browser matrix
+
+The [capture runner](../tools/qa/capture-visual.mjs) starts a loopback Vite
+development server and headless Chrome. Run it from the repository root with
+the locked dependencies installed and Chrome available:
+
+```sh
+node tools/qa/capture-visual.mjs --out artifacts/visual/baseline --build baseline-revision
+node tools/qa/capture-visual.mjs --out artifacts/visual/candidate --build candidate-revision \
+  --against artifacts/visual/baseline
+```
+
+By default it captures desktop (1440×900, default scale) and compact (360×350,
+125% HUD, text, and shop scale). Use `--profile desktop` or `--profile compact`
+for a focused run. Each profile covers the practice HUD, tooltip, scoreboard,
+pause menu and its panels, item-set editor, practice tools, shop catalog,
+recommendations and recipe, paused replay, graphics recovery and victory
+dialogs. Map captures cover all five presets, the navigation overlay and
+legend, and the development-only Jungle sources panel. The graphics recovery
+and victory stills are controlled UI fixtures; the offline panel shows its
+development-build state, not an installed pack.
+
+The output directory must be new. It receives original PNGs and a
+`manifest.json` naming the scenario and route, render setup, and SHA-256 for
+each capture. Each profile uses a fresh browser context, captures the HUD at
+fixed ticks, and records the browser and WebGL renderer. Keep the same host,
+browser version, fonts, and renderer for repeat captures. With `--against`,
+the runner writes a comparator packet per pair, `comparison.json` with the
+pixel counts and per-scenario status, and a heatmap for each measured
+mismatch. A missing or unmatched capture is an error, not a pass. Differences
+exit `1`; invalid inputs or missing evidence exit `2`. Baselines are never
+rewritten automatically.
+
+On the initial Chrome 158 / Linux SwiftShader matrix repeat, 57 of the 58
+stills matched exactly. The desktop Jungle sources still differed in 29 of
+1,296,000 pixels, with a maximum RGB channel delta of 2. That case remains a
+reported mismatch; no tolerance or mask was applied.
+
+The browser matrix catches regressions on both shipped routes; it does not
+close a native visual gap. For native tuning, take an independent authorized
+Patch 26.18 still for the same in-game scenario and compare it with a browser
+still under matched conditions using the single-pair workflow above. Start
+with stationary landmarks at both bases, mid lane, and river. Then use
+native HUD, scoreboard, shop, and settings views where a counterpart exists.
+Record a measurable before/after delta against the **same** native still
+before marking a gap closed. Do not treat the standalone map presets as
+native game cameras or substitute a browser baseline, a static asset, or
+footage from an unverified patch for the reference.
+
 ## First comparison set
 
 These are proposed experiments, not claims about native outcomes.
