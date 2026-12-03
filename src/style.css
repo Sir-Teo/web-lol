@@ -59,6 +59,8 @@ button {
 }
 button:focus-visible,
 .cast-mode-select:focus-visible,
+.percentage-row input:focus-visible,
+.dedicated-cast-keys > summary:focus-visible,
 .shop-set-select:focus-visible,
 .item-set-manager textarea:focus-visible,
 .shop-search input:focus-visible,
@@ -172,10 +174,18 @@ button {
 .screen-flash[data-kind='loss-of-control'] {
   --flash-color: rgb(246 249 255 / 40%);
 }
-.match-identity {
+.hud-top {
   position: absolute;
-  left: 28px;
-  top: 22px;
+  inset: 0 0 auto;
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr) minmax(0, 760px) minmax(max-content, 1fr);
+  column-gap: 8px;
+  align-items: start;
+}
+.match-identity {
+  grid-area: 1 / 1;
+  justify-self: start;
+  margin: 22px 0 0 28px;
   display: flex;
   gap: 12px;
   align-items: center;
@@ -206,9 +216,8 @@ button {
   color: #b5a572;
 }
 .match-corner {
-  position: absolute;
-  right: 0;
-  top: 0;
+  grid-area: 1 / 3;
+  justify-self: end;
 }
 .match-top {
   background: linear-gradient(180deg, rgba(3, 12, 15, 0.95), rgba(3, 12, 15, 0.83));
@@ -3132,8 +3141,7 @@ button.shop-quick-icon:hover {
     --champion-hud-breakpoint-scale: 0.9;
   }
   .match-identity {
-    left: 20px;
-    top: 17px;
+    margin: 17px 0 0 20px;
   }
   .practice-corner {
     --practice-inset: 20px;
@@ -3349,14 +3357,6 @@ button.shop-quick-icon:hover {
   .tooltip-key {
     top: 8px;
     right: 8px;
-  }
-  .game-dialog.settings {
-    --dialog-top-padding: 12px;
-    --dialog-bottom-padding: 12px;
-  }
-  .settings > .dialog-subtitle,
-  .settings > .dialog-rule {
-    display: none;
   }
 }
 @media (max-width: 700px), (max-height: 620px) {
@@ -3865,7 +3865,7 @@ button.shop-quick-icon:hover {
 .lineup-label {
   margin: 0 0 8px;
   color: #d9d29d;
-  font-size: 0.9rem;
+  font-size: calc(14px * var(--text-scale));
   text-align: left;
 }
 
@@ -3883,20 +3883,27 @@ button.shop-quick-icon:hover {
   font-size: calc(1em * var(--text-scale));
 }
 .game-dialog.settings {
+  width: 640px;
+}
+.game-dialog:is(.settings, .new-match) {
   display: flex;
   flex-direction: column;
   overflow: hidden;
 }
 .settings > :not(.settings-scroll),
+.new-match > :not(.match-setup-scroll),
 .reference-audit > :not(.audit-content) {
   flex-shrink: 0;
 }
+.match-setup-scroll,
 .settings-scroll {
   min-height: 0;
-  max-height: 520px;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding-inline: 6px;
+}
+.settings-scroll {
+  max-height: 520px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -3906,6 +3913,9 @@ button.shop-quick-icon:hover {
   grid-template-columns: 1fr 1fr;
   gap: 10px;
   margin-top: 8px;
+}
+.settings-footer button {
+  margin-top: 0;
 }
 .keybind-section {
   text-align: left;
@@ -3951,6 +3961,10 @@ button.shop-quick-icon:hover {
 .cast-mode-select {
   font-family: inherit;
   text-align: start;
+}
+.settings .cast-mode-select {
+  flex-shrink: 0;
+  max-width: 62%;
 }
 .percentage-row input {
   flex: 1;
@@ -4039,8 +4053,7 @@ button.shop-quick-icon:hover {
 .champion-choice {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-  margin-bottom: 18px;
+  gap: 8px;
 }
 .game-dialog .practice-unavailable:disabled {
   cursor: not-allowed;
@@ -4049,14 +4062,15 @@ button.shop-quick-icon:hover {
 .champion-choice .menu-button {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   margin: 0;
-  padding: 10px;
+  padding: 7px;
+  text-align: left;
   overflow-wrap: anywhere;
 }
 .champion-choice img {
-  width: 36px;
-  height: 36px;
+  width: 32px;
+  height: 32px;
   border: 1px solid #aa9865;
   flex-shrink: 0;
 }
@@ -4064,6 +4078,74 @@ button.shop-quick-icon:hover {
   border-color: #d9d29d;
   background: #294747;
   color: #f0e6bd;
+}
+.game-dialog.new-match {
+  --dialog-top-padding: 24px;
+  --dialog-bottom-padding: 20px;
+  width: 1000px;
+}
+.new-match > .dialog-rule {
+  margin-bottom: 12px;
+}
+.match-setup-scroll {
+  padding-block: 6px;
+  scroll-padding-block: 6px;
+}
+.match-setup-grid,
+.match-mode-notes {
+  display: grid;
+}
+.match-setup-grid {
+  gap: 20px;
+}
+.match-roster .champion-choice + h3 {
+  margin-top: 16px;
+}
+.match-loadout .lineup-label {
+  margin-bottom: 10px;
+}
+.match-mode-notes {
+  gap: 6px;
+  margin-top: 16px;
+}
+.match-mode-notes .practice-note,
+.match-setup-footer .practice-note {
+  margin: 0;
+  line-height: 1.4;
+}
+.match-mode-notes strong {
+  color: #d9c99a;
+}
+.match-setup-footer {
+  border-top: 1px solid #3a5247;
+  margin-top: 10px;
+  padding-top: 8px;
+}
+.match-setup-footer .practice-note {
+  color: #dbcc9f;
+  text-align: center;
+  margin-bottom: 8px;
+}
+.match-setup-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 6px;
+}
+.match-setup-actions button {
+  margin: 0;
+  min-width: 0;
+  padding: 8px 4px;
+  font-size: calc(13px * var(--text-scale));
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+@media (min-width: 860px) {
+  .match-setup-grid {
+    grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
+  }
+  .match-roster .champion-choice {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 .attack-stat-tooltip {
@@ -4094,7 +4176,7 @@ button.shop-quick-icon:hover {
 }
 .summoner-selection legend {
   color: #d9c99a;
-  font-size: 12px;
+  font-size: calc(12px * var(--text-scale));
   margin-bottom: 6px;
 }
 .summoner-choices {
@@ -4214,12 +4296,11 @@ button.shop-quick-icon:hover {
 
 .replay-bar {
   pointer-events: auto;
-  position: absolute;
-  top: 14px;
-  left: 50%;
-  transform: translateX(-50%);
+  grid-area: 1 / 2;
+  justify-self: center;
+  margin-top: 14px;
   width: max-content;
-  max-width: min(760px, calc(100% - 680px));
+  max-width: 100%;
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
@@ -4280,8 +4361,15 @@ button.shop-quick-icon:hover {
   color: #eed0bd;
 }
 @media (max-width: 1400px) {
+  .hud-top {
+    grid-template-columns: minmax(0, 1fr) max-content;
+  }
+  .match-corner {
+    grid-column: 2;
+  }
   .replay-bar {
-    top: 62px;
+    grid-area: 2 / 1 / 3 / -1;
+    margin-top: 6px;
     max-width: calc(100% - 24px);
   }
 }
@@ -4305,6 +4393,15 @@ button.shop-quick-icon:hover {
   padding: 8px 4px;
   font-size: calc(12px * var(--text-scale));
   overflow-wrap: anywhere;
+}
+.settings .mix-presets {
+  display: flex;
+  flex-wrap: wrap;
+}
+.settings .mix-preset {
+  flex: 1 1 auto;
+  width: auto;
+  padding-inline: 9px;
 }
 .mix-presets .mix-preset[aria-pressed='true'] {
   border-color: #d9d29d;
@@ -4397,7 +4494,7 @@ button.shop-quick-icon:hover {
 }
 .rune-selection h4 {
   margin: 0 0 6px;
-  font-size: 12px;
+  font-size: calc(12px * var(--text-scale));
   color: #d8c796;
   letter-spacing: 0.04em;
 }
@@ -4411,10 +4508,10 @@ button.shop-quick-icon:hover {
   margin-bottom: 0;
 }
 .rune-choice {
-  margin: 0 !important;
-  padding: 5px 8px !important;
-  font-size: 11px !important;
-  width: auto !important;
+  margin: 0;
+  padding: 5px 8px;
+  font-size: calc(11px * var(--text-scale));
+  width: auto;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -4460,6 +4557,14 @@ button.shop-quick-icon:hover {
   min-height: 0;
   flex: 1;
   padding-right: 4px;
+}
+.audit-scroll:focus-visible {
+  outline: 2px solid #d9d29d;
+  outline-offset: -2px;
+}
+.audit-empty {
+  margin: 0;
+  padding: 14px 6px;
 }
 .audit-entry {
   border-bottom: 1px solid #223b40;
@@ -4513,6 +4618,30 @@ button.shop-quick-icon:hover {
   }
   .audit-scroll {
     overflow: visible;
+  }
+}
+@media (max-height: 620px) {
+  .game-dialog:is(.settings, .reference-audit, .new-match) {
+    --dialog-top-padding: 14px;
+    --dialog-bottom-padding: 14px;
+    --dialog-side-padding: 16px;
+    max-width: calc(100vw - 24px);
+    max-height: calc(100dvh - 24px);
+  }
+  :is(.settings, .reference-audit, .new-match) > :is(.dialog-kicker, .dialog-rule) {
+    display: none;
+  }
+  :is(.settings, .reference-audit, .new-match) > h2 {
+    margin: 0 22px 6px;
+    font-size: calc(21px * var(--text-scale));
+    line-height: 1.15;
+  }
+  .reference-audit > h2 {
+    margin-left: 0;
+  }
+  :is(.settings, .reference-audit, .new-match) > .dialog-subtitle {
+    margin-bottom: 10px;
+    font-size: calc(12px * var(--text-scale));
   }
 }
 @media (min-width: 2200px) {

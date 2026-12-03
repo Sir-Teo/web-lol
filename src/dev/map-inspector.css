@@ -166,7 +166,18 @@ footer {
   footer {
     padding-block: 8px;
   }
+  header,
+  nav {
+    gap: 4px;
+  }
+  nav :is(button, a) {
+    padding-inline: 6px;
+  }
   footer {
     gap: 6px;
+  }
+  .navigation-key:not([hidden]) {
+    padding: 6px 8px;
+    gap: 4px 8px;
   }
 }
