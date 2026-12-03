@@ -429,6 +429,10 @@ REA 6.10.1 recorded the live 5v5 minimap before (`ev_a556c2b7288ff78cdfdbf9d489b
 
 The [25.17 patch reference](https://wiki.leagueoflegends.com/en-us/V25.17) documents champion portraits below countdown text. The web minimap now uses the existing champion artwork with team-color rings, keeps the player's portrait above other champions, and draws text over portraits. The [browser case](../e2e/minimap-portraits.spec.ts) checks placement, paint order, and that an enemy portrait disappears when allied vision is lost. Native portrait crop, size, and spacing are not yet measured.
 
+### Minimap: Structure silhouettes
+
+The web minimap uses distinct silhouettes for turrets, inhibitors, and Nexuses. Their shapes are browser artwork, not traced reference icons. They use the existing team palette and last-known structure state, draw above lane-unit dots, and remain below champion portraits and epic countdown text. The renderer reuses three vector paths and saves and restores canvas state once per structure pass. The [browser cases](../e2e/rift-map-readability.spec.ts) check the actual marker pixels, remembered destruction in fog, and keyboard navigation in the map inspector. Native marker art and calibration remain open.
+
 ### Minimap: Top-pit rotation
 
 Riot's [25.09 notes](https://www.leagueoflegends.com/en-us/news/game-updates/patch-25-09-notes/) moved Voidgrubs from 6:00 to 8:00 and removed the second encounter. The [camp reference](https://wiki.leagueoflegends.com/en-us/Voidgrub_camp) and [Herald reference](https://wiki.leagueoflegends.com/en-us/Rift_Herald) document the 14:45 and 19:45 despawns, with up to ten seconds of combat grace. The web minimap uses those public handoff times for the next objective, not unseen early kills. The Voidgrub countdown stays up through emergence and clears at readiness. The Baron respawn label remains limited to allied clears. These rules do not certify the native label's exact position, timing, or visibility.

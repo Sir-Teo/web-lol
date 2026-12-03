@@ -29,6 +29,7 @@ for (const initiallyLocked of [true, false])
         locked: initiallyLocked,
         selected: null,
         recenter: () => {},
+        recenterLockedCamera: () => {},
         setAim: () => {},
         pick: () => undefined,
         worldPoint: () => ({ x: 0, y: 0 }),

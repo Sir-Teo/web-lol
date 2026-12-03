@@ -22,6 +22,10 @@ canvas {
   inset: 0;
   display: block;
 }
+canvas:focus-visible {
+  outline: 2px solid #bfe9ec;
+  outline-offset: -3px;
+}
 header {
   position: relative;
   grid-area: 1 / 1;
@@ -101,6 +105,24 @@ footer {
   background: linear-gradient(#07111900, #071119ee);
   font-size: 11px;
   pointer-events: none;
+}
+#camera-keys,
+.camera-touch {
+  display: none;
+}
+@media (pointer: coarse) {
+  .camera-mouse {
+    display: none;
+  }
+  .camera-touch {
+    display: inline;
+  }
+}
+canvas:focus-visible ~ footer :is(.camera-mouse, .camera-touch) {
+  display: none;
+}
+canvas:focus-visible ~ footer #camera-keys {
+  display: inline;
 }
 .navigation-key:not([hidden]) {
   grid-column: 1 / -1;

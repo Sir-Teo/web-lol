@@ -28,7 +28,7 @@ host.innerHTML = `<header><div><small>REFERENCE INSPECTION · 16.18</small><h1>S
   .map(({ label, color }) => `<li style="--nav-color:${color}">${label}</li>`)
   .join(
     ''
-  )}</ul><div>Drag to orbit · Right-drag to pan · Scroll to zoom</div><span>Static terrain study · Buildings and effects pending</span></footer>`;
+  )}</ul><div><span class="camera-mouse">Drag to orbit · Right-drag to pan · Wheel to zoom · Tab for keys</span><span class="camera-touch">Drag to orbit · Two fingers to pan and pinch to zoom</span><span id="camera-keys">Keyboard: arrows to pan · Shift + arrows to orbit · +/− to zoom · Home for Overview</span></div><span>Static terrain study · Buildings and effects pending</span></footer>`;
 const status = host.querySelector<HTMLDivElement>('#status')!;
 const header = host.querySelector('header')!;
 const footer = host.querySelector('footer')!;
@@ -41,7 +41,10 @@ renderer.setSize(innerWidth, innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.NoToneMapping;
 renderer.setOpaqueSort(stableOpaqueSort);
-host.prepend(renderer.domElement);
+const canvas = renderer.domElement;
+canvas.setAttribute('aria-label', 'Rift terrain camera');
+canvas.setAttribute('aria-describedby', 'camera-keys');
+header.after(canvas);
 const scene = new THREE.Scene();
 scene.background = new THREE.Color('#0a151c');
 const camera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.1, 1200);
@@ -166,8 +169,52 @@ function viewpoint(name: string): void {
 for (const button of viewButtons) {
   button.addEventListener('click', () => viewpoint(button.dataset.view!));
 }
-controls.addEventListener('start', () => {
+function leaveViewpoint(): void {
   if (activeView !== null) selectView(null);
+}
+controls.addEventListener('start', leaveViewpoint);
+function reframePinnedView(): void {
+  if (activeView !== 'overview' && activeView !== 'jungle-anchor') return;
+  updateProjection();
+  invalidate();
+}
+canvas.addEventListener('focus', reframePinnedView);
+canvas.addEventListener('blur', reframePinnedView);
+canvas.addEventListener('keydown', (event) => {
+  if (!ready || event.altKey || event.ctrlKey || event.metaKey) return;
+  const pan = 12;
+  const turn = Math.PI / 24;
+  switch (event.key) {
+    case 'ArrowLeft':
+    case 'ArrowRight': {
+      const direction = event.key === 'ArrowLeft' ? 1 : -1;
+      if (event.shiftKey) controls.rotateLeft(direction * turn);
+      else controls.pan(direction * pan, 0);
+      break;
+    }
+    case 'ArrowUp':
+    case 'ArrowDown': {
+      const direction = event.key === 'ArrowUp' ? 1 : -1;
+      if (event.shiftKey) controls.rotateUp(direction * turn);
+      else controls.pan(0, direction * pan);
+      break;
+    }
+    case '+':
+    case '=':
+      controls.dollyIn(0.9);
+      break;
+    case '-':
+      controls.dollyOut(0.9);
+      break;
+    case 'Home':
+      event.preventDefault();
+      viewpoint('overview');
+      return;
+    default:
+      return;
+  }
+  event.preventDefault();
+  leaveViewpoint();
 });
 viewpoint('overview');
 
@@ -312,12 +359,13 @@ async function load(): Promise<void> {
     overlay.visible = !overlay.visible;
     navigationButton.setAttribute('aria-pressed', String(overlay.visible));
     navigationLegend.hidden = !overlay.visible;
-    if (activeView === 'overview' || activeView === 'jungle-anchor') updateProjection();
+    reframePinnedView();
     invalidate();
   });
   await renderer.compileAsync(scene, camera);
   invalidate();
   ready = true;
+  canvas.tabIndex = 0;
   navigationButton.disabled = false;
   status.hidden = true;
   if (import.meta.env.DEV) {

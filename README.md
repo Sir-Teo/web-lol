@@ -49,11 +49,13 @@ The HUD shop button lights up when you can trade. Dimmed prices still show what 
 
 To practice jungle clears, select Smite in either D/F slot in **New match**, start practice, and buy a companion at the fountain. The same camp and river calendars run in practice and 5v5 matches. See [Rift practice](docs/RIFT-PRACTICE.md) for saved continuation and current limits.
 
+On the minimap, tower silhouettes mark turrets, diamonds mark inhibitors, and larger hexagons mark Nexuses. The markers follow team colors and the match's vision rules.
+
 The separate trinket slot shows charges, recharge and placed count. Wards supply shared team vision and retain their lifetime through saves. Swap to Oracle Lens for free in the shop at your fountain or while dead. Its eight-second moving scan reveals and disables enemy wards, while hidden champions produce sampled silhouettes. See [Stealth Ward](docs/WARDING-TOTEM.md) and [Oracle Lens](docs/ORACLE-LENS.md) for controls and current native-calibration limits.
 
 Oracle now draws all twelve source Buff declarations and four child Death declarations, with saved ending histories through recasts, Ward swaps and reloads. The development review at `/tools/qa/oracle-particles.html` shares that renderer and also previews Alert, whose gameplay trigger remains unresolved. Scrub or isolate each layer, test moving anchors and uneven ground, and inspect the eight-second stop sequence. Native appearance, audio and performance calibration remain unfinished.
 
-Open `/map.html` on the same server to inspect the full reference terrain, original compressed textures, and matching navigation overlay. The default game uses this same terrain and navigation grid. The original small scene remains available at `/?scene=fixture` in development for regression tests. See [map assets and fidelity audit](docs/MAP-ASSETS.md) for source selection, reproducible conversion, and remaining work.
+Open `/map.html` on the same server to inspect the full reference terrain, original compressed textures, and matching navigation overlay. Tab to the terrain camera to pan with the arrow keys, orbit with Shift + arrows, zoom with `+`/`-`, or reset to Overview with Home. The default game uses this same terrain and navigation grid. The original small scene remains available at `/?scene=fixture` in development for regression tests. See [map assets and fidelity audit](docs/MAP-ASSETS.md) for source selection, reproducible conversion, and remaining work.
 
 The development-only `/?scene=leona-rift` trial starts Leona as support on the full Rift with four allied bots and five opponents. Learn Q/W for instant activation; hold E/R to aim and release. Save/reload and restart retain the support assignment. The trial has a separate browser save slot, preserving the ordinary match. The public champion chooser stays Ashe/Lux. See [Leona Rift trial](docs/LEONA-RIFT-TRIAL.md) for scope and verification.
 

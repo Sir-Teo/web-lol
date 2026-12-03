@@ -149,6 +149,7 @@ import {
   topPitCountdown,
   minimapCampMarkers,
 } from './minimap-camp-timers';
+import { drawMinimapStructures, isMinimapStructure, type StructureMarker } from './minimap-structures';
 import { ABILITIES, ITEMS, TICK_RATE, crystalArrowDescription } from '../content/rules';
 import { ASHE_E } from '../content/ashe-e';
 import { ASHE_Q } from '../content/ashe-q';
@@ -190,7 +191,7 @@ import {
   type SummonerSpell,
 } from '../content/summoners';
 import { experienceToNextLevel, growthAtLevel, statPrecision } from '../simulation/progression';
-import { isStructureKind, type Ability, type ChampionIdentity, type Unit } from '../simulation/types';
+import type { Ability, ChampionIdentity, Unit } from '../simulation/types';
 import type { World } from '../simulation/world';
 import type { GameView } from '../render/view';
 import { recommendedSpellUpgrade } from './spell-recommendation';
@@ -4187,13 +4188,14 @@ export class Hud {
     });
     const camps = settings.showNeutralCamps ? minimapCampMarkers(w) : [];
     const textTimers = settings.enableAllCampTimers || this.scoreboardOpen;
+    const team = w.hero.team;
     if (camps.length)
       drawMinimapCampMarkers(ctx, camps, xy, textTimers, palette.neutral, palette.player);
     for (const shrine of w.scuttlers?.shrines ?? []) {
       const point = shrinePoint(shrine.river, w.battlefield);
-      if (shrine.endTick <= w.tick || !w.pointVisible(point)) continue;
+      if (shrine.endTick <= w.tick || !w.pointVisible(point, team)) continue;
       const p = xy(point);
-      ctx.strokeStyle = shrine.team === w.hero.team ? palette.shrineAlly : palette.shrineEnemy;
+      ctx.strokeStyle = shrine.team === team ? palette.shrineAlly : palette.shrineEnemy;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
@@ -4203,7 +4205,7 @@ export class Hud {
       const transformed = isElementalRiftTransformed(w);
       for (const ring of FAELIGHT_NODES) {
         if (ring.elementalOnly && !transformed) continue;
-        if (!w.pointVisible(ring, w.hero.team)) continue;
+        if (!w.pointVisible(ring, team)) continue;
         const rp = xy(ring);
         ctx.strokeStyle = 'rgba(110, 243, 255, 0.55)';
         ctx.lineWidth = 1;
@@ -4213,10 +4215,14 @@ export class Hud {
       }
     }
     const champions: Unit[] = [];
+    const structures: StructureMarker[] = [];
     for (const u of w.units) {
-      const knownDestroyed = w.knownStructureDestroyed(u);
-      if (knownDestroyed === true || (knownDestroyed === null && (!w.alive(u) || !w.visible(u))))
+      const knownDestroyed = w.knownStructureDestroyed(u, team);
+      if (knownDestroyed ?? (!w.alive(u) || !w.visible(u, team))) continue;
+      if (isMinimapStructure(u)) {
+        structures.push(u);
         continue;
+      }
       if (u.kind === 'champion') {
         champions.push(u);
         continue;
@@ -4229,7 +4235,7 @@ export class Hud {
           u.monster.species === 'riftherald' ||
           u.monster.species === 'voidgrub');
       const p = xy(u),
-        r = isStructureKind(u.kind) || isEpicMonster ? 4 : u.kind === 'ward' ? 3 : 1.5;
+        r = isEpicMonster ? 4 : u.kind === 'ward' ? 3 : 1.5;
       ctx.fillStyle = isEpicMonster
         ? u.monster.species.startsWith('dragon-') || u.monster.species === 'elder-dragon'
           ? palette.dragon
@@ -4260,6 +4266,7 @@ export class Hud {
       ctx.fill();
       ctx.stroke();
     }
+    drawMinimapStructures(ctx, structures, xy, palette);
     ctx.strokeStyle = 'rgba(231,240,225,.7)';
     ctx.lineWidth = 1;
     ctx.beginPath();
