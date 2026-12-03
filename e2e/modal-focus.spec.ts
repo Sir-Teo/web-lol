@@ -49,3 +49,37 @@ for (const kind of ['offline', 'graphics'] as const)
       JSON.stringify({ kind, count, commands, errors }, null, 2) + '\n'
     );
   });
+
+test('settings tab order includes disclosures and sliders without entering closed groups', async ({
+  page,
+}) => {
+  await page.goto('/?scene=fixture');
+  await page.locator('#loading').waitFor({ state: 'detached' });
+  await page.getByRole('button', { name: 'Pause game' }).click();
+  await page.getByRole('button', { name: 'Controls & accessibility', exact: true }).click();
+
+  const summary = page.getByText('Dedicated spell cast keys', { exact: true });
+  const firstBinding = page.getByRole('button', { name: 'Bind Ability Q for Quick + indicator' });
+  const firstItemMode = page.getByRole('combobox', { name: 'Trinket ward', exact: true });
+  await firstItemMode.focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(summary).toBeFocused();
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Tab');
+  await expect(firstBinding).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(summary).toBeFocused();
+  await page.keyboard.press('Space');
+  await page.keyboard.press('Tab');
+  await expect(firstItemMode).toBeFocused();
+
+  const mouse = page.getByRole('slider', { name: 'Camera move speed (Mouse)' });
+  const keyboard = page.getByRole('slider', { name: 'Camera move speed (Keyboard)' });
+  await page.getByRole('combobox', { name: 'Camera lock mode' }).focus();
+  await page.keyboard.press('Tab');
+  await expect(mouse).toBeFocused();
+  await page.keyboard.press('End');
+  await expect(mouse).toHaveAttribute('aria-valuetext', '100%');
+  await page.keyboard.press('Tab');
+  await expect(keyboard).toBeFocused();
+});

@@ -453,26 +453,28 @@ export class Hud {
     this.root.className = 'hud';
     this.root.innerHTML = `
       <div class="screen-flash" aria-hidden="true"></div>
-      <div class="match-identity"><span class="rift-emblem">◈</span><div><strong>SUMMONER’S RIFT</strong><span>${world.matchMode === 'lanes' ? '5V5 MATCH' : 'PRACTICE TOOL'} <i>•</i> ${this.rosterPlaytest ? 'ROSTER PLAYTEST' : 'LOCAL MATCH'}</span></div></div>
-      <div class="match-corner">
-        <div class="match-top"><span class="team-score"><b class="blue-number" id="kills">0</b><i>⚔</i><b class="red-number" id="deaths">0</b></span><span class="personal-score" id="personal">0 / 0 / 0</span><span title="Creep score"><i class="gold-symbol">♜</i> <b id="cs">0</b></span><time id="clock">00:00</time><button class="icon-button" id="pause-button" title="Pause (Esc)" aria-label="Pause game">Ⅱ</button></div>
-        <span id="fps" title="Frames per second. Local matches have no server latency.">— FPS</span>
+      <div class="hud-top">
+        <div class="match-identity"><span class="rift-emblem">◈</span><div><strong>SUMMONER’S RIFT</strong><span>${world.matchMode === 'lanes' ? '5V5 MATCH' : 'PRACTICE TOOL'} <i>•</i> ${this.rosterPlaytest ? 'ROSTER PLAYTEST' : 'LOCAL MATCH'}</span></div></div>
+        <div class="match-corner">
+          <div class="match-top"><span class="team-score"><b class="blue-number" id="kills">0</b><i>⚔</i><b class="red-number" id="deaths">0</b></span><span class="personal-score" id="personal">0 / 0 / 0</span><span title="Creep score"><i class="gold-symbol">♜</i> <b id="cs">0</b></span><time id="clock">00:00</time><button class="icon-button" id="pause-button" title="Pause (Esc)" aria-label="Pause game">Ⅱ</button></div>
+          <span id="fps" title="Frames per second. Local matches have no server latency.">— FPS</span>
+        </div>
+        <section class="replay-bar" id="replay-bar" role="region" aria-label="Match replay controls" hidden>
+          <span class="replay-badge">REPLAY</span>
+          <span class="replay-verify" id="replay-verify">✓ Verified</span>
+          <time class="replay-time" id="replay-time">00:00 / 00:00</time>
+          <div class="replay-buttons" role="group" aria-label="Replay transport">
+            <button type="button" class="replay-btn" data-replay-cmd="restart" aria-label="Restart replay" title="Restart replay">⏮</button>
+            <button type="button" class="replay-btn" data-replay-cmd="back-5s" aria-label="Rewind 5 seconds" title="Rewind 5s">-5s</button>
+            <button type="button" class="replay-btn" data-replay-cmd="toggle-play" id="replay-play-btn" aria-label="Pause replay">Pause</button>
+            <button type="button" class="replay-btn" data-replay-cmd="forward-5s" aria-label="Forward 5 seconds" title="Forward 5s">+5s</button>
+          </div>
+          <div class="replay-speeds" role="group" aria-label="Replay speed">
+            ${REPLAY_SPEEDS.map((speed) => `<button type="button" class="replay-btn" data-replay-speed="${speed}" aria-pressed="${speed === 1}">${speed}×</button>`).join('')}
+          </div>
+          <button type="button" class="replay-btn replay-exit" data-replay-cmd="exit">Exit replay</button>
+        </section>
       </div>
-      <section class="replay-bar" id="replay-bar" role="region" aria-label="Match replay controls" hidden>
-        <span class="replay-badge">REPLAY</span>
-        <span class="replay-verify" id="replay-verify">✓ Verified</span>
-        <time class="replay-time" id="replay-time">00:00 / 00:00</time>
-        <div class="replay-buttons" role="group" aria-label="Replay transport">
-          <button type="button" class="replay-btn" data-replay-cmd="restart" aria-label="Restart replay" title="Restart replay">⏮</button>
-          <button type="button" class="replay-btn" data-replay-cmd="back-5s" aria-label="Rewind 5 seconds" title="Rewind 5s">-5s</button>
-          <button type="button" class="replay-btn" data-replay-cmd="toggle-play" id="replay-play-btn" aria-label="Pause replay">Pause</button>
-          <button type="button" class="replay-btn" data-replay-cmd="forward-5s" aria-label="Forward 5 seconds" title="Forward 5s">+5s</button>
-        </div>
-        <div class="replay-speeds" role="group" aria-label="Replay speed">
-          ${REPLAY_SPEEDS.map((speed) => `<button type="button" class="replay-btn" data-replay-speed="${speed}" aria-pressed="${speed === 1}">${speed}×</button>`).join('')}
-        </div>
-        <button type="button" class="replay-btn replay-exit" data-replay-cmd="exit">Exit replay</button>
-      </section>
       <div class="welcome"><span>THE RIFT AWAITS</span><h1>Welcome to Summoner’s Rift</h1><div class="ornament">━━━━ ◈ ━━━━</div></div>
       <div id="toast" role="status" aria-live="polite"></div>
       <div class="targeting-mode" role="status">Champions only</div>
@@ -1777,8 +1779,9 @@ export class Hud {
       <div class="shop-categories" role="group" aria-label="Filter reference ledger">
         ${(['all', 'verified-behavior', 'verified-data', 'approximation', 'unimplemented'] as const).map((f) => `<button type="button" class="menu-button shop-category-btn" data-audit-filter="${f}" aria-pressed="${f === 'all'}">${f === 'all' ? 'All entries' : f}</button>`).join('')}
       </div>
-      <div class="audit-scroll" id="audit-list">
+      <div class="audit-scroll" id="audit-list" role="region" aria-label="Reference entries" tabindex="0">
         ${REFERENCE_COVERAGE_LEDGER.map((entry) => `<div class="audit-entry" data-audit-kind="${entry.status}" data-impl-evidence="${entry.implementationEvidence}" data-ref-evidence="${entry.referenceEvidence}" data-pres-evidence="${entry.presentationEvidence}"><div><span class="audit-badge">${entry.status}</span><strong>${entry.name}</strong></div><small>${entry.category} · Impl: ${entry.implementationEvidence} · Ref: ${entry.referenceEvidence} · Pres: ${entry.presentationEvidence} · Source: ${entry.sourceReference}${entry.playerDeviationNote ? ` · Deviation: ${entry.playerDeviationNote}` : ''}</small></div>`).join('')}
+        <p class="practice-note audit-empty" hidden>No entries in this category.</p>
       </div></div>
       <button class="menu-button" data-action="back">Back to pause menu</button>`;
     } else if (which === 'replay') {
@@ -1798,7 +1801,32 @@ export class Hud {
       subtitle = this.rosterPlaytest
         ? 'Internal roster playtest. Saves are separate from the public game.'
         : 'Play locally. Your browser runs the match.';
-      content = `<div class="champion-choice" role="group" aria-label="Choose your champion">${championButtons(false)}</div>${originalButtons ? `<h3 class="lineup-label">Original lineup</h3><div class="champion-choice" role="group" aria-label="Original lineup">${originalButtons}</div>` : ''}${summonerChoices()}${botSkillChoices()}${runeChoices()}<button class="primary-button" data-action="start-lanes">Start 5v5 match</button><p class="practice-note lane-description">${laneDescription()}</p><button class="menu-button" data-action="start-practice" ${canPractice() ? '' : 'disabled'}>Start practice</button><p class="practice-note practice-description">${practiceDescription()}</p><p class="practice-note">Starting replaces your current match and browser save. Download a match file first if you want to keep it.</p><button class="menu-button" data-action="back">Back to pause menu</button>`;
+      content = `<div class="match-setup-scroll">
+        <div class="match-setup-grid">
+          <div class="match-roster">
+            <h3 class="lineup-label" id="match-champion-heading">Choose your champion</h3>
+            <div class="champion-choice" role="group" aria-labelledby="match-champion-heading">${championButtons(false)}</div>
+            ${originalButtons ? `<h3 class="lineup-label" id="match-original-heading">Original lineup</h3><div class="champion-choice" role="group" aria-labelledby="match-original-heading">${originalButtons}</div>` : ''}
+            <div class="match-mode-notes">
+              <p class="practice-note"><strong>5v5:</strong> <span class="lane-description" id="match-lane-description">${laneDescription()}</span></p>
+              <p class="practice-note"><strong>Practice:</strong> <span class="practice-description" id="match-practice-description">${practiceDescription()}</span></p>
+              <p class="practice-note">Download a match file first if you want to keep it.</p>
+            </div>
+          </div>
+          <div class="match-loadout">
+            <h3 class="lineup-label">Match loadout</h3>
+            ${summonerChoices()}${botSkillChoices()}${runeChoices()}
+          </div>
+        </div>
+      </div>
+      <div class="match-setup-footer">
+        <p class="practice-note" id="match-replacement-note">Starting replaces your current match and browser save.</p>
+        <div class="match-setup-actions">
+          <button class="primary-button" data-action="start-lanes" aria-describedby="match-lane-description match-replacement-note">Start 5v5 match</button>
+          <button class="menu-button" data-action="start-practice" aria-describedby="match-practice-description match-replacement-note" ${canPractice() ? '' : 'disabled'}>Start practice</button>
+          <button class="menu-button" data-action="back">Back to pause menu</button>
+        </div>
+      </div>`;
     } else if (which === 'offline') {
       title = 'Offline files';
       subtitle = 'Keep a complete game pack on this browser.';
@@ -1977,13 +2005,19 @@ export class Hud {
       if (event.key !== 'Tab') return;
       const controls = Array.from(
         backdrop.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), select:not([disabled]), textarea:not([disabled]), input[type="search"]:not([disabled]), .item-set-editor input:not([disabled]), .item-set-editor summary'
+          'button, select, textarea, input, a[href], details > summary:first-of-type, [tabindex]'
         )
       ).filter(
         (control) =>
           control.tabIndex >= 0 &&
           control.getClientRects().length > 0 &&
-          (!control.closest('details:not([open])') || control.matches('summary'))
+          !control.matches(':disabled') &&
+          !control.closest('[inert]') &&
+          getComputedStyle(control).visibility === 'visible' &&
+          // A closed disclosure exposes only its own summary, not nested controls.
+          !(control.matches('summary') ? control.parentElement?.parentElement : control)?.closest(
+            'details:not([open])'
+          )
       );
       const active = document.activeElement;
       const index = controls.findIndex((control) => control === active);
@@ -2802,6 +2836,9 @@ export class Hud {
       });
     }
     if (which === 'reference-audit') {
+      const entries = backdrop.querySelector<HTMLElement>('#audit-list')!;
+      const empty = entries.querySelector<HTMLElement>('.audit-empty')!;
+      const rows = entries.querySelectorAll<HTMLElement>('[data-audit-kind]');
       backdrop.querySelectorAll<HTMLButtonElement>('[data-audit-filter]').forEach((btn) => {
         btn.addEventListener('click', () => {
           const filter = btn.dataset.auditFilter!;
@@ -2810,10 +2847,13 @@ export class Hud {
             .forEach((b) =>
               b.setAttribute('aria-pressed', String(b.dataset.auditFilter === filter))
             );
-          backdrop.querySelectorAll<HTMLElement>('[data-audit-kind]').forEach((row) => {
-            const kind = row.dataset.auditKind!;
-            row.hidden = filter === 'all' ? false : kind !== filter;
+          let hasMatches = false;
+          rows.forEach((row) => {
+            row.hidden = filter !== 'all' && row.dataset.auditKind !== filter;
+            hasMatches ||= !row.hidden;
           });
+          empty.hidden = hasMatches;
+          entries.scrollTop = 0;
         });
       });
     }
@@ -3164,6 +3204,7 @@ export class Hud {
       (which === 'graphics' ||
       which === 'offline' ||
       which === 'new-match' ||
+      which === 'reference-audit' ||
       which === 'help' ||
       which === 'shop'
         ? backdrop.querySelector<HTMLElement>('.game-dialog')

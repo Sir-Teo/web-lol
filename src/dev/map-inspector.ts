@@ -85,17 +85,21 @@ function updateProjection(): void {
   const width = innerWidth;
   const height = innerHeight;
   camera.aspect = width / height;
-  if (activeView === 'jungle-anchor') {
-    const top = header.getBoundingClientRect().bottom;
-    const bottom = footer.getBoundingClientRect().top;
+  const top = header.getBoundingClientRect().bottom;
+  const bottom = footer.getBoundingClientRect().top;
+  if (activeView !== null && activeView !== 'overview') {
+    let left = 0;
+    let upper = top;
     const panel = jungle?.panel.getBoundingClientRect();
-    const rightEdge = panel?.width ? panel.right + 12 : 0;
-    const lowerTop = panel?.height ? panel.bottom + 12 : top;
-    const useRight = (width - rightEdge) * (bottom - top) >= width * (bottom - lowerTop);
-    const left = useRight ? rightEdge : 0;
-    const upper = useRight ? top : lowerTop;
+    if (panel?.width && panel.height) {
+      const rightEdge = panel.right + 12;
+      const lowerTop = panel.bottom + 12;
+      if ((width - rightEdge) * (bottom - top) >= width * (bottom - lowerTop)) left = rightEdge;
+      else upper = lowerTop;
+    }
     if (left < width && upper < bottom) {
-      const centerY = (upper + bottom) / 2 + Math.min(16, (bottom - upper) / 4);
+      const labelClearance = activeView === 'jungle-anchor' ? Math.min(16, (bottom - upper) / 4) : 0;
+      const centerY = (upper + bottom) / 2 + labelClearance;
       camera.setViewOffset(width, height, -left / 2, height / 2 - centerY, width, height);
     } else camera.clearViewOffset();
     return;
@@ -116,8 +120,6 @@ function updateProjection(): void {
   }
   camera.zoom = 1;
   camera.clearViewOffset();
-  const top = header.getBoundingClientRect().bottom;
-  const bottom = footer.getBoundingClientRect().top;
   if (bottom <= top) return;
 
   camera.updateMatrixWorld();
@@ -174,7 +176,7 @@ function leaveViewpoint(): void {
 }
 controls.addEventListener('start', leaveViewpoint);
 function reframePinnedView(): void {
-  if (activeView !== 'overview' && activeView !== 'jungle-anchor') return;
+  if (activeView === null) return;
   updateProjection();
   invalidate();
 }
@@ -436,13 +438,13 @@ if (import.meta.env.DEV) {
           renderer.domElement
         );
         jungle.panel.addEventListener('change', () => {
-          if (activeView === 'jungle-anchor') updateProjection();
+          if (activeView !== null && activeView !== 'overview') updateProjection();
           invalidate();
         });
       }
       const visible = button.getAttribute('aria-pressed') !== 'true';
       jungle.setVisible(visible);
-      if (activeView === 'jungle-anchor') updateProjection();
+      if (activeView !== null && activeView !== 'overview') updateProjection();
       invalidate();
       button.setAttribute('aria-pressed', String(visible));
       if (ready) status.hidden = true;

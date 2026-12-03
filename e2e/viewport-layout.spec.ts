@@ -133,6 +133,7 @@ test('player-facing dialog pages fit a compact viewport without hiding their act
     ['New match', 'Choose your match'],
     ['Match files', 'Match files'],
     ['Replay', 'Match replay'],
+    ['Item Sets', 'Item Sets'],
     ['Sound & mix', 'Sound & mix'],
     ['Offline files', 'Offline files'],
     ['Reference & patch 26.18', 'Reference & Patch 26.18'],
@@ -144,6 +145,12 @@ test('player-facing dialog pages fit a compact viewport without hiding their act
     });
     await visibleBounds();
     if (label === 'Reference & patch 26.18') {
+      await expect(
+        dialog
+          .getByRole('group', { name: 'Reference ledger summary' })
+          .locator('.audit-pill')
+          .first()
+      ).toBeInViewport({ ratio: 1 });
       const entry = page.locator('#audit-list .audit-entry').last();
       await entry.scrollIntoViewIfNeeded();
       await expect(entry).toBeInViewport({ ratio: 0.99 });
@@ -193,6 +200,82 @@ test('player-facing dialog pages fit a compact viewport without hiding their act
   });
   await expect(dialog.getByRole('heading', { name: 'Victory' })).toBeVisible();
   await visibleBounds(false);
+});
+
+test('the match chooser keeps both modes and the save warning visible while editing the loadout', async ({
+  page,
+}, info) => {
+  await page.addInitScript(
+    (key) => localStorage.setItem(key, JSON.stringify({ textScale: 1.25 })),
+    PLAYER_SETTINGS_STORAGE_KEY
+  );
+  await page.goto('/');
+  await ready(page);
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  await button('Pause game').click();
+  await button('New match').click();
+  const dialog = page.getByRole('dialog', { name: 'Choose your match' });
+  const roster = dialog.getByRole('group', { name: 'Choose your champion' });
+  const loadout = dialog.getByRole('group', { name: 'Choose summoner spells' });
+  const start = button('Start 5v5 match');
+  const practice = button('Start practice');
+  const back = button('Back to pause menu');
+  const warning = dialog.getByText('Starting replaces your current match and browser save.');
+
+  expect((await box(loadout)).x).toBeGreaterThan((await box(roster)).x + (await box(roster)).width);
+  await expect(button('Smite').first()).toBeInViewport({ ratio: 1 });
+  await expect(start).toBeInViewport({ ratio: 1 });
+  await page.screenshot({ path: info.outputPath('match-chooser-desktop.png') });
+
+  for (const [width, height] of [
+    [360, 500],
+    [640, 350],
+    [360, 350],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await page.waitForFunction(([w, h]) => innerWidth === w && innerHeight === h, [width, height]);
+    for (const control of [start, practice, back, warning, button('Close menu')]) {
+      await expect(control).toBeInViewport({ ratio: 1 });
+    }
+    await noHorizontalScroll(dialog.locator('.match-setup-scroll'));
+    const pinned = await box(start);
+    await button('Master Yi').click();
+    await expect(start).toHaveAccessibleDescription(
+      /Master Yi in jungle.*replaces your current match/
+    );
+    await button('Smite').first().click();
+    await expect(button('Smite').first()).toHaveAttribute('aria-pressed', 'true');
+    expect(await box(start)).toEqual(pinned);
+    expect(await dialog.evaluate((node) => node.scrollTop)).toBe(0);
+    await dialog.locator('.match-setup-scroll').evaluate((node) => (node.scrollTop = 0));
+    if (width === 360 && height === 350) {
+      await expect(button('Ashe')).toBeInViewport({ ratio: 1 });
+      await page.screenshot({ path: info.outputPath('match-chooser-compact.png') });
+    }
+  }
+});
+
+test('reference entries are keyboard-scrollable and show an explicit empty filter', async ({
+  page,
+}) => {
+  await page.goto('/?scene=fixture');
+  await ready(page);
+  await page.getByRole('button', { name: 'Pause game' }).click();
+  await page.getByRole('button', { name: 'Reference & patch 26.18', exact: true }).click();
+  const entries = page.getByRole('region', { name: 'Reference entries' });
+  const emptyFilter = page.getByRole('button', { name: 'unimplemented', exact: true });
+  await emptyFilter.focus();
+  await page.keyboard.press('Tab');
+  await expect(entries).toBeFocused();
+  await page.keyboard.press('PageDown');
+  await expect.poll(() => entries.evaluate((node) => node.scrollTop)).toBeGreaterThan(0);
+  await page.getByRole('button', { name: 'approximation', exact: true }).click();
+  await expect.poll(() => entries.evaluate((node) => node.scrollTop)).toBe(0);
+  await emptyFilter.click();
+  await expect(entries.getByText('No entries in this category.')).toBeInViewport({ ratio: 1 });
+  await page.getByRole('button', { name: 'All entries', exact: true }).click();
+  await expect(entries.getByText('No entries in this category.')).toBeHidden();
+  await expect(entries.locator('.audit-entry').first()).toBeInViewport({ ratio: 1 });
 });
 
 test('map inspection keeps the focused source anchor outside the overlaid controls', async ({
@@ -384,4 +467,39 @@ test('map overview fits the playable bounds between the toolbar and footer', asy
   expect((await projection()).distance).toBeCloseTo(zoomed.distance);
   await overview.click();
   await expect.poll(async () => (await projection()).gutter).toBeGreaterThanOrEqual(11.9);
+
+  const presetCenter = (x: number, z: number) =>
+    page.evaluate(
+      ({ x, z }) => {
+        const { camera, map } = (
+          window as Window & { __MAP__: { camera: PerspectiveCamera; map: Group } }
+        ).__MAP__;
+        const point = map.localToWorld(map.position.clone().set(x, 0, z)).project(camera);
+        const toolbar = document.querySelector('header')!.getBoundingClientRect();
+        const footer = document.querySelector('footer')!.getBoundingClientRect();
+        return ((1 - point.y) * innerHeight - toolbar.bottom - footer.top) / 2;
+      },
+      { x, z }
+    );
+  for (const viewport of [
+    { width: 360, height: 350 },
+    { width: 640, height: 350 },
+  ]) {
+    await page.setViewportSize(viewport);
+    for (const [name, x, z] of [
+      ['Blue base', 2200, 2200],
+      ['Mid lane', 7425, 7425],
+      ['River', 10000, 4600],
+      ['Red base', 12500, 12500],
+    ] as const) {
+      await page.getByRole('button', { name, exact: true }).click();
+      await expect.poll(() => presetCenter(x, z)).toBeCloseTo(0, 1);
+    }
+    await navigation.click();
+    await expect.poll(() => presetCenter(12500, 12500)).toBeCloseTo(0, 1);
+    const toolbar = await box(page.locator('header'));
+    const legend = await box(page.getByRole('list', { name: 'Navigation legend' }));
+    expect(legend.y - toolbar.y - toolbar.height).toBeGreaterThanOrEqual(100);
+    await navigation.click();
+  }
 });
