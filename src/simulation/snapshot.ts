@@ -87,7 +87,7 @@ import {
 } from '../content/leona-q-presentation';
 import { SUNLIGHT_VISUAL_HISTORY_TICKS } from '../content/leona-sunlight-presentation';
 import { GAREN_AA_HIT_HISTORY_TICKS } from '../content/garen-aa-particle-timing';
-import { validAnimationTimeline } from './animation-timeline';
+import { validAnimationTimeline, type AnimationTimeline } from './animation-timeline';
 import armorMaterials from '../content/attack-sound-materials.json';
 import { validateGarenAttacks } from './garen-aa-presentation';
 import { GAREN_PASSIVE_HISTORY_TICKS } from '../content/garen-passive-presentation';
@@ -107,7 +107,7 @@ import {
   ORACLE_PRESENTATION_TAIL_TICKS,
   ORACLE_PRESENTATION,
 } from '../content/oracle-presentation';
-import { distance } from './math';
+import { distance, type Vec2 } from './math';
 import { SCUTTLER_POLICY, RIVER_SIDES } from '../content/scuttler-policy';
 import { SUMMONER_SMITE } from '../content/summoner-smite';
 import { companionItemKind, isDoranStarter } from '../content/companion-items-policy';
@@ -140,7 +140,7 @@ import {
   BARON_ATTACK_HIT_HISTORY_TICKS,
   BARON_ATTACK_PATH_FRAMES,
 } from '../content/baron-attack-presentation';
-import { samePose, validPoseFrame } from './pose-history';
+import { sameAnimationTimeline, samePose, sameStructurePose, validPoseFrame } from './pose-history';
 import { isStructureKind } from './types';
 import { LUX_ILLUMINATION_HISTORY_TICKS } from '../content/lux-illumination-presentation';
 import { impactTargetRig, type ImpactRig } from '../content/impact-target';
@@ -220,7 +220,16 @@ import {
   CINDER_BURN_INTERVAL,
   cinderDamagePerTick,
 } from './red-buff';
-import type { Command, Order, PlayerState, Projectile, Unit, Team } from './types';
+import type { ZenithPointFrame, ZenithPoseFrame } from './leona-e-visuals';
+import type {
+  Command,
+  LuxImpactFrame,
+  Order,
+  PlayerState,
+  Projectile,
+  Unit,
+  Team,
+} from './types';
 
 declare const __SIMULATION_HASH__: string;
 export const SNAPSHOT_RULESET = __SIMULATION_HASH__;
@@ -249,44 +258,889 @@ const tick = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const score = nonnegative.max(Number.MAX_SAFE_INTEGER).refine((v) => statPrecision(v) === v);
 const maxCampMembers = Math.max(...RIFT_CAMPS.map((c) => c.members.length));
 const id = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
-const poseLayer = z.strictObject({
-  clip: z.string().max(100),
-  time: nonnegative,
-  rate: nonnegative,
-  loop: z.boolean(),
-  unclampedTime: nonnegative,
-  weight: z.number().min(0).max(1),
+const ITEM_ID_SET = new Set<string>(ITEMS.map((item) => item.id));
+
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v);
+const exactKeys = (o: Record<string, unknown>, n: number): boolean => {
+  let c = 0;
+  for (const _ in o) if (++c > n) return false;
+  return c === n;
+};
+const isFiniteNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const isNonNegNum = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isFinite(v) && v >= 0;
+const isTickVal = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= Number.MAX_SAFE_INTEGER;
+const isIdVal = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= Number.MAX_SAFE_INTEGER;
+const isTeamVal = (v: unknown): v is Team => v === 'blue' || v === 'red';
+const isPoint = (v: unknown): v is Vec2 =>
+  isObj(v) && exactKeys(v, 2) && isFiniteNum(v.x) && isFiniteNum(v.y);
+const isUniqueAudience = (v: unknown): v is Team[] =>
+  Array.isArray(v) &&
+  (v.length === 0 ||
+    (v.length === 1 && isTeamVal(v[0])) ||
+    (v.length === 2 && ((v[0] === 'blue' && v[1] === 'red') || (v[0] === 'red' && v[1] === 'blue'))));
+const isAudienceMax2 = (v: unknown): v is Team[] =>
+  Array.isArray(v) &&
+  (v.length === 0 ||
+    (v.length === 1 && isTeamVal(v[0])) ||
+    (v.length === 2 && isTeamVal(v[0]) && isTeamVal(v[1])));
+const isOrderedAudience = (v: unknown): v is Team[] =>
+  Array.isArray(v) &&
+  (v.length === 0 ||
+    (v.length === 1 && isTeamVal(v[0])) ||
+    (v.length === 2 && v[0] === 'blue' && v[1] === 'red'));
+const isPoseLayer = (v: unknown): boolean =>
+  isObj(v) &&
+  exactKeys(v, 6) &&
+  typeof v.clip === 'string' &&
+  v.clip.length <= 100 &&
+  isNonNegNum(v.time) &&
+  isNonNegNum(v.rate) &&
+  typeof v.loop === 'boolean' &&
+  isNonNegNum(v.unclampedTime) &&
+  isFiniteNum(v.weight) &&
+  v.weight >= 0 &&
+  v.weight <= 1;
+const isAnimationTimeline = (v: unknown): v is AnimationTimeline => {
+  if (!isObj(v) || !exactKeys(v, 3) || !isTickVal(v.tick)) return false;
+  const p = v.primary;
+  if (
+    !isObj(p) ||
+    !exactKeys(p, 8) ||
+    (p.kind !== 'spawn' &&
+      p.kind !== 'cast' &&
+      p.kind !== 'recall' &&
+      p.kind !== 'attack' &&
+      p.kind !== 'run' &&
+      p.kind !== 'idle' &&
+      p.kind !== 'death') ||
+    typeof p.clip !== 'string' ||
+    p.clip.length > 100 ||
+    !isNonNegNum(p.time) ||
+    !isNonNegNum(p.rate) ||
+    typeof p.loop !== 'boolean' ||
+    !isNonNegNum(p.unclampedTime) ||
+    typeof p.cut !== 'boolean' ||
+    typeof p.settled !== 'boolean'
+  )
+    return false;
+  const tr = v.transition;
+  if (tr === null) return true;
+  if (!isObj(tr) || !exactKeys(tr, 2) || !isTickVal(tr.startTick) || !Array.isArray(tr.outgoing))
+    return false;
+  const out = tr.outgoing;
+  if (out.length > 64) return false;
+  for (let i = 0; i < out.length; i++) if (!isPoseLayer(out[i])) return false;
+  return true;
+};
+const isStructurePose = (v: unknown): boolean =>
+  isObj(v) &&
+  exactKeys(v, 4) &&
+  (v.kind === 'idle' || v.kind === 'destroyed' || v.kind === 'dead-idle') &&
+  typeof v.clip === 'string' &&
+  v.clip.length <= 100 &&
+  isNonNegNum(v.time) &&
+  typeof v.loop === 'boolean';
+const isSavedPoseFrame = (v: unknown): v is LuxImpactFrame =>
+  isObj(v) &&
+  exactKeys(v, 6) &&
+  isTickVal(v.tick) &&
+  isFiniteNum(v.x) &&
+  isFiniteNum(v.y) &&
+  isFiniteNum(v.facing) &&
+  (v.structurePose === null || isStructurePose(v.structurePose)) &&
+  (v.animationTimeline === null || isAnimationTimeline(v.animationTimeline));
+const isDaybreakFrame = (v: unknown): v is ZenithPoseFrame =>
+  isObj(v) &&
+  exactKeys(v, 7) &&
+  isTickVal(v.tick) &&
+  isFiniteNum(v.x) &&
+  isFiniteNum(v.y) &&
+  isFiniteNum(v.facing) &&
+  (v.structurePose === null || isStructurePose(v.structurePose)) &&
+  (v.animationTimeline === null || isAnimationTimeline(v.animationTimeline)) &&
+  isUniqueAudience(v.audience);
+const isSolarPoseFrame = (v: unknown): v is ZenithPoseFrame & { areaAudience: Team[] } =>
+  isObj(v) &&
+  exactKeys(v, 8) &&
+  isTickVal(v.tick) &&
+  isFiniteNum(v.x) &&
+  isFiniteNum(v.y) &&
+  isFiniteNum(v.facing) &&
+  (v.structurePose === null || isStructurePose(v.structurePose)) &&
+  (v.animationTimeline === null || isAnimationTimeline(v.animationTimeline)) &&
+  isUniqueAudience(v.audience) &&
+  isUniqueAudience(v.areaAudience);
+const isBaronPoseFrame = (v: unknown): v is ZenithPoseFrame =>
+  isObj(v) &&
+  exactKeys(v, 7) &&
+  isTickVal(v.tick) &&
+  isFiniteNum(v.x) &&
+  isFiniteNum(v.y) &&
+  isFiniteNum(v.facing) &&
+  (v.structurePose === null || isStructurePose(v.structurePose)) &&
+  (v.animationTimeline === null || isAnimationTimeline(v.animationTimeline)) &&
+  isOrderedAudience(v.audience);
+const isZenithRootFrame = (v: unknown): v is ZenithPointFrame =>
+  isObj(v) &&
+  exactKeys(v, 5) &&
+  isTickVal(v.tick) &&
+  isFiniteNum(v.x) &&
+  isFiniteNum(v.y) &&
+  isFiniteNum(v.facing) &&
+  isUniqueAudience(v.audience);
+const isZenithFlightFrame = (
+  v: unknown
+): v is { tick: number; x: number; y: number; remaining: number; audience: Team[] } =>
+  isObj(v) &&
+  exactKeys(v, 5) &&
+  isTickVal(v.tick) &&
+  isFiniteNum(v.x) &&
+  isFiniteNum(v.y) &&
+  isFiniteNum(v.remaining) &&
+  v.remaining >= 0 &&
+  v.remaining <= LEONA_SPELLS.e.missile.castRange &&
+  isUniqueAudience(v.audience);
+const isAhriQProjFrame = (
+  v: unknown
+): v is {
+  tick: number;
+  x: number;
+  y: number;
+  facing: number;
+  sourcePoint: Vec2;
+  audience: Team[];
+} =>
+  isObj(v) &&
+  exactKeys(v, 6) &&
+  isTickVal(v.tick) &&
+  isFiniteNum(v.x) &&
+  isFiniteNum(v.y) &&
+  isFiniteNum(v.facing) &&
+  isPoint(v.sourcePoint) &&
+  isAudienceMax2(v.audience);
+const isLuxAttackFrame = (
+  v: unknown
+): v is { tick: number; x: number; y: number; facing: number; trailDistance: number } =>
+  isObj(v) &&
+  exactKeys(v, 5) &&
+  isTickVal(v.tick) &&
+  isFiniteNum(v.x) &&
+  isFiniteNum(v.y) &&
+  isFiniteNum(v.facing) &&
+  isNonNegNum(v.trailDistance);
+const isAnimClock = (v: unknown): v is { startTick: number; previous: number; current: number } =>
+  isObj(v) &&
+  exactKeys(v, 3) &&
+  isTickVal(v.startTick) &&
+  isNonNegNum(v.previous) &&
+  isNonNegNum(v.current);
+const isOrderVal = (v: unknown): v is Order => {
+  if (!isObj(v)) return false;
+  const type = v.type;
+  if (type === 'idle') return exactKeys(v, 1);
+  if (type === 'move' || type === 'attackMove') return exactKeys(v, 2) && isPoint(v.point);
+  if (type === 'attack') return exactKeys(v, 2) && isIdVal(v.target);
+  return false;
+};
+function strictArray<T>(min: number, max: number, check: (item: unknown) => item is T) {
+  return z.custom<T[]>((v) => {
+    if (!Array.isArray(v) || v.length < min || v.length > max) return false;
+    for (let i = 0; i < v.length; i++) if (!check(v[i])) return false;
+    return true;
+  });
+}
+
+const isPosNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
+const isMat16 = (v: unknown): v is number[] => {
+  if (!Array.isArray(v) || v.length !== 16) return false;
+  for (let i = 0; i < 16; i++) if (!isFiniteNum(v[i])) return false;
+  return true;
+};
+const mat16 = z.custom<number[]>(isMat16);
+const parseDeadline = (v: unknown): number | undefined => {
+  if (v === 'Infinity') return Infinity;
+  if (isTickVal(v)) return v;
+  return undefined;
+};
+const UNIT_KIND_SET = new Set<string>([
+  'champion',
+  'melee',
+  'caster',
+  'siege',
+  'super',
+  'turret',
+  'inhibitor',
+  'nexus',
+  'dummy',
+  'monster',
+  'ward',
+]);
+const PLAYABLE_CHAMPION_SET = new Set<string>(PLAYABLE_CHAMPIONS);
+const MONSTER_SPECIES_SET = new Set<string>([
+  'gromp',
+  'blue',
+  'red',
+  'wolf',
+  'wolf-mini',
+  'raptor',
+  'raptor-mini',
+  'krug',
+  'krug-medium',
+  'krug-mini',
+  'scuttler',
+  'baron',
+  'dragon-fire',
+  'dragon-earth',
+  'dragon-water',
+  'dragon-air',
+  'dragon-hextech',
+  'dragon-chemtech',
+  'elder-dragon',
+  'riftherald',
+  'voidgrub',
+]);
+const MONSTER_PHASE_SET = new Set<string>(['spawning', 'idle', 'engaged', 'returning']);
+const MONSTER_SPAWN_CLIP_SET = new Set<string>([
+  'spawn',
+  'spawn_mini1',
+  'spawn_mini2',
+  'north_spawn',
+  'spawn2',
+  'spawn3',
+  'spawn4',
+  'north_spawn2',
+  'north_spawn3',
+  'north_spawn4',
+  'spawn_nj',
+  'spawn_north_jung',
+]);
+const SLOW_KIND_SET = new Set<string>([
+  'frost',
+  'critical-frost',
+  'crystal-arrow',
+  'lucent',
+  'solar-flare',
+  'original',
+  'cinders',
+  'smite',
+  'scorchclaw',
+  ...Object.keys(EXTRA_SLOW_POLICY).filter(isExtraSlowKind),
+]);
+const CINDER_DAMAGE_SET = new Set<number>(
+  Array.from({ length: ABSOLUTE_MAX_LEVEL }, (_, i) =>
+    cinderDamagePerTick(Math.min(MAX_LEVEL, i + 1))
+  )
+);
+const STRUCTURE_ROLE_SET = new Set<string>([
+  'outer-turret',
+  'inner-turret',
+  'inhibitor-turret',
+  'nexus-turret',
+  'inhibitor',
+  'nexus',
+]);
+const LANE_NAME_SET = new Set<string>(['top', 'mid', 'bot']);
+const isRankVal = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 5;
+const isPendingSpawn = (
+  v: unknown
+): v is { tick: number; kind: Exclude<Unit['kind'], 'monster'>; team: Team; lane: number; offset: number } =>
+  isObj(v) &&
+  exactKeys(v, 5) &&
+  isTickVal(v.tick) &&
+  typeof v.kind === 'string' &&
+  v.kind !== 'monster' &&
+  UNIT_KIND_SET.has(v.kind) &&
+  isTeamVal(v.team) &&
+  isTickVal(v.lane) &&
+  isTickVal(v.offset);
+
+function isAttackCycleVal(v: unknown): boolean {
+  if (!isObj(v)) return false;
+  let expected = 3;
+  if (!isTickVal(v.startTick) || !isTickVal(v.endTick) || typeof v.empowered !== 'boolean')
+    return false;
+  if (v.endTick <= v.startTick) return false;
+  if (v.critical !== undefined) {
+    if (v.critical !== true) return false;
+    expected++;
+  }
+  if (v.garenQRank !== undefined) {
+    if (!isRankVal(v.garenQRank)) return false;
+    expected++;
+  }
+  if (v.garenQReleaseTick !== undefined) {
+    if (!isTickVal(v.garenQReleaseTick)) return false;
+    expected++;
+  }
+  if (v.leonaEclipse !== undefined) {
+    if (v.leonaEclipse !== true) return false;
+    expected++;
+  }
+  if (v.leonaQRank !== undefined) {
+    if (!isRankVal(v.leonaQRank)) return false;
+    expected++;
+  }
+  if (v.leonaQStartTick !== undefined) {
+    if (!isTickVal(v.leonaQStartTick)) return false;
+    expected++;
+  }
+  if (v.leonaQReleaseTick !== undefined) {
+    if (!isTickVal(v.leonaQReleaseTick)) return false;
+    expected++;
+  }
+  if (!exactKeys(v, expected)) return false;
+  const leonaCount =
+    (v.leonaQRank !== undefined ? 1 : 0) +
+    (v.leonaQStartTick !== undefined ? 1 : 0) +
+    (v.leonaQReleaseTick !== undefined ? 1 : 0);
+  if (leonaCount !== (v.leonaQRank === undefined ? 0 : 3)) return false;
+  if ((v.garenQRank !== undefined) !== (v.garenQReleaseTick !== undefined)) return false;
+  if (
+    v.garenQReleaseTick !== undefined &&
+    !(
+      (v.garenQReleaseTick as number) > (v.startTick as number) &&
+      (v.garenQReleaseTick as number) < (v.endTick as number)
+    )
+  )
+    return false;
+  return true;
+}
+
+function isUnitVal(v: unknown): v is Unit {
+  if (!isObj(v)) return false;
+  // Required fields (56 total)
+  if (!isIdVal(v.id)) return false;
+  if (typeof v.kind !== 'string' || !UNIT_KIND_SET.has(v.kind)) return false;
+  if (v.team !== 'blue' && v.team !== 'red' && v.team !== 'neutral') return false;
+  if (typeof v.name !== 'string' || v.name.length > 200) return false;
+  if (!isFiniteNum(v.x) || !isFiniteNum(v.y) || !isPoint(v.previous) || !isFiniteNum(v.facing))
+    return false;
+  if (v.animationTimeline !== null && !isAnimationTimeline(v.animationTimeline)) return false;
+  if (v.idleClock !== null && !isAnimClock(v.idleClock)) return false;
+  if (v.runClock !== null && !isAnimClock(v.runClock)) return false;
+  if (
+    !isNonNegNum(v.radius) ||
+    !isNonNegNum(v.hp) ||
+    !isPosNum(v.maxHp) ||
+    !isNonNegNum(v.mana) ||
+    !isNonNegNum(v.maxMana) ||
+    !isNonNegNum(v.damage) ||
+    !isFiniteNum(v.armor) ||
+    !isFiniteNum(v.magicResist) ||
+    !isNonNegNum(v.range) ||
+    !isNonNegNum(v.speed) ||
+    !isTickVal(v.attackPeriod) ||
+    !isTickVal(v.windupTicks) ||
+    !isNonNegNum(v.missileSpeed)
+  )
+    return false;
+  if (!isOrderVal(v.order)) return false;
+  if (!Array.isArray(v.path) || v.path.length > 10000) return false;
+  for (let i = 0; i < v.path.length; i++) if (!isPoint(v.path[i])) return false;
+  if (v.pathTarget !== null && !isPoint(v.pathTarget)) return false;
+  if (v.pathDestination !== null && !isPoint(v.pathDestination)) return false;
+  const nextPathTick = parseDeadline(v.nextPathTick);
+  if (nextPathTick === undefined) return false;
+  if (v.lane !== null && !isTickVal(v.lane)) return false;
+  if (!isTickVal(v.laneWaypoint)) return false;
+  if (v.attackTarget !== null && !isIdVal(v.attackTarget)) return false;
+  if (v.attackCycle !== null && !isAttackCycleVal(v.attackCycle)) return false;
+  let releaseTick: number | null = null;
+  if (v.releaseTick !== null) {
+    const d = parseDeadline(v.releaseTick);
+    if (d === undefined) return false;
+    releaseTick = d;
+  }
+  const nextAttackTick = parseDeadline(v.nextAttackTick);
+  const slowUntil = parseDeadline(v.slowUntil);
+  if (nextAttackTick === undefined || slowUntil === undefined) return false;
+  if (!isFiniteNum(v.slowMultiplier) || v.slowMultiplier < 0 || v.slowMultiplier > 1) return false;
+  if (!Array.isArray(v.slows) || v.slows.length > 10000) return false;
+  for (let i = 0; i < v.slows.length; i++) {
+    const s = v.slows[i];
+    if (
+      !isObj(s) ||
+      !exactKeys(s, 6) ||
+      !isIdVal(s.sourceId) ||
+      typeof s.kind !== 'string' ||
+      !SLOW_KIND_SET.has(s.kind) ||
+      !isTickVal(s.startTick) ||
+      !isTickVal(s.endTick) ||
+      !isFiniteNum(s.startMultiplier) ||
+      s.startMultiplier < 0 ||
+      s.startMultiplier >= 1 ||
+      !isFiniteNum(s.endMultiplier) ||
+      s.endMultiplier < 0 ||
+      s.endMultiplier > 1 ||
+      s.endTick <= s.startTick ||
+      s.endMultiplier < s.startMultiplier
+    )
+      return false;
+  }
+  if (v.criticalSlow !== null) {
+    const cs = v.criticalSlow;
+    if (
+      !isObj(cs) ||
+      !exactKeys(cs, 4) ||
+      typeof cs.startTick !== 'number' ||
+      !Number.isInteger(cs.startTick) ||
+      cs.startTick < 0 ||
+      typeof cs.endTick !== 'number' ||
+      !Number.isInteger(cs.endTick) ||
+      cs.endTick < 0 ||
+      !isFiniteNum(cs.startMultiplier) ||
+      cs.startMultiplier < 0 ||
+      cs.startMultiplier > 1 ||
+      !isFiniteNum(cs.endMultiplier) ||
+      cs.endMultiplier < 0 ||
+      cs.endMultiplier > 1 ||
+      cs.endTick <= cs.startTick ||
+      cs.startMultiplier > cs.endMultiplier
+    )
+      return false;
+  }
+  if (v.charm !== null) {
+    const ch = v.charm;
+    if (
+      !isObj(ch) ||
+      !exactKeys(ch, 5) ||
+      !isIdVal(ch.sourceId) ||
+      !isRankVal(ch.rank) ||
+      !isTickVal(ch.startTick) ||
+      !isTickVal(ch.endTick) ||
+      typeof ch.tenacityApplied !== 'boolean'
+    )
+      return false;
+  }
+  const stunUntil = parseDeadline(v.stunUntil);
+  const rootUntil = parseDeadline(v.rootUntil);
+  const silenceUntil = parseDeadline(v.silenceUntil);
+  if (stunUntil === undefined || rootUntil === undefined || silenceUntil === undefined)
+    return false;
+  if (!Array.isArray(v.shields) || v.shields.length > 10000) return false;
+  for (let i = 0; i < v.shields.length; i++) {
+    const sh = v.shields[i];
+    if (!isObj(sh) || !isIdVal(sh.sourceId) || !isPosNum(sh.amount) || !isTickVal(sh.endTick))
+      return false;
+    let shKeys = 3;
+    if (sh.prismaticCastTick !== undefined) {
+      if (!isTickVal(sh.prismaticCastTick)) return false;
+      shKeys++;
+    }
+    if (sh.companionGrantTick !== undefined) {
+      if (!isTickVal(sh.companionGrantTick)) return false;
+      shKeys++;
+    }
+    if (sh.blackShield !== undefined) {
+      if (sh.blackShield !== true) return false;
+      shKeys++;
+    }
+    if (sh.mountainSoul !== undefined) {
+      if (sh.mountainSoul !== true) return false;
+      shKeys++;
+    }
+    if (!exactKeys(sh, shKeys)) return false;
+  }
+  if (!Array.isArray(v.illumination) || v.illumination.length > 10000) return false;
+  for (let i = 0; i < v.illumination.length; i++) {
+    const il = v.illumination[i];
+    if (!isObj(il) || !exactKeys(il, 2) || !isIdVal(il.sourceId) || !isTickVal(il.endTick))
+      return false;
+  }
+  if (v.sunlight !== null) {
+    const sl = v.sunlight;
+    if (
+      !isObj(sl) ||
+      !exactKeys(sl, 3) ||
+      !isIdVal(sl.sourceId) ||
+      !isTickVal(sl.startTick) ||
+      !isTickVal(sl.endTick)
+    )
+      return false;
+  }
+  if (!Array.isArray(v.scorchclawBurns) || v.scorchclawBurns.length > 10) return false;
+  for (let i = 0; i < v.scorchclawBurns.length; i++) {
+    const sb = v.scorchclawBurns[i];
+    if (
+      !isObj(sb) ||
+      !exactKeys(sb, 6) ||
+      !isIdVal(sb.sourceId) ||
+      !isTickVal(sb.startTick) ||
+      !isTickVal(sb.endTick) ||
+      !isTickVal(sb.nextTick) ||
+      !isPosNum(sb.capturedMaxHp) ||
+      !isPosNum(sb.damagePerTick)
+    )
+      return false;
+  }
+  if (v.cinderBurn !== null) {
+    const cb = v.cinderBurn;
+    if (
+      !isObj(cb) ||
+      !exactKeys(cb, 6) ||
+      !isIdVal(cb.sourceId) ||
+      !isTickVal(cb.phaseTick) ||
+      !isTickVal(cb.appliedTick) ||
+      !isTickVal(cb.endTick) ||
+      !isTickVal(cb.nextTick) ||
+      typeof cb.damagePerTick !== 'number' ||
+      !CINDER_DAMAGE_SET.has(cb.damagePerTick)
+    )
+      return false;
+  }
+  if (!Array.isArray(v.garenEShreds) || v.garenEShreds.length > 10000) return false;
+  for (let i = 0; i < v.garenEShreds.length; i++) {
+    const gs = v.garenEShreds[i];
+    if (
+      !isObj(gs) ||
+      !exactKeys(gs, 3) ||
+      !isIdVal(gs.sourceId) ||
+      !isTickVal(gs.startTick) ||
+      !isTickVal(gs.endTick)
+    )
+      return false;
+  }
+  if (!isTickVal(v.summonerHealReductionUntil)) return false;
+  const summonerHealSpeedUntil = parseDeadline(v.summonerHealSpeedUntil);
+  if (summonerHealSpeedUntil === undefined) return false;
+  if (v.deadAt !== null && !isTickVal(v.deadAt)) return false;
+  if (typeof v.ai !== 'boolean' || typeof v.aiRetreating !== 'boolean') return false;
+  const nextThink = parseDeadline(v.nextThink);
+  if (nextThink === undefined) return false;
+  let respawnTick: number | null = null;
+  if (v.respawnTick !== null) {
+    const d = parseDeadline(v.respawnTick);
+    if (d === undefined) return false;
+    respawnTick = d;
+  }
+
+  // Optional fields (23 possible)
+  let expected = 56;
+  let wardExpire: number | undefined;
+  let wardReveal: number | undefined;
+  if (v.ward !== undefined) {
+    const w = v.ward;
+    if (!isObj(w) || !isIdVal(w.ownerId) || !isTickVal(w.createdTick)) return false;
+    wardExpire = parseDeadline(w.expireTick);
+    wardReveal = parseDeadline(w.revealUntil);
+    if (wardExpire === undefined || wardReveal === undefined) return false;
+    let wKeys = 4;
+    if (w.variant !== undefined) {
+      if (w.variant !== 'farsight' && w.variant !== 'control') return false;
+      wKeys++;
+    }
+    if (w.faelightId !== undefined) {
+      if (typeof w.faelightId !== 'string' || w.faelightId.length > 64) return false;
+      wKeys++;
+    }
+    if (!exactKeys(w, wKeys)) return false;
+    expected++;
+  }
+  if (v.champion !== undefined) {
+    if (typeof v.champion !== 'string' || !PLAYABLE_CHAMPION_SET.has(v.champion)) return false;
+    expected++;
+  }
+  if (v.monster !== undefined) {
+    const m = v.monster;
+    if (
+      !isObj(m) ||
+      typeof m.species !== 'string' ||
+      !MONSTER_SPECIES_SET.has(m.species) ||
+      !isPoint(m.home) ||
+      typeof m.phase !== 'string' ||
+      !MONSTER_PHASE_SET.has(m.phase) ||
+      (m.targetId !== null && !isIdVal(m.targetId))
+    )
+      return false;
+    let mKeys = 5;
+    if (m.spawn !== null) {
+      const sp = m.spawn;
+      if (
+        !isObj(sp) ||
+        !exactKeys(sp, 3) ||
+        !isTickVal(sp.startTick) ||
+        !isTickVal(sp.readyTick) ||
+        typeof sp.clip !== 'string' ||
+        !MONSTER_SPAWN_CLIP_SET.has(sp.clip)
+      )
+        return false;
+    }
+    if (m.scuttle !== undefined) {
+      const sc = m.scuttle;
+      if (
+        !isObj(sc) ||
+        !exactKeys(sc, 7) ||
+        (sc.river !== 'dragon' && sc.river !== 'baron') ||
+        typeof sc.destination !== 'number' ||
+        !Number.isInteger(sc.destination) ||
+        sc.destination < 0 ||
+        sc.destination > 4 ||
+        (sc.direction !== -1 && sc.direction !== 1) ||
+        !isTickVal(sc.nextThinkTick) ||
+        (sc.grazeUntil !== null && !isTickVal(sc.grazeUntil)) ||
+        (sc.fleeUntil !== null && !isTickVal(sc.fleeUntil)) ||
+        (sc.lastDamageTick !== null && !isTickVal(sc.lastDamageTick))
+      )
+        return false;
+      mKeys++;
+    }
+    if (!exactKeys(m, mKeys)) return false;
+    expected++;
+  }
+  if (v.goldBounty !== undefined) {
+    if (!isNonNegNum(v.goldBounty)) return false;
+    expected++;
+  }
+  if (v.experienceBounty !== undefined) {
+    if (!isNonNegNum(v.experienceBounty)) return false;
+    expected++;
+  }
+  if (v.corpseLifetimeTicks !== undefined) {
+    if (!isTickVal(v.corpseLifetimeTicks)) return false;
+    expected++;
+  }
+  if (v.hemorrhage !== undefined) {
+    const h = v.hemorrhage;
+    if (
+      !isObj(h) ||
+      !exactKeys(h, 4) ||
+      !isIdVal(h.sourceId) ||
+      !isRankVal(h.stacks) ||
+      !isTickVal(h.endTick) ||
+      !isTickVal(h.nextTick)
+    )
+      return false;
+    expected++;
+  }
+  if (v.essenceFlux !== undefined) {
+    const ef = v.essenceFlux;
+    if (
+      !isObj(ef) ||
+      !exactKeys(ef, 3) ||
+      !isIdVal(ef.sourceId) ||
+      !isRankVal(ef.rank) ||
+      !isTickVal(ef.endTick)
+    )
+      return false;
+    expected++;
+  }
+  if (v.cleaverStacks !== undefined) {
+    if (
+      typeof v.cleaverStacks !== 'number' ||
+      !Number.isInteger(v.cleaverStacks) ||
+      v.cleaverStacks < 0 ||
+      v.cleaverStacks > 5
+    )
+      return false;
+    expected++;
+  }
+  if (v.cleaverUntilTick !== undefined) {
+    if (!isTickVal(v.cleaverUntilTick)) return false;
+    expected++;
+  }
+  if (v.liandryBurn !== undefined) {
+    const lb = v.liandryBurn;
+    if (
+      !isObj(lb) ||
+      !exactKeys(lb, 3) ||
+      !isIdVal(lb.sourceId) ||
+      !isTickVal(lb.endTick) ||
+      !isTickVal(lb.nextTick)
+    )
+      return false;
+    expected++;
+  }
+  if (v.grievousWoundsUntil !== undefined) {
+    if (!isTickVal(v.grievousWoundsUntil)) return false;
+    expected++;
+  }
+  if (v.viArmorShredUntil !== undefined) {
+    if (!isTickVal(v.viArmorShredUntil)) return false;
+    expected++;
+  }
+  if (v.ptaExposedUntil !== undefined) {
+    if (!isTickVal(v.ptaExposedUntil)) return false;
+    expected++;
+  }
+  if (v.voidTouchBurn !== undefined) {
+    const vb = v.voidTouchBurn;
+    if (
+      !isObj(vb) ||
+      !isIdVal(vb.sourceId) ||
+      !isPosNum(vb.dps) ||
+      !isTickVal(vb.endTick) ||
+      !isTickVal(vb.nextTick)
+    )
+      return false;
+    let vbKeys = 4;
+    if (vb.intervalTicks !== undefined) {
+      if (vb.intervalTicks !== EPIC_OBJECTIVE_TIMING.voidTouchTickInterval) return false;
+      vbKeys++;
+    }
+    if (!exactKeys(vb, vbKeys)) return false;
+    expected++;
+  }
+  if (v.elderBurn !== undefined) {
+    const eb = v.elderBurn;
+    if (
+      !isObj(eb) ||
+      !exactKeys(eb, 4) ||
+      !isIdVal(eb.sourceId) ||
+      !isPosNum(eb.dps) ||
+      !isTickVal(eb.endTick) ||
+      !isTickVal(eb.nextTick)
+    )
+      return false;
+    expected++;
+  }
+  if (v.dariusWRefundPending !== undefined) {
+    const dw = v.dariusWRefundPending;
+    if (
+      !isObj(dw) ||
+      !exactKeys(dw, 3) ||
+      !isIdVal(dw.casterId) ||
+      !isTickVal(dw.tick) ||
+      !isRankVal(dw.rank)
+    )
+      return false;
+    expected++;
+  }
+  if (v.lastCombatTick !== undefined) {
+    if (!isTickVal(v.lastCombatTick)) return false;
+    expected++;
+  }
+  if (v.summonedObjective !== undefined) {
+    if (v.summonedObjective !== 'voidmite' && v.summonedObjective !== 'rift-herald') return false;
+    expected++;
+  }
+  if (v.structureTransform !== undefined) {
+    if (!isMat16(v.structureTransform)) return false;
+    expected++;
+  }
+  if (v.structureKnowledge !== undefined) {
+    const sk = v.structureKnowledge;
+    if (
+      !isObj(sk) ||
+      !exactKeys(sk, 2) ||
+      (sk.blue !== null && !isTickVal(sk.blue)) ||
+      (sk.red !== null && !isTickVal(sk.red))
+    )
+      return false;
+    expected++;
+  }
+  if (v.structureIdle !== undefined) {
+    const si = v.structureIdle;
+    if (
+      !isObj(si) ||
+      !exactKeys(si, 2) ||
+      !isTickVal(si.startTick) ||
+      !isObj(si.observedStartTicks) ||
+      !exactKeys(si.observedStartTicks, 2) ||
+      !isTickVal(si.observedStartTicks.blue) ||
+      !isTickVal(si.observedStartTicks.red)
+    )
+      return false;
+    expected++;
+  }
+  if (v.structure !== undefined) {
+    const st = v.structure;
+    if (
+      !isObj(st) ||
+      !exactKeys(st, 4) ||
+      typeof st.role !== 'string' ||
+      !STRUCTURE_ROLE_SET.has(st.role) ||
+      (st.lane !== null && (typeof st.lane !== 'string' || !LANE_NAME_SET.has(st.lane))) ||
+      !isNonNegNum(st.healthBarHeight) ||
+      !isNonNegNum(st.regenPerSecond)
+    )
+      return false;
+    expected++;
+  }
+  if (!exactKeys(v, expected)) return false;
+
+  // Unit-level refinements
+  if ((v.kind === 'champion') !== (v.champion !== undefined)) return false;
+  if (v.hp > v.maxHp || v.mana > v.maxMana) return false;
+  const ac = v.attackCycle as Unit['attackCycle'];
+  if (ac) {
+    if (ac.empowered && v.champion !== 'ashe') return false;
+    if (ac.garenQRank !== undefined && v.champion !== 'garen') return false;
+    if (ac.critical && v.kind !== 'champion') return false;
+    if (ac.leonaEclipse && (v.champion !== 'leona' || ac.critical || ac.leonaQRank !== undefined))
+      return false;
+    if (ac.leonaQRank !== undefined && v.champion !== 'leona') return false;
+  }
+  if ((v.kind === 'monster') !== (v.team === 'neutral') || (v.kind === 'monster') !== !!v.monster)
+    return false;
+  const mon = v.monster as Unit['monster'];
+  if (mon) {
+    if (
+      v.ai ||
+      v.lane !== null ||
+      respawnTick !== null ||
+      v.structure ||
+      v.structureTransform ||
+      v.structureKnowledge ||
+      v.structureIdle ||
+      (mon.phase === 'engaged') !== (mon.targetId !== null)
+    )
+      return false;
+    const ord = v.order as Order;
+    if (v.charm) {
+      if (releaseTick !== null || ac !== null || (ord.type !== 'idle' && ord.type !== 'move'))
+        return false;
+    } else if (mon.species === 'scuttler') {
+      if (ord.type !== 'idle' && ord.type !== 'move') return false;
+    } else if (mon.phase === 'engaged') {
+      if (ord.type !== 'idle' && ord.type !== 'attack') return false;
+    } else {
+      if (releaseTick !== null || ac !== null) return false;
+      if (mon.phase === 'idle' || mon.phase === 'spawning') {
+        if (ord.type !== 'idle') return false;
+      } else if (
+        ord.type !== 'move' ||
+        ord.point.x !== mon.home.x ||
+        ord.point.y !== mon.home.y
+      ) {
+        return false;
+      }
+    }
+  }
+
+  // Normalize 'Infinity' deadlines to numeric Infinity in-place on freshly JSON.parse'd objects.
+  if (v.nextPathTick === 'Infinity') v.nextPathTick = nextPathTick;
+  if (v.releaseTick === 'Infinity') v.releaseTick = releaseTick;
+  if (v.nextAttackTick === 'Infinity') v.nextAttackTick = nextAttackTick;
+  if (v.slowUntil === 'Infinity') v.slowUntil = slowUntil;
+  if (v.stunUntil === 'Infinity') v.stunUntil = stunUntil;
+  if (v.rootUntil === 'Infinity') v.rootUntil = rootUntil;
+  if (v.silenceUntil === 'Infinity') v.silenceUntil = silenceUntil;
+  if (v.summonerHealSpeedUntil === 'Infinity') v.summonerHealSpeedUntil = summonerHealSpeedUntil;
+  if (v.nextThink === 'Infinity') v.nextThink = nextThink;
+  if (v.respawnTick === 'Infinity') v.respawnTick = respawnTick;
+  if (v.ward !== undefined) {
+    const w = v.ward as Record<string, unknown>;
+    if (w.expireTick === 'Infinity') w.expireTick = wardExpire;
+    if (w.revealUntil === 'Infinity') w.revealUntil = wardReveal;
+  }
+  return true;
+}
+
+const uniqueAudience = z.custom<Team[]>(isUniqueAudience);
+const audienceMax2 = z.custom<Team[]>(isAudienceMax2);
+const animationTimeline = z.custom<AnimationTimeline>(isAnimationTimeline);
+const savedPoseFrame = z.custom<LuxImpactFrame>(isSavedPoseFrame);
+const deadline: z.ZodType<number> = z.unknown().transform((v, ctx) => {
+  if (v === 'Infinity') return Infinity;
+  if (isTickVal(v)) return v;
+  ctx.addIssue({ code: 'custom', message: 'Invalid deadline' });
+  return z.NEVER;
 });
-const animationTimeline = z.strictObject({
-  tick,
-  primary: z.strictObject({
-    kind: z.enum(['spawn', 'cast', 'recall', 'attack', 'run', 'idle', 'death']),
-    clip: z.string().max(100),
-    time: nonnegative,
-    rate: nonnegative,
-    loop: z.boolean(),
-    unclampedTime: nonnegative,
-    cut: z.boolean(),
-    settled: z.boolean(),
-  }),
-  transition: z.strictObject({ startTick: tick, outgoing: z.array(poseLayer).max(64) }).nullable(),
-});
-const savedPoseFrame = z.strictObject({
-  tick,
-  x: z.number(),
-  y: z.number(),
-  facing: z.number(),
-  structurePose: z
-    .strictObject({
-      kind: z.enum(['idle', 'destroyed', 'dead-idle']),
-      clip: z.string().max(100),
-      time: nonnegative,
-      loop: z.boolean(),
-    })
-    .nullable(),
-  animationTimeline: animationTimeline.nullable(),
-});
-const deadline = z.union([tick, z.literal('Infinity').transform(() => Infinity)]);
 // A captured recharge may outlive a sale, quest, drake or rune change. Accept every
 // duration produced by integer haste in 0..300 across up to 7 slots.
 const reachableHaste = Array.from({ length: 301 }, (_, i) => i);
@@ -297,16 +1151,16 @@ const rechargeDurations = new Set(
 );
 const team = z.enum(['blue', 'red']);
 const faction = z.enum(['blue', 'red', 'neutral']);
-const point = z.strictObject({ x: z.number(), y: z.number() });
+const point = z.custom<Vec2>(isPoint);
 const eVisualPose = z.strictObject({
   tick,
   point,
   facing: z.number(),
   radius: z.number().positive(),
-  audience: z.array(team).max(2),
+  audience: audienceMax2,
   animationTimeline: animationTimeline.nullable(),
 });
-const rVisualAnchor = z.strictObject({ tick, point, audience: z.array(team).max(2) });
+const rVisualAnchor = z.strictObject({ tick, point, audience: audienceMax2 });
 const rVisualFrame = z.strictObject({ ...rVisualAnchor.shape, previous: point });
 const rVisualActorEnd = z.strictObject({
   tick,
@@ -337,385 +1191,12 @@ const kind = z.enum([
   'ward',
 ]);
 const ability = z.enum(['q', 'w', 'e', 'r', 'd', 'f']);
-const order: z.ZodType<Order> = z.discriminatedUnion('type', [
-  z.strictObject({ type: z.literal('idle') }),
-  z.strictObject({ type: z.enum(['move', 'attackMove']), point }),
-  z.strictObject({ type: z.literal('attack'), target: id }),
-]);
-const unit = z
-  .strictObject({
-    id,
-    kind,
-    ward: z
-      .strictObject({
-        ownerId: id,
-        createdTick: tick,
-        expireTick: deadline,
-        revealUntil: deadline,
-        variant: z.enum(['farsight', 'control']).optional(),
-        faelightId: z.string().max(64).optional(),
-      })
-      .optional(),
-    champion: z.enum(PLAYABLE_CHAMPIONS).optional(),
-    team: faction,
-    monster: z
-      .strictObject({
-        species: z.enum([
-          'gromp',
-          'blue',
-          'red',
-          'wolf',
-          'wolf-mini',
-          'raptor',
-          'raptor-mini',
-          'krug',
-          'krug-medium',
-          'krug-mini',
-          'scuttler',
-          'baron',
-          'dragon-fire',
-          'dragon-earth',
-          'dragon-water',
-          'dragon-air',
-          'dragon-hextech',
-          'dragon-chemtech',
-          'elder-dragon',
-          'riftherald',
-          'voidgrub',
-        ]),
-        scuttle: z
-          .strictObject({
-            river: z.enum(['dragon', 'baron']),
-            destination: z.number().int().min(0).max(4),
-            direction: z.union([z.literal(-1), z.literal(1)]),
-            nextThinkTick: tick,
-            grazeUntil: tick.nullable(),
-            fleeUntil: tick.nullable(),
-            lastDamageTick: tick.nullable(),
-          })
-          .optional(),
-        home: point,
-        phase: z.enum(['spawning', 'idle', 'engaged', 'returning']),
-        targetId: id.nullable(),
-        spawn: z
-          .strictObject({
-            startTick: tick,
-            readyTick: tick,
-            clip: z.enum([
-              'spawn',
-              'spawn_mini1',
-              'spawn_mini2',
-              'north_spawn',
-              'spawn2',
-              'spawn3',
-              'spawn4',
-              'north_spawn2',
-              'north_spawn3',
-              'north_spawn4',
-              'spawn_nj',
-              'spawn_north_jung',
-            ]),
-          })
-          .nullable(),
-      })
-      .optional(),
-    name: z.string().max(200),
-    x: z.number(),
-    y: z.number(),
-    previous: point,
-    facing: z.number(),
-    animationTimeline: animationTimeline.nullable(),
-    idleClock: z
-      .strictObject({ startTick: tick, previous: nonnegative, current: nonnegative })
-      .nullable(),
-    runClock: z
-      .strictObject({ startTick: tick, previous: nonnegative, current: nonnegative })
-      .nullable(),
-    radius: nonnegative,
-    hp: nonnegative,
-    maxHp: z.number().positive(),
-    mana: nonnegative,
-    maxMana: nonnegative,
-    damage: nonnegative,
-    armor: z.number(),
-    magicResist: z.number(),
-    range: nonnegative,
-    speed: nonnegative,
-    attackPeriod: tick,
-    windupTicks: tick,
-    missileSpeed: nonnegative,
-    goldBounty: nonnegative.optional(),
-    experienceBounty: nonnegative.optional(),
-    corpseLifetimeTicks: tick.optional(),
-    order,
-    path: z.array(point).max(10000),
-    pathTarget: point.nullable(),
-    pathDestination: point.nullable(),
-    nextPathTick: deadline,
-    lane: tick.nullable(),
-    laneWaypoint: tick,
-    attackTarget: id.nullable(),
-    attackCycle: z
-      .strictObject({
-        startTick: tick,
-        endTick: tick,
-        empowered: z.boolean(),
-        critical: z.literal(true).optional(),
-        garenQRank: z.number().int().min(1).max(5).optional(),
-        garenQReleaseTick: tick.optional(),
-        leonaEclipse: z.literal(true).optional(),
-        leonaQRank: z.number().int().min(1).max(5).optional(),
-        leonaQStartTick: tick.optional(),
-        leonaQReleaseTick: tick.optional(),
-      })
-      .refine((cycle) => cycle.endTick > cycle.startTick, 'Invalid attack cycle')
-      .refine(
-        (cycle) =>
-          [cycle.leonaQRank, cycle.leonaQStartTick, cycle.leonaQReleaseTick].filter(
-            (v) => v !== undefined
-          ).length === (cycle.leonaQRank === undefined ? 0 : 3),
-        'Incomplete Daybreak attack'
-      )
-      .refine(
-        (cycle) => (cycle.garenQRank !== undefined) === (cycle.garenQReleaseTick !== undefined),
-        'Missing Decisive Strike release'
-      )
-      .refine(
-        (cycle) =>
-          cycle.garenQReleaseTick === undefined ||
-          (cycle.garenQReleaseTick > cycle.startTick && cycle.garenQReleaseTick < cycle.endTick),
-        'Invalid Decisive Strike release'
-      )
-      .nullable(),
-    releaseTick: deadline.nullable(),
-    nextAttackTick: deadline,
-    slowUntil: deadline,
-    slowMultiplier: z.number().min(0).max(1),
-    slows: z
-      .array(
-        z
-          .strictObject({
-            sourceId: id,
-            kind: z.enum([
-              'frost',
-              'critical-frost',
-              'crystal-arrow',
-              'lucent',
-              'solar-flare',
-              'original',
-              'cinders',
-              'smite',
-              'scorchclaw',
-              ...Object.keys(EXTRA_SLOW_POLICY).filter(isExtraSlowKind),
-            ]),
-            startTick: tick,
-            endTick: tick,
-            startMultiplier: z.number().min(0).lt(1),
-            endMultiplier: z.number().min(0).max(1),
-          })
-          .refine((s) => s.endTick > s.startTick && s.endMultiplier >= s.startMultiplier)
-      )
-      .max(10000),
-    criticalSlow: z
-      .strictObject({
-        startTick: z.number().int().nonnegative(),
-        endTick: z.number().int().nonnegative(),
-        startMultiplier: z.number().min(0).max(1),
-        endMultiplier: z.number().min(0).max(1),
-      })
-      .refine(
-        (effect) =>
-          effect.endTick > effect.startTick && effect.startMultiplier <= effect.endMultiplier
-      )
-      .nullable(),
-    charm: z
-      .strictObject({
-        sourceId: id,
-        rank: z.number().int().min(1).max(5),
-        startTick: tick,
-        endTick: tick,
-        tenacityApplied: z.boolean(),
-      })
-      .nullable(),
-    stunUntil: deadline,
-    rootUntil: deadline,
-    silenceUntil: deadline,
-    shields: z
-      .array(
-        z.strictObject({
-          sourceId: id,
-          amount: z.number().positive(),
-          endTick: tick,
-          prismaticCastTick: tick.optional(),
-          companionGrantTick: tick.optional(),
-          blackShield: z.literal(true).optional(),
-          mountainSoul: z.literal(true).optional(),
-        })
-      )
-      .max(10000),
-    hemorrhage: z
-      .strictObject({
-        sourceId: id,
-        stacks: z.number().int().min(1).max(5),
-        endTick: tick,
-        nextTick: tick,
-      })
-      .optional(),
-    essenceFlux: z
-      .strictObject({
-        sourceId: id,
-        rank: z.number().int().min(1).max(5),
-        endTick: tick,
-      })
-      .optional(),
-    cleaverStacks: z.number().int().min(0).max(5).optional(),
-    cleaverUntilTick: tick.optional(),
-    liandryBurn: z.strictObject({ sourceId: id, endTick: tick, nextTick: tick }).optional(),
-    grievousWoundsUntil: tick.optional(),
-    viArmorShredUntil: tick.optional(),
-    ptaExposedUntil: tick.optional(),
-    voidTouchBurn: z
-      .strictObject({
-        sourceId: id,
-        dps: z.number().positive(),
-        endTick: tick,
-        nextTick: tick,
-        intervalTicks: z.literal(EPIC_OBJECTIVE_TIMING.voidTouchTickInterval).optional(),
-      })
-      .optional(),
-    elderBurn: z
-      .strictObject({ sourceId: id, dps: z.number().positive(), endTick: tick, nextTick: tick })
-      .optional(),
-    dariusWRefundPending: z
-      .strictObject({ casterId: id, tick, rank: z.number().int().min(1).max(5) })
-      .optional(),
-    lastCombatTick: tick.optional(),
-    summonedObjective: z.enum(['voidmite', 'rift-herald']).optional(),
-    illumination: z.array(z.strictObject({ sourceId: id, endTick: tick })).max(10000),
-    sunlight: z.strictObject({ sourceId: id, startTick: tick, endTick: tick }).nullable(),
-    scorchclawBurns: z
-      .array(
-        z.strictObject({
-          sourceId: id,
-          startTick: tick,
-          endTick: tick,
-          nextTick: tick,
-          capturedMaxHp: z.number().finite().positive(),
-          damagePerTick: z.number().finite().positive(),
-        })
-      )
-      .max(10),
-    cinderBurn: z
-      .strictObject({
-        sourceId: id,
-        phaseTick: tick,
-        appliedTick: tick,
-        endTick: tick,
-        nextTick: tick,
-        damagePerTick: z
-          .number()
-          .refine((v) =>
-            Array.from({ length: ABSOLUTE_MAX_LEVEL }, (_, i) =>
-              cinderDamagePerTick(Math.min(MAX_LEVEL, i + 1))
-            ).includes(v)
-          ),
-      })
-      .nullable(),
-    garenEShreds: z
-      .array(z.strictObject({ sourceId: id, startTick: tick, endTick: tick }))
-      .max(10000),
-    summonerHealReductionUntil: tick,
-    summonerHealSpeedUntil: deadline,
-    deadAt: tick.nullable(),
-    ai: z.boolean(),
-    aiRetreating: z.boolean(),
-    nextThink: deadline,
-    respawnTick: deadline.nullable(),
-    structureTransform: z.array(z.number()).length(16).optional(),
-    structureKnowledge: z.strictObject({ blue: tick.nullable(), red: tick.nullable() }).optional(),
-    structureIdle: z
-      .strictObject({
-        startTick: tick,
-        observedStartTicks: z.strictObject({ blue: tick, red: tick }),
-      })
-      .optional(),
-    structure: z
-      .strictObject({
-        role: z.enum([
-          'outer-turret',
-          'inner-turret',
-          'inhibitor-turret',
-          'nexus-turret',
-          'inhibitor',
-          'nexus',
-        ]),
-        lane: z.enum(['top', 'mid', 'bot']).nullable(),
-        healthBarHeight: nonnegative,
-        regenPerSecond: nonnegative,
-      })
-      .optional(),
-  })
-  .refine(
-    (u) => (u.kind === 'champion') === (u.champion !== undefined),
-    'Invalid champion identity'
-  )
-  .refine((u) => u.hp <= u.maxHp && u.mana <= u.maxMana, 'Invalid unit resources')
-  .refine((u) => !u.attackCycle?.empowered || u.champion === 'ashe', 'Invalid empowered attacker')
-  .refine(
-    (u) => u.attackCycle?.garenQRank === undefined || u.champion === 'garen',
-    'Invalid Decisive Strike attacker'
-  )
-  .refine((u) => !u.attackCycle?.critical || u.kind === 'champion', 'Invalid critical attacker')
-  .refine(
-    (u) =>
-      !u.attackCycle?.leonaEclipse ||
-      (u.champion === 'leona' && !u.attackCycle.critical && u.attackCycle.leonaQRank === undefined),
-    'Invalid Eclipse attack clip'
-  )
-  .refine(
-    (u) => u.attackCycle?.leonaQRank === undefined || u.champion === 'leona',
-    'Invalid Daybreak attacker'
-  )
-  .refine(
-    (u) =>
-      (u.kind === 'monster') === (u.team === 'neutral') && (u.kind === 'monster') === !!u.monster,
-    'Invalid neutral faction'
-  )
-  .refine(
-    (u) =>
-      !u.monster ||
-      (!u.ai &&
-        u.lane === null &&
-        u.respawnTick === null &&
-        !u.structure &&
-        !u.structureTransform &&
-        !u.structureKnowledge &&
-        !u.structureIdle &&
-        (u.monster.phase === 'engaged') === (u.monster.targetId !== null)),
-    'Invalid neutral lifecycle'
-  )
-  .refine((u) => {
-    if (!u.monster) return true;
-    if (u.charm)
-      return (
-        u.releaseTick === null &&
-        u.attackCycle === null &&
-        (u.order.type === 'idle' || u.order.type === 'move')
-      );
-    if (u.monster.species === 'scuttler') return u.order.type === 'idle' || u.order.type === 'move';
-    if (u.monster.phase === 'engaged') return u.order.type === 'idle' || u.order.type === 'attack';
-    if (u.releaseTick !== null || u.attackCycle !== null) return false;
-    return u.monster.phase === 'idle' || u.monster.phase === 'spawning'
-      ? u.order.type === 'idle'
-      : u.order.type === 'move' &&
-          u.order.point.x === u.monster.home.x &&
-          u.order.point.y === u.monster.home.y;
-  }, 'Invalid neutral order') as z.ZodType<Unit>;
+const order: z.ZodType<Order> = z.custom<Order>(isOrderVal);
 const inventorySchema = z
   .array(
     z
       .string()
-      .refine((value) => ITEMS.some((item) => item.id === value))
+      .refine((value) => ITEM_ID_SET.has(value))
       .nullable()
   )
   .max(CARRY_QUEST_INVENTORY_SLOTS)
@@ -731,12 +1212,7 @@ const inventorySchema = z
     (items) => items.filter((item) => item === 'infinity-edge').length <= 1,
     'Only one Infinity Edge is ownable'
   );
-const daybreakFrame = savedPoseFrame.extend({
-  audience: z
-    .array(team)
-    .max(2)
-    .refine((v) => new Set(v).size === v.length),
-});
+const daybreakFrame = z.custom<ZenithPoseFrame>(isDaybreakFrame);
 const daybreakRig = z.enum([
   ...Object.keys(MOBILE_CLIP_DURATIONS),
   ...Object.keys(STRUCTURE_ANIMATION_PROFILES),
@@ -749,16 +1225,7 @@ const attackRig = z.enum([
     ...Object.keys(STRUCTURE_ANIMATION_PROFILES),
   ]),
 ] as [string, ...string[]]);
-const zenithRootFrame = z.strictObject({
-  tick,
-  x: z.number(),
-  y: z.number(),
-  facing: z.number(),
-  audience: z
-    .array(team)
-    .max(2)
-    .refine((v) => new Set(v).size === v.length),
-});
+const zenithRootFrame = z.custom<ZenithPointFrame>(isZenithRootFrame);
 const zenithDashEnd = z.enum(['arrived', 'control', 'target-lost', 'flash', 'death', 'match-end']);
 const zenithFlightTicks = Math.ceil(
   (LEONA_SPELLS.e.missile.castRange * TICK_RATE) / LEONA_SPELLS.e.missile.speed
@@ -947,13 +1414,13 @@ const player: z.ZodType<PlayerState> = z
           endTick: tick,
           rank: z.number().int().min(1).max(5),
           origin: point,
-          castAudience: daybreakFrame.shape.audience,
+          castAudience: uniqueAudience,
           stop: z
             .strictObject({
               tick,
               reason: z.enum(['complete', 'order', 'control', 'mana', 'death', 'victory']),
               point,
-              audience: daybreakFrame.shape.audience,
+              audience: uniqueAudience,
             })
             .nullable(),
         })
@@ -965,7 +1432,7 @@ const player: z.ZodType<PlayerState> = z
           startTick: tick,
           endTick: tick,
           rank: z.number().int().min(1).max(5),
-          audience: daybreakFrame.shape.audience,
+          audience: uniqueAudience,
           stopTick: tick.nullable(),
           stopReason: z
             .enum(['complete', 'order', 'control', 'mana', 'death', 'victory'])
@@ -979,7 +1446,7 @@ const player: z.ZodType<PlayerState> = z
                 x: z.number(),
                 y: z.number(),
                 facing: z.number(),
-                audience: daybreakFrame.shape.audience,
+                audience: uniqueAudience,
               })
             )
             .min(1)
@@ -992,7 +1459,7 @@ const player: z.ZodType<PlayerState> = z
         z.strictObject({
           startTick: tick,
           rank: z.number().int().min(1).max(5),
-          audience: daybreakFrame.shape.audience,
+          audience: uniqueAudience,
           detachedTick: tick.nullable(),
           frames: z
             .array(
@@ -1001,7 +1468,7 @@ const player: z.ZodType<PlayerState> = z
                 x: z.number(),
                 y: z.number(),
                 facing: z.number(),
-                audience: daybreakFrame.shape.audience,
+                audience: uniqueAudience,
               })
             )
             .min(1)
@@ -1022,7 +1489,7 @@ const player: z.ZodType<PlayerState> = z
                 x: z.number(),
                 y: z.number(),
                 facing: z.number(),
-                audience: daybreakFrame.shape.audience,
+                audience: uniqueAudience,
               })
             )
             .min(1)
@@ -1036,7 +1503,7 @@ const player: z.ZodType<PlayerState> = z
           castTick: tick,
           tick,
           rank: z.number().int().min(1).max(5),
-          audience: daybreakFrame.shape.audience,
+          audience: uniqueAudience,
           detachedTick: tick.nullable(),
           frames: z
             .array(
@@ -1046,7 +1513,7 @@ const player: z.ZodType<PlayerState> = z
                 x: z.number(),
                 y: z.number(),
                 facing: z.number(),
-                audience: daybreakFrame.shape.audience,
+                audience: uniqueAudience,
               })
             )
             .min(1)
@@ -1063,7 +1530,7 @@ const player: z.ZodType<PlayerState> = z
           victimId: id,
           victimTeam: z.enum(['blue', 'red']),
           rank: z.number().int().min(1).max(3),
-          audience: daybreakFrame.shape.audience,
+          audience: uniqueAudience,
           detachedTick: tick.nullable(),
           frames: z
             .array(
@@ -1073,7 +1540,7 @@ const player: z.ZodType<PlayerState> = z
                 x: z.number(),
                 y: z.number(),
                 facing: z.number(),
-                audience: daybreakFrame.shape.audience,
+                audience: uniqueAudience,
               })
             )
             .min(1)
@@ -1087,7 +1554,7 @@ const player: z.ZodType<PlayerState> = z
           startTick: tick,
           rank: z.number().int().min(1).max(3),
           origin: point,
-          audience: daybreakFrame.shape.audience,
+          audience: uniqueAudience,
           detachedTick: tick.nullable(),
           frames: z
             .array(
@@ -1097,7 +1564,7 @@ const player: z.ZodType<PlayerState> = z
                 x: z.number(),
                 y: z.number(),
                 facing: z.number(),
-                audience: daybreakFrame.shape.audience,
+                audience: uniqueAudience,
               })
             )
             .min(1)
@@ -1111,7 +1578,7 @@ const player: z.ZodType<PlayerState> = z
           startTick: tick,
           rank: z.number().int().min(1).max(5),
           origin: point,
-          audience: daybreakFrame.shape.audience,
+          audience: uniqueAudience,
           detachedTick: tick.nullable(),
           frames: z
             .array(
@@ -1121,7 +1588,7 @@ const player: z.ZodType<PlayerState> = z
                 x: z.number(),
                 y: z.number(),
                 facing: z.number(),
-                audience: daybreakFrame.shape.audience,
+                audience: uniqueAudience,
               })
             )
             .min(1)
@@ -1138,7 +1605,7 @@ const player: z.ZodType<PlayerState> = z
           stopReason: z.enum(['complete', 'lost']),
           rank: z.number().int().min(1).max(5),
           point,
-          audience: daybreakFrame.shape.audience,
+          audience: uniqueAudience,
           detachedTick: tick.nullable(),
           frames: z
             .array(
@@ -1148,7 +1615,7 @@ const player: z.ZodType<PlayerState> = z
                 x: z.number(),
                 y: z.number(),
                 facing: z.number(),
-                audience: daybreakFrame.shape.audience,
+                audience: uniqueAudience,
               })
             )
             .min(1)
@@ -1170,12 +1637,12 @@ const player: z.ZodType<PlayerState> = z
           targetTeam: faction,
           targetKind: kind,
           point,
-          audience: daybreakFrame.shape.audience,
+          audience: uniqueAudience,
           radius: z.number().positive(),
           facing: z.number(),
           detachedTick: tick.nullable(),
           frames: z
-            .array(z.strictObject({ tick, point, audience: daybreakFrame.shape.audience }))
+            .array(z.strictObject({ tick, point, audience: uniqueAudience }))
             .min(1)
             .max(ALPHA_CONTACT_HISTORY_TICKS),
         })
@@ -1189,7 +1656,7 @@ const player: z.ZodType<PlayerState> = z
           primaryTargetId: id,
           primaryTargetTeam: faction,
           origin: point,
-          castAudience: daybreakFrame.shape.audience,
+          castAudience: uniqueAudience,
           contacts: z
             .array(
               z.strictObject({
@@ -1200,7 +1667,7 @@ const player: z.ZodType<PlayerState> = z
                 targetId: id,
                 targetTeam: faction,
                 point,
-                audience: daybreakFrame.shape.audience,
+                audience: uniqueAudience,
               })
             )
             .max(4),
@@ -1224,7 +1691,7 @@ const player: z.ZodType<PlayerState> = z
           startTick: tick,
           rank: z.number().int().min(1).max(5),
           origin: point,
-          castAudience: daybreakFrame.shape.audience,
+          castAudience: uniqueAudience,
           stop: z
             .strictObject({
               tick,
@@ -1232,7 +1699,7 @@ const player: z.ZodType<PlayerState> = z
               endTick: tick,
               pausedTicks: tick,
               point,
-              audience: daybreakFrame.shape.audience,
+              audience: uniqueAudience,
             })
             .nullable(),
         })
@@ -1245,7 +1712,7 @@ const player: z.ZodType<PlayerState> = z
           rank: z.number().int().min(1).max(3),
           takedownsAtCast: tick,
           origin: point,
-          castAudience: daybreakFrame.shape.audience,
+          castAudience: uniqueAudience,
           stop: z
             .strictObject({
               tick,
@@ -1254,7 +1721,7 @@ const player: z.ZodType<PlayerState> = z
               pausedTicks: tick,
               extensionCount: tick,
               point,
-              audience: daybreakFrame.shape.audience,
+              audience: uniqueAudience,
             })
             .nullable(),
         })
@@ -1306,7 +1773,7 @@ const player: z.ZodType<PlayerState> = z
         z.strictObject({
           startTick: tick,
           point,
-          audience: daybreakFrame.shape.audience,
+          audience: uniqueAudience,
         })
       )
       .max(1),
@@ -1322,7 +1789,7 @@ const player: z.ZodType<PlayerState> = z
           targetId: id,
           targetTeam: faction,
           targetRig: attackRig.nullable(),
-          castAudience: daybreakFrame.shape.audience,
+          castAudience: uniqueAudience,
           cancelTick: tick.nullable(),
           stopTick: tick.nullable(),
           endReason: z
@@ -1335,10 +1802,10 @@ const player: z.ZodType<PlayerState> = z
               tick,
               point,
               material: z.enum(['Flesh', 'Metal', 'Stone', 'Wood']),
-              audience: daybreakFrame.shape.audience,
+              audience: uniqueAudience,
               facing: z.number(),
               radius: nonnegative,
-              targetTransform: z.array(z.number()).length(16).nullable(),
+              targetTransform: mat16.nullable(),
               detachedTick: tick.nullable(),
               contactFrame: daybreakFrame,
               frames: z.array(daybreakFrame).min(1).max(LEONA_AA_HIT_TICKS),
@@ -1365,7 +1832,7 @@ const player: z.ZodType<PlayerState> = z
                 x: z.number(),
                 y: z.number(),
                 facing: z.number(),
-                audience: daybreakFrame.shape.audience,
+                audience: uniqueAudience,
               })
             )
             .min(1)
@@ -1385,7 +1852,7 @@ const player: z.ZodType<PlayerState> = z
                 x: z.number(),
                 y: z.number(),
                 facing: z.number(),
-                audience: daybreakFrame.shape.audience,
+                audience: uniqueAudience,
               })
             )
             .max(PRIMARY_TRAIL_HISTORY_TICKS),
@@ -1396,10 +1863,7 @@ const player: z.ZodType<PlayerState> = z
           targetTeam: z.enum(['blue', 'red', 'neutral']),
           targetRig: attackRig.nullable(),
           origin: point,
-          castAudience: z
-            .array(z.enum(['blue', 'red']))
-            .max(2)
-            .refine((a) => new Set(a).size === a.length),
+          castAudience: uniqueAudience,
           cancelTick: tick.nullable(),
           impact: z
             .strictObject({
@@ -1407,14 +1871,11 @@ const player: z.ZodType<PlayerState> = z
               point,
               facing: z.number(),
               radius: nonnegative,
-              targetTransform: z.array(z.number()).length(16).nullable(),
+              targetTransform: mat16.nullable(),
               detachedTick: tick.nullable(),
-              frames: z.array(daybreakFrame).min(1).max(PRIMARY_HIT_HISTORY_TICKS),
+              frames: strictArray(1, PRIMARY_HIT_HISTORY_TICKS, isDaybreakFrame),
               material: z.enum(['Flesh', 'Metal', 'Stone', 'Wood']),
-              audience: z
-                .array(z.enum(['blue', 'red']))
-                .max(2)
-                .refine((a) => new Set(a).size === a.length),
+              audience: uniqueAudience,
             })
             .nullable(),
         })
@@ -1431,16 +1892,13 @@ const player: z.ZodType<PlayerState> = z
           targetTeam: z.enum(['blue', 'red', 'neutral']),
           targetRig: attackRig.nullable(),
           origin: point,
-          castAudience: z
-            .array(z.enum(['blue', 'red']))
-            .max(2)
-            .refine((a) => new Set(a).size === a.length),
+          castAudience: uniqueAudience,
           cancelTick: tick.nullable(),
           poseStopTick: tick.nullable(),
           poseStopReason: z
             .enum(['complete', 'order', 'target-lost', 'action', 'recast', 'death', 'match-end'])
             .nullable(),
-          frames: z.array(savedPoseFrame).min(1).max(10000),
+          frames: strictArray(1, 10000, isSavedPoseFrame),
           impact: z
             .strictObject({
               tick,
@@ -1448,23 +1906,10 @@ const player: z.ZodType<PlayerState> = z
               material: z.enum(['Flesh', 'Metal', 'Stone', 'Wood']),
               facing: z.number(),
               radius: nonnegative,
-              targetTransform: z.array(z.number()).length(16).nullable(),
+              targetTransform: mat16.nullable(),
               detachedTick: tick.nullable(),
-              frames: z
-                .array(
-                  savedPoseFrame.extend({
-                    audience: z
-                      .array(z.enum(['blue', 'red']))
-                      .max(2)
-                      .refine((a) => new Set(a).size === a.length),
-                  })
-                )
-                .min(1)
-                .max(GAREN_AA_HIT_HISTORY_TICKS),
-              audience: z
-                .array(z.enum(['blue', 'red']))
-                .max(2)
-                .refine((a) => new Set(a).size === a.length),
+              frames: strictArray(1, GAREN_AA_HIT_HISTORY_TICKS, isDaybreakFrame),
+              audience: uniqueAudience,
             })
             .nullable(),
         })
@@ -1519,7 +1964,7 @@ const player: z.ZodType<PlayerState> = z
           radius: z.number().positive(),
           point,
           castFrame: zenithRootFrame,
-          areaAudience: daybreakFrame.shape.audience,
+          areaAudience: uniqueAudience,
           release: zenithRootFrame.nullable(),
           endTick: tick.nullable(),
           endReason: z.enum(['impact', 'death', 'match-end']).nullable(),
@@ -1531,14 +1976,11 @@ const player: z.ZodType<PlayerState> = z
               frame: daybreakFrame,
             })
             .nullable(),
-          frames: z
-            .array(daybreakFrame.extend({ areaAudience: daybreakFrame.shape.audience }))
-            .min(1)
-            .max(solarTiming.bounds.sourceWindow),
+          frames: strictArray(1, solarTiming.bounds.sourceWindow, isSolarPoseFrame),
           impact: z
             .strictObject({
               tick,
-              audience: daybreakFrame.shape.audience,
+              audience: uniqueAudience,
               contacts: z
                 .array(
                   z.strictObject({
@@ -1557,9 +1999,9 @@ const player: z.ZodType<PlayerState> = z
                     radius: z.number().positive(),
                     center: z.boolean(),
                     point,
-                    audience: daybreakFrame.shape.audience,
+                    audience: uniqueAudience,
                     detachedTick: tick.nullable(),
-                    frames: z.array(daybreakFrame).min(1).max(solarTiming.bounds.contact),
+                    frames: strictArray(1, solarTiming.bounds.contact, isDaybreakFrame),
                   })
                 )
                 .max(1000),
@@ -1599,33 +2041,16 @@ const player: z.ZodType<PlayerState> = z
               frame: zenithRootFrame,
             })
             .nullable(),
-          frames: z.array(zenithRootFrame).min(1).max(zenithTiming.bounds.sourceWindow),
+          frames: strictArray(1, zenithTiming.bounds.sourceWindow, isZenithRootFrame),
           flight: z
             .strictObject({
               id,
               startTick: tick,
               origin: point,
-              audience: z
-                .array(team)
-                .max(2)
-                .refine((v) => new Set(v).size === v.length),
+              audience: uniqueAudience,
               stopTick: tick.nullable(),
               endReason: z.enum(['range', 'match-end']).nullable(),
-              frames: z
-                .array(
-                  z.strictObject({
-                    tick,
-                    x: z.number(),
-                    y: z.number(),
-                    remaining: z.number().min(0).max(LEONA_SPELLS.e.missile.castRange),
-                    audience: z
-                      .array(team)
-                      .max(2)
-                      .refine((v) => new Set(v).size === v.length),
-                  })
-                )
-                .min(1)
-                .max(zenithFlightTicks),
+              frames: strictArray(1, zenithFlightTicks, isZenithFlightFrame),
               contacts: z
                 .array(
                   z.strictObject({
@@ -1645,12 +2070,9 @@ const player: z.ZodType<PlayerState> = z
                     targetTeam: faction,
                     targetRig: eclipseRig.nullable(),
                     radius: z.number().positive(),
-                    audience: z
-                      .array(team)
-                      .max(2)
-                      .refine((v) => new Set(v).size === v.length),
+                    audience: uniqueAudience,
                     detachedTick: tick.nullable(),
-                    frames: z.array(daybreakFrame).min(1).max(zenithTiming.bounds.contact),
+                    frames: strictArray(1, zenithTiming.bounds.contact, isDaybreakFrame),
                   })
                 )
                 .max(10000),
@@ -1681,7 +2103,7 @@ const player: z.ZodType<PlayerState> = z
             .strictObject({
               tick,
               detachedTick: tick.nullable(),
-              frames: z.array(daybreakFrame).min(1).max(zenithTiming.bounds.arrival),
+              frames: strictArray(1, zenithTiming.bounds.arrival, isDaybreakFrame),
             })
             .nullable(),
         })
@@ -1705,10 +2127,11 @@ const player: z.ZodType<PlayerState> = z
           endReason: z.enum(['consumed', 'expired', 'recast', 'death', 'match-end']).nullable(),
           detachedTick: tick.nullable(),
           attackStarts: z.array(tick).max(LEONA_COMBAT_POLICY.attackWindowTicks),
-          frames: z
-            .array(daybreakFrame)
-            .min(1)
-            .max(LEONA_COMBAT_POLICY.attackWindowTicks + LEONA_Q_CAST_TAIL_TICKS),
+          frames: strictArray(
+            1,
+            LEONA_COMBAT_POLICY.attackWindowTicks + LEONA_Q_CAST_TAIL_TICKS,
+            isDaybreakFrame
+          ),
           impact: z
             .strictObject({
               tick,
@@ -1716,14 +2139,11 @@ const player: z.ZodType<PlayerState> = z
               targetId: id,
               targetTeam: faction,
               targetRig: daybreakRig.nullable(),
-              audience: z
-                .array(team)
-                .max(2)
-                .refine((v) => new Set(v).size === v.length),
-              targetTransform: z.array(z.number()).length(16).nullable(),
+              audience: uniqueAudience,
+              targetTransform: mat16.nullable(),
               radius: z.number().positive(),
               detachedTick: tick.nullable(),
-              frames: z.array(daybreakFrame).min(1).max(LEONA_Q_HIT_HISTORY_TICKS),
+              frames: strictArray(1, LEONA_Q_HIT_HISTORY_TICKS, isDaybreakFrame),
             })
             .nullable(),
         })
@@ -1738,13 +2158,12 @@ const player: z.ZodType<PlayerState> = z
           stopTick: tick.nullable(),
           endReason: z.enum(['miss', 'expired', 'recast', 'death', 'match-end']).nullable(),
           detachedTick: tick.nullable(),
-          frames: z
-            .array(daybreakFrame)
-            .min(1)
-            .max(
-              2 * LEONA_COMBAT_POLICY.eclipseDurationTicks +
-                Math.max(eclipseTiming.initialTailTicks, eclipseTiming.extendedTailTicks)
-            ),
+          frames: strictArray(
+            1,
+            2 * LEONA_COMBAT_POLICY.eclipseDurationTicks +
+              Math.max(eclipseTiming.initialTailTicks, eclipseTiming.extendedTailTicks),
+            isDaybreakFrame
+          ),
           detonation: z
             .strictObject({
               tick,
@@ -1752,10 +2171,7 @@ const player: z.ZodType<PlayerState> = z
               point,
               facing: z.number(),
               radius: z.number().positive(),
-              audience: z
-                .array(team)
-                .max(2)
-                .refine((v) => new Set(v).size === v.length),
+              audience: uniqueAudience,
               contacts: z
                 .array(
                   z.strictObject({
@@ -1772,12 +2188,9 @@ const player: z.ZodType<PlayerState> = z
                     targetTeam: faction,
                     targetRig: eclipseRig.nullable(),
                     radius: z.number().positive(),
-                    audience: z
-                      .array(team)
-                      .max(2)
-                      .refine((v) => new Set(v).size === v.length),
+                    audience: uniqueAudience,
                     detachedTick: tick.nullable(),
-                    frames: z.array(daybreakFrame).min(1).max(eclipseTiming.targetHistoryTicks),
+                    frames: strictArray(1, eclipseTiming.targetHistoryTicks, isDaybreakFrame),
                   })
                 )
                 .max(1000),
@@ -2178,17 +2591,10 @@ const luxTargetVisual = (historyTicks: number) =>
         ...Object.keys(STRUCTURE_ANIMATION_PROFILES),
       ] as [ImpactRig, ...ImpactRig[]])
       .nullable(),
-    targetTransform: z.array(z.number()).length(16).nullable(),
-    frames: z.array(savedPoseFrame).min(1).max(historyTicks),
+    targetTransform: mat16.nullable(),
+    frames: strictArray(1, historyTicks, isSavedPoseFrame),
   });
-const baronAudience = z
-  .array(team)
-  .max(2)
-  .refine(
-    (audience) =>
-      audience.join(',') ===
-      (['blue', 'red'] as const).filter((t) => audience.includes(t)).join(',')
-  );
+const baronAudience = z.custom<Team[]>(isOrderedAudience);
 const baronContact = z.strictObject({
   startTick: tick,
   point,
@@ -2196,10 +2602,11 @@ const baronContact = z.strictObject({
   targetRadius: z.number().positive(),
   targetRig: z.enum(Object.keys(MOBILE_CLIP_DURATIONS) as [ImpactRig, ...ImpactRig[]]).nullable(),
   detachedTick: tick.nullable(),
-  frames: z
-    .array(savedPoseFrame.extend({ audience: baronAudience }))
-    .min(1)
-    .max(Math.max(BARON_ATTACK_HIT_HISTORY_TICKS, BARON_BASIC_CAST_TICKS)),
+  frames: strictArray(
+    1,
+    Math.max(BARON_ATTACK_HIT_HISTORY_TICKS, BARON_BASIC_CAST_TICKS),
+    isBaronPoseFrame
+  ),
 });
 const teamPlan = z.strictObject({
   nextThinkTick: tick,
@@ -2491,7 +2898,7 @@ const snapshot = z.strictObject({
   firstBloodClaimed: z.boolean(),
   tick,
   nextId: id,
-  units: z.array(unit).min(1).max(10000),
+  units: strictArray(1, 10000, isUnitVal),
   player,
   otherChampions: z.array(player).max(10000),
   projectiles: z.array(projectile).max(10000),
@@ -2520,10 +2927,7 @@ const snapshot = z.strictObject({
               targetTeam: faction,
               targetRadius: nonnegative,
               contact: point,
-              audience: z
-                .array(team)
-                .max(2)
-                .refine((v) => new Set(v).size === v.length),
+              audience: uniqueAudience,
               detachedTick: tick.nullable(),
               frames: z
                 .array(z.strictObject({ tick, x: z.number(), y: z.number() }))
@@ -2972,20 +3376,9 @@ const snapshot = z.strictObject({
         launchTick: tick,
         origin: point,
         direction: point,
-        birthAudience: z.array(team).max(2),
-        frames: z
-          .array(
-            z.strictObject({
-              tick,
-              x: z.number(),
-              y: z.number(),
-              facing: z.number(),
-              sourcePoint: point,
-              audience: z.array(team).max(2),
-            })
-          )
-          .max(480),
-        turn: z.strictObject({ tick, point, audience: z.array(team).max(2) }).nullable(),
+        birthAudience: audienceMax2,
+        frames: strictArray(0, 480, isAhriQProjFrame),
+        turn: z.strictObject({ tick, point, audience: audienceMax2 }).nullable(),
         end: z
           .strictObject({
             tick,
@@ -3279,21 +3672,8 @@ const snapshot = z.strictObject({
     .array(
       luxTargetVisual(SUNLIGHT_VISUAL_HISTORY_TICKS).extend({
         radius: z.number().positive(),
-        audience: z
-          .array(team)
-          .max(2)
-          .refine((v) => new Set(v).size === v.length),
-        frames: z
-          .array(
-            savedPoseFrame.extend({
-              audience: z
-                .array(team)
-                .max(2)
-                .refine((v) => new Set(v).size === v.length),
-            })
-          )
-          .min(1)
-          .max(SUNLIGHT_VISUAL_HISTORY_TICKS),
+        audience: uniqueAudience,
+        frames: strictArray(1, SUNLIGHT_VISUAL_HISTORY_TICKS, isDaybreakFrame),
       })
     )
     .max(10000),
@@ -3305,7 +3685,7 @@ const snapshot = z.strictObject({
           .array(team)
           .min(1)
           .max(2)
-          .refine((v) => new Set(v).size === v.length),
+          .refine((v) => v.length < 2 || v[0] !== v[1]),
       })
     )
     .max(10000),
@@ -3318,18 +3698,7 @@ const snapshot = z.strictObject({
         team,
         launchTick: tick,
         stopTick: tick.nullable(),
-        frames: z
-          .array(
-            z.strictObject({
-              tick,
-              x: z.number(),
-              y: z.number(),
-              facing: z.number(),
-              trailDistance: nonnegative,
-            })
-          )
-          .min(1)
-          .max(LUX_ATTACK_PATH_FRAMES),
+        frames: strictArray(1, LUX_ATTACK_PATH_FRAMES, isLuxAttackFrame),
       })
     )
     .max(10000),
@@ -3386,11 +3755,7 @@ const snapshot = z.strictObject({
   randomState: z.number().int().min(0).max(0xffffffff),
   wave: tick,
   nextWaveTick: deadline,
-  pendingSpawns: z
-    .array(
-      z.strictObject({ tick, kind: kind.exclude(['monster']), team, lane: tick, offset: tick })
-    )
-    .max(10000),
+  pendingSpawns: strictArray(0, 10000, isPendingSpawn),
   reveal: z.strictObject({ point, endTick: deadline }).nullable(),
   visionAreas: z
     .array(
@@ -3624,11 +3989,11 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
       new Set(scan.echoes.map((e) => e.targetId)).size !== scan.echoes.length
     )
       throw new Error('Saved Oracle scan has invalid bounds or clocks.');
-    const unit = state.units.find((u) => u.id === owner.id)!;
+    const unit = unitById.get(owner.id)!;
     if (!unit || unit.kind !== 'champion')
       throw new Error('Saved Oracle scan has no champion owner.');
     for (const e of scan.echoes) {
-      const target = state.units.find((u) => u.id === e.targetId);
+      const target = unitById.get(e.targetId);
       if (
         !target ||
         target.kind !== 'champion' ||
@@ -3652,7 +4017,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     if ((u.kind === 'ward') !== !!u.ward) throw new Error('Saved ward has invalid unit identity.');
     if (!u.ward) continue;
     const p = u.ward,
-      owner = state.units.find((v) => v.id === p.ownerId && v.kind === 'champion');
+      owner = ((u) => (u?.kind === 'champion' ? u : undefined))(unitById.get(p.ownerId));
     if (
       !owner ||
       owner.team !== u.team ||
@@ -3699,7 +4064,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     throw new Error('Saved owner exceeds the placed ward limit.');
   const pendingWardOwners = new Set<string>();
   for (const p of state.pendingWards) {
-    const owner = state.units.find((u) => u.id === p.ownerId && u.kind === 'champion');
+    const owner = ((u) => (u?.kind === 'champion' ? u : undefined))(unitById.get(p.ownerId));
     if (
       !owner ||
       owner.team !== p.team ||
@@ -3729,7 +4094,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
   if (new Set(state.companions.map((p) => p.ownerId)).size !== state.companions.length)
     throw new Error('Saved companions have duplicate owners.');
   for (const p of state.companions) {
-    const u = state.units.find((u) => u.id === p.ownerId),
+    const u = unitById.get(p.ownerId),
       owner = [state.player, ...state.otherChampions].find((s) => s.id === p.ownerId),
       clips = COMPANION_SOURCE.profiles[p.kind].clips,
       interval =
@@ -3884,7 +4249,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
       throw new Error('Saved river lifecycle is inconsistent.');
     for (const side of live) {
       const id = river.unitIds[side]!,
-        u = state.units.find((u) => u.id === id),
+        u = unitById.get(id),
         home = riverHome(side, battlefield);
       if (
         !u ||
@@ -3921,7 +4286,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     if (
       new Set(river.speedBuffs.map((s) => s.unitId)).size !== river.speedBuffs.length ||
       river.speedBuffs.some((s) => {
-        const u = state.units.find((u) => u.id === s.unitId);
+        const u = unitById.get(s.unitId);
         return (
           !u ||
           u.kind !== 'champion' ||
@@ -3969,8 +4334,8 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     const observed = Object.values(camp.knownRespawnTicks).filter((value) => value !== null);
     if (observed.length) {
       const leader =
-        camp.nextSpawnTick === null
-          ? state.units.find((unit) => unit.id === camp.unitIds[0])
+        camp.nextSpawnTick === null && camp.unitIds[0] !== null && camp.unitIds[0] !== undefined
+          ? unitById.get(camp.unitIds[0])
           : undefined;
       const readyTick = camp.nextSpawnTick ?? leader?.monster?.spawn?.readyTick;
       if (
@@ -3993,7 +4358,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
       throw new Error('Saved camp has invalid split waves.');
     for (const wave of camp.splitWaves) {
       const split = definition.splits.find((s) => s.parentSlot === wave.parentSlot);
-      const parent = state.units.find((u) => u.id === wave.parentId);
+      const parent = unitById.get(wave.parentId);
       if (
         !split ||
         camp.unitIds[wave.parentSlot] !== null ||
@@ -4055,7 +4420,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
       )
         throw new Error('Saved jungle camp has invalid marked cleanup.');
       if (id === null) continue;
-      const unit = state.units.find((u) => u.id === id),
+      const unit = unitById.get(id),
         member = definition.members[slot];
       const split = definition.splits.find((s) => s.childSlots.includes(slot));
       const wave = split
@@ -4109,7 +4474,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
       new Set(objective.holders).size !== objective.holders.length ||
       objective.holders.some((id) => {
         const clear = objective.lastClear;
-        const holder = state.units.find((u) => u.id === id);
+        const holder = unitById.get(id);
         return (
           !clear?.team ||
           state.tick >= clear.tick + RIFT_BARON.handDurationTicks ||
@@ -4161,7 +4526,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
   )
     throw new Error('Saved Baron cannot carry root, stun, silence, Charm or slows.');
   if (
-    state.units.find((u) => u.id === state.player.id)?.champion === 'garen' &&
+    unitById.get(state.player.id)?.champion === 'garen' &&
     !(
       state.battlefield === 'practice-fixture' ||
       (state.battlefield === 'rift' &&
@@ -4181,7 +4546,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
           !!victimOwner?.runeState ||
           !!victimOwner?.inventory.some((item) => item === 'mercs' || item === 'steraks') ||
           !!state.riftObjectives,
-        source = state.units.find((u) => u.id === c.sourceId),
+        source = unitById.get(c.sourceId),
         owner = [state.player, ...state.otherChampions].find((o) => o.id === c.sourceId);
       if (
         state.winner ||
@@ -4274,7 +4639,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
         throw new Error('Saved monster contains an invalid spawn sequence.');
     }
     if (unit.kind === 'monster' && unit.monster.targetId !== null) {
-      const target = state.units.find((other) => other.id === unit.monster.targetId);
+      const target = unitById.get(unit.monster.targetId);
       if (
         !target ||
         target.team === 'neutral' ||
@@ -4318,8 +4683,8 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
   }
   const sunlightIds = new Set<number>();
   for (const v of state.sunlightVisuals) {
-    const source = state.units.find((u) => u.id === v.sourceId),
-      target = state.units.find((u) => u.id === v.targetId),
+    const source = unitById.get(v.sourceId),
+      target = unitById.get(v.targetId),
       last = v.frames.at(-1)!;
     const durations =
       v.targetRig && Object.hasOwn(MOBILE_CLIP_DURATIONS, v.targetRig)
@@ -4350,7 +4715,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
           last.x !== target.x ||
           last.y !== target.y ||
           last.facing !== target.facing ||
-          JSON.stringify(last.animationTimeline) !== JSON.stringify(target.animationTimeline))) ||
+          !sameAnimationTimeline(last.animationTimeline, target.animationTimeline))) ||
       v.frames.some(
         (f, i) =>
           f.tick !== v.startTick + i ||
@@ -4365,8 +4730,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
             (f.x !== v.frames[i - 1].x ||
               f.y !== v.frames[i - 1].y ||
               f.facing !== v.frames[i - 1].facing ||
-              JSON.stringify(f.animationTimeline) !==
-                JSON.stringify(v.frames[i - 1].animationTimeline) ||
+              !sameAnimationTimeline(f.animationTimeline, v.frames[i - 1].animationTimeline) ||
               JSON.stringify(f.audience) !== JSON.stringify(v.frames[i - 1].audience)))
       )
     )
@@ -4378,8 +4742,8 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     ...state.luxImpactVisuals.map((v) => [v, false] as const),
     ...state.luxIlluminationVisuals.map((v) => [v, true] as const),
   ]) {
-    const source = state.units.find((u) => u.id === visual.sourceId);
-    const target = state.units.find((u) => u.id === visual.targetId);
+    const source = unitById.get(visual.sourceId);
+    const target = unitById.get(visual.targetId);
     const flight = state.luxAttackVisuals.find((v) => v.id === visual.id);
     const last = visual.frames.at(-1)!;
     const structureProfile =
@@ -4420,21 +4784,21 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
           last.x !== target.x ||
           last.y !== target.y ||
           last.facing !== target.facing ||
-          JSON.stringify(last.animationTimeline) !== JSON.stringify(target.animationTimeline) ||
+          !sameAnimationTimeline(last.animationTimeline, target.animationTimeline) ||
           (structureProfile &&
-            JSON.stringify(last.structurePose) !==
-              JSON.stringify(
-                structurePose(
-                  {
-                    destroyed: false,
-                    deathTick: null,
-                    idleStartTick: target.structureIdle!.startTick,
-                  },
-                  structureAnimationProfile(target),
-                  state.tick,
-                  1
-                )
-              )))) ||
+            !sameStructurePose(
+              last.structurePose,
+              structurePose(
+                {
+                  destroyed: false,
+                  deathTick: null,
+                  idleStartTick: target.structureIdle!.startTick,
+                },
+                structureAnimationProfile(target),
+                state.tick,
+                1
+              )
+            )))) ||
       visual.frames.some(
         (f, i) =>
           f.tick !== visual.startTick + i ||
@@ -4475,10 +4839,8 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
             (f.x !== visual.frames[i - 1].x ||
               f.y !== visual.frames[i - 1].y ||
               f.facing !== visual.frames[i - 1].facing ||
-              JSON.stringify(f.animationTimeline) !==
-                JSON.stringify(visual.frames[i - 1].animationTimeline) ||
-              JSON.stringify(f.structurePose) !==
-                JSON.stringify(visual.frames[i - 1].structurePose)))
+              !sameAnimationTimeline(f.animationTimeline, visual.frames[i - 1].animationTimeline) ||
+              !sameStructurePose(f.structurePose, visual.frames[i - 1].structurePose)))
       )
     )
       throw new Error('Saved match contains an invalid Lux impact visual.');
@@ -4486,7 +4848,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
   }
   const attackVisualIds = new Set<number>();
   for (const visual of state.luxAttackVisuals) {
-    const source = state.units.find((u) => u.id === visual.sourceId);
+    const source = unitById.get(visual.sourceId);
     const p = state.projectiles.find((p) => p.id === visual.id);
     const lastTick = visual.stopTick ?? state.tick;
     const firstTick = Math.max(visual.launchTick, lastTick - LUX_ATTACK_PATH_FRAMES + 1);
@@ -4556,14 +4918,14 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
   for (const p of state.projectiles) {
     if (
       p.type === 'attack' &&
-      state.units.find((u) => u.id === p.source)?.champion === 'lux' &&
+      unitById.get(p.source)?.champion === 'lux' &&
       !attackVisualIds.has(p.id)
     )
       throw new Error('Saved Lux attack lacks presentation history.');
   }
   const grompAttackIds = new Set<number>();
   for (const visual of state.grompAttackVisuals) {
-    const source = state.units.find((u) => u.id === visual.sourceId),
+    const source = unitById.get(visual.sourceId),
       p = state.projectiles.find((p) => p.id === visual.id),
       lastTick = visual.stopTick ?? state.tick,
       firstTick = Math.max(visual.launchTick, lastTick - GROMP_ATTACK_PATH_FRAMES + 1);
@@ -4606,8 +4968,8 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
   }
   const baronAttackIds = new Set<number>();
   for (const visual of state.baronAttackVisuals) {
-    const source = state.units.find((unit) => unit.id === visual.sourceId),
-      target = state.units.find((unit) => unit.id === visual.targetId),
+    const source = unitById.get(visual.sourceId),
+      target = unitById.get(visual.targetId),
       projectile = state.projectiles.find((p) => p.id === visual.id),
       last = visual.frames.at(-1)!,
       firstTick = visual.launchTick,
@@ -4726,8 +5088,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
             lastPose.x !== target.x ||
             lastPose.y !== target.y ||
             lastPose.facing !== target.facing ||
-            JSON.stringify(lastPose.animationTimeline) !==
-              JSON.stringify(target.animationTimeline))) ||
+            !sameAnimationTimeline(lastPose.animationTimeline, target.animationTimeline))) ||
         impact.frames.some(
           (frame, index) =>
             frame.tick !== impact.startTick + index ||
@@ -4751,9 +5112,9 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
   }
   for (const p of state.projectiles) {
     if (p.type !== 'attack') continue;
-    const source = state.units.find((u) => u.id === p.source);
+    const source = unitById.get(p.source);
     if (source?.monster?.species === 'baron') {
-      const target = state.units.find((u) => u.id === p.target);
+      const target = p.target !== null ? unitById.get(p.target) : undefined;
       if (
         !baronAttackIds.has(p.id) ||
         p.team !== 'neutral' ||
@@ -4773,7 +5134,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
   }
   const bindingStopIds = new Set<number>();
   for (const flight of state.bindingStops) {
-    const source = state.units.find((u) => u.id === flight.sourceId);
+    const source = unitById.get(flight.sourceId);
     const length = Math.hypot(flight.point.x - flight.origin.x, flight.point.y - flight.origin.y);
     const maxFlightTicks = Math.ceil((LUX_BINDING.range / LUX_BINDING.speed) * TICK_RATE);
     if (
@@ -4870,7 +5231,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
       throw new Error('Saved match contains an invalid critical projectile source.');
     if (projectile.type === 'charm') {
       const p = projectile,
-        source = state.units.find((u) => u.id === p.source),
+        source = unitById.get(p.source),
         owner = [state.player, ...state.otherChampions].find((o) => o.id === p.source),
         launch = p.launchTick,
         origin = p.origin,
@@ -4910,7 +5271,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
         throw new Error('Saved match contains invalid Charm flight.');
     }
     if (projectile.type === 'zenith') {
-      const source = state.units.find((u) => u.id === projectile.source);
+      const source = unitById.get(projectile.source);
       const owner = [state.player, ...state.otherChampions].find((o) => o.id === projectile.source);
       const z = projectile.zenith!,
         origin = projectile.origin!,
@@ -4925,7 +5286,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
       const last =
         z.lastChampionId === null
           ? null
-          : state.units.find((u) => u.id === z.lastChampionId && u.kind === 'champion');
+          : ((u) => (u?.kind === 'champion' ? u : undefined))(unitById.get(z.lastChampionId));
       if (
         source?.champion !== 'leona' ||
         source.team !== projectile.team ||
@@ -4981,7 +5342,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     }
     const flight = projectile.prismatic;
     if (flight) {
-      const source = state.units.find((u) => u.id === projectile.source);
+      const source = unitById.get(projectile.source);
       const out = flight.phase === 'out';
       if (
         source?.champion !== 'lux' ||
@@ -5033,7 +5394,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
       throw new Error('Saved binding contains invalid participants.');
     if (
       projectile.empowered &&
-      state.units.find((unit) => unit.id === projectile.source)?.champion !== 'ashe'
+      unitById.get(projectile.source)?.champion !== 'ashe'
     )
       throw new Error('Saved empowered attack lacks an Ashe champion source.');
   }
@@ -5052,10 +5413,10 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     )
       throw new Error('Saved match contains an invalid Lux beam.');
   }
-  const hero = state.units.find((u) => u.id === state.player.id);
+  const hero = unitById.get(state.player.id);
   const singularityOwners = new Set<number>();
   for (const zone of state.singularities) {
-    const source = state.units.find((u) => u.id === zone.sourceId);
+    const source = unitById.get(zone.sourceId);
     const arrived = zone.arrivalTick !== null;
     if (!arrived) {
       const length = Math.hypot(zone.point.x - zone.origin.x, zone.point.y - zone.origin.y);
@@ -5109,7 +5470,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
   validateAhriLifecycleAudio(state);
   validateAhriRecallAudio(state);
   validateAhriQCastVisuals(state);
-  validateQProjectileVisuals(state);
+  validateQProjectileVisuals(state, unitById);
   validateWVisuals(state);
   validateEVisuals(state, battlefield.publicRift === true);
   if (!hero || hero.kind !== 'champion' || hero.team !== 'blue')
@@ -5377,7 +5738,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     state.winner
   );
   for (const orb of state.ahriOrbs) {
-    const source = state.units.find((unit) => unit.id === orb.sourceId);
+    const source = unitById.get(orb.sourceId);
     const owner = owners.find((state) => state.id === orb.sourceId);
     const age = (orb.lastTick - orb.launchTick + 1) / TICK_RATE;
     if (
@@ -5432,7 +5793,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     }
   }
   for (const owner of owners) {
-    if (state.units.find((unit) => unit.id === owner.id)?.champion === 'ahri') {
+    if (unitById.get(owner.id)?.champion === 'ahri') {
       if (
         owner.skillPoints +
           owner.spellRanks.q +
@@ -5452,7 +5813,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     }
   }
   for (const owner of owners)
-    if (state.units.find((u) => u.id === owner.id)?.champion === 'masteryi') {
+    if (unitById.get(owner.id)?.champion === 'masteryi') {
       if (
         owner.skillPoints +
           owner.spellRanks.q +
@@ -5520,7 +5881,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
         throw new Error('Saved team strategy has invalid refresh or assignment clocks.');
       for (const g of plan.assignments) {
         const actor = champions.find((u) => u.id === g.unitId),
-          target = state.units.find((u) => u.id === g.targetId);
+          target = unitById.get(g.targetId);
         const validTarget =
           g.kind === 'defend'
             ? !!target && target.team === team && !!target.structure
@@ -5831,7 +6192,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
         ? owner.pendingCast
         : null;
     if (justiceVisual) {
-      const target = state.units.find((u) => u.id === justiceVisual.targetId);
+      const target = unitById.get(justiceVisual.targetId);
       const ended = justiceVisual.releaseTick ?? justiceVisual.stopTick;
       if (
         champion.champion !== 'garen' ||
@@ -6017,7 +6378,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     validateLeonaAttacks(owner, champion, state);
     validateLeonaDeaths(owner, champion, state.tick);
     validateEclipseVisuals(owner, champion, state);
-    validateZenithVisuals(owner, champion, state);
+    validateZenithVisuals(owner, champion, state, unitById);
     validateSolarVisuals(owner, champion, state);
     const daybreak = owner.leonaQ;
     if (
@@ -6198,7 +6559,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
         const landingTick = garenQLandingTick(a),
           landed = state.tick >= landingTick && (a.stopTick === null || a.stopTick > landingTick),
           canLand = state.tick >= landingTick && (a.stopTick === null || a.stopTick >= landingTick),
-          recipient = state.units.find((u) => u.id === a.targetId),
+          recipient = unitById.get(a.targetId),
           silenceTicks = Math.round(GAREN_Q.silenceSeconds * TICK_RATE),
           silenceDurations = [
             silenceTicks,
@@ -6437,12 +6798,397 @@ function isArrayIndexKey(key: string): boolean {
   return n < 0xffffffff;
 }
 
+const ENCODED_KEY_PREFIX_CACHE = new Map<string, string>();
+const ENCODED_STR_CACHE = new Map<string, string>();
+interface KeyShapeEntry {
+  orig: string[];
+  sorted: string[];
+  prefixes: string[];
+  fastTag: number;
+}
+const KEY_SHAPE_CACHE = new Map<string, KeyShapeEntry[]>();
+
 function encodeString(s: string): string {
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c < 0x20 || c === 0x22 || c === 0x5c || c >= 0xd800) return JSON.stringify(s);
+  const len = s.length;
+  if (len <= 32) {
+    const cached = ENCODED_STR_CACHE.get(s);
+    if (cached !== undefined) return cached;
   }
-  return `"${s}"`;
+  let res: string | undefined;
+  for (let i = 0; i < len; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x20 || c === 0x22 || c === 0x5c || c >= 0xd800) {
+      res = JSON.stringify(s);
+      break;
+    }
+  }
+  if (res === undefined) res = `"${s}"`;
+  if (len <= 32 && ENCODED_STR_CACHE.size < 1024) ENCODED_STR_CACHE.set(s, res);
+  return res;
+}
+
+function encodeKeyPrefix(k: string): string {
+  let prefix = ENCODED_KEY_PREFIX_CACHE.get(k);
+  if (prefix !== undefined) return prefix;
+  prefix = encodeString(k) + ':';
+  if (ENCODED_KEY_PREFIX_CACHE.size < 4096) ENCODED_KEY_PREFIX_CACHE.set(k, prefix);
+  return prefix;
+}
+
+function classifyFastShape(sorted: string[]): number {
+  const len = sorted.length;
+  if (
+    len === 5 &&
+    sorted[0] === 'audience' &&
+    sorted[1] === 'facing' &&
+    sorted[2] === 'tick' &&
+    sorted[3] === 'x' &&
+    sorted[4] === 'y'
+  ) {
+    return 1; // ZenithPointFrame
+  }
+  if (
+    len === 6 &&
+    sorted[0] === 'audience' &&
+    sorted[1] === 'facing' &&
+    sorted[2] === 'pose' &&
+    sorted[3] === 'tick' &&
+    sorted[4] === 'x' &&
+    sorted[5] === 'y'
+  ) {
+    return 2; // ZenithPoseFrame / DaybreakFrame
+  }
+  if (
+    len === 6 &&
+    sorted[0] === 'audience' &&
+    sorted[1] === 'facing' &&
+    sorted[2] === 'sourcePoint' &&
+    sorted[3] === 'tick' &&
+    sorted[4] === 'x' &&
+    sorted[5] === 'y'
+  ) {
+    return 3; // AhriQProjFrame
+  }
+  return 0;
+}
+
+function resolveObjectKeyShape(keys: string[]): KeyShapeEntry {
+  const len = keys.length;
+  const k0 = keys[0];
+  const kLast = keys[len - 1];
+  const kMid = keys[len >> 1];
+  let bucket = KEY_SHAPE_CACHE.get(k0);
+  if (bucket !== undefined) {
+    for (let b = 0; b < bucket.length; b++) {
+      const entry = bucket[b];
+      const orig = entry.orig;
+      if (orig.length !== len || orig[len - 1] !== kLast || orig[len >> 1] !== kMid) continue;
+      let match = true;
+      for (let i = 1; i < len - 1; i++) {
+        if (orig[i] !== keys[i]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) return entry;
+    }
+  }
+  let isSorted = true;
+  for (let i = 1; i < len; i++) {
+    if (keys[i - 1] > keys[i]) {
+      isSorted = false;
+      break;
+    }
+  }
+  const orig = keys.slice();
+  const sorted = isSorted ? orig : keys.sort();
+  const prefixes = new Array<string>(len);
+  for (let i = 0; i < len; i++) prefixes[i] = encodeKeyPrefix(sorted[i]);
+  const entry: KeyShapeEntry = { orig, sorted, prefixes, fastTag: classifyFastShape(sorted) };
+  if (bucket === undefined) {
+    if (KEY_SHAPE_CACHE.size < 512) KEY_SHAPE_CACHE.set(k0, [entry]);
+  } else if (bucket.length < 16) {
+    bucket.push(entry);
+  }
+  return entry;
+}
+
+function encodeFastAudience(v: unknown): string | null {
+  if (!Array.isArray(v)) return null;
+  const len = v.length;
+  if (len === 0) return '[]';
+  if (len === 1) {
+    const a0 = v[0];
+    if (a0 === 'blue') return '["blue"]';
+    if (a0 === 'red') return '["red"]';
+    return null;
+  }
+  if (len === 2) {
+    const a0 = v[0];
+    const a1 = v[1];
+    if (a0 === 'blue' && a1 === 'red') return '["blue","red"]';
+    if (a0 === 'red' && a1 === 'blue') return '["red","blue"]';
+  }
+  return null;
+}
+
+let encodeBuf = '';
+
+function appendCanonicalObject(obj: Record<string, unknown>): void {
+  const keys = Object.keys(obj);
+  const len = keys.length;
+  if (len === 0) {
+    encodeBuf += '{}';
+    return;
+  }
+  // Monomorphic fast-path for { x, y } points (hundreds per snapshot).
+  if (len === 2 && keys[0] === 'x' && keys[1] === 'y') {
+    const x = obj.x;
+    const y = obj.y;
+    if (typeof x === 'number' && typeof y === 'number' && Number.isFinite(x) && Number.isFinite(y)) {
+      encodeBuf += `{"x":${x},"y":${y}}`;
+      return;
+    }
+  }
+  // Match Object.fromEntries(Object.entries(obj).sort(...)) key order:
+  // array-index keys stay first in ascending numeric order (as Object.keys returns them),
+  // followed by remaining string keys in UTF-16 code unit order.
+  const c0 = keys[0].charCodeAt(0);
+  let sorted: string[];
+  let prefixes: string[] | null = null;
+  if (c0 < 48 || c0 > 57) {
+    if (len === 1) {
+      sorted = keys;
+    } else if (len === 2) {
+      if (keys[0] > keys[1]) {
+        const tmp = keys[0];
+        keys[0] = keys[1];
+        keys[1] = tmp;
+      }
+      sorted = keys;
+    } else {
+      const shape = resolveObjectKeyShape(keys);
+      const tag = shape.fastTag;
+      if (tag === 1) {
+        const aud = encodeFastAudience(obj.audience);
+        const facing = obj.facing;
+        const tickV = obj.tick;
+        const x = obj.x;
+        const y = obj.y;
+        if (
+          aud !== null &&
+          typeof facing === 'number' &&
+          Number.isFinite(facing) &&
+          typeof tickV === 'number' &&
+          Number.isFinite(tickV) &&
+          typeof x === 'number' &&
+          Number.isFinite(x) &&
+          typeof y === 'number' &&
+          Number.isFinite(y)
+        ) {
+          encodeBuf += `{"audience":${aud},"facing":${facing},"tick":${tickV},"x":${x},"y":${y}}`;
+          return;
+        }
+      } else if (tag === 2) {
+        const aud = encodeFastAudience(obj.audience);
+        const facing = obj.facing;
+        const pose = obj.pose;
+        const tickV = obj.tick;
+        const x = obj.x;
+        const y = obj.y;
+        if (
+          aud !== null &&
+          typeof facing === 'number' &&
+          Number.isFinite(facing) &&
+          (pose === null || (typeof pose === 'object' && !Array.isArray(pose) && typeof (pose as { toJSON?: unknown }).toJSON !== 'function')) &&
+          typeof tickV === 'number' &&
+          Number.isFinite(tickV) &&
+          typeof x === 'number' &&
+          Number.isFinite(x) &&
+          typeof y === 'number' &&
+          Number.isFinite(y)
+        ) {
+          if (pose === null) {
+            encodeBuf += `{"audience":${aud},"facing":${facing},"pose":null,"tick":${tickV},"x":${x},"y":${y}}`;
+          } else {
+            encodeBuf += `{"audience":${aud},"facing":${facing},"pose":`;
+            appendCanonicalObject(pose as Record<string, unknown>);
+            encodeBuf += `,"tick":${tickV},"x":${x},"y":${y}}`;
+          }
+          return;
+        }
+      } else if (tag === 3) {
+        const aud = encodeFastAudience(obj.audience);
+        const facing = obj.facing;
+        const sp = obj.sourcePoint as Record<string, unknown> | null;
+        const tickV = obj.tick;
+        const x = obj.x;
+        const y = obj.y;
+        if (
+          aud !== null &&
+          typeof facing === 'number' &&
+          Number.isFinite(facing) &&
+          sp !== null &&
+          typeof sp === 'object' &&
+          !Array.isArray(sp) &&
+          typeof (sp as { toJSON?: unknown }).toJSON !== 'function' &&
+          typeof tickV === 'number' &&
+          Number.isFinite(tickV) &&
+          typeof x === 'number' &&
+          Number.isFinite(x) &&
+          typeof y === 'number' &&
+          Number.isFinite(y)
+        ) {
+          encodeBuf += `{"audience":${aud},"facing":${facing},"sourcePoint":`;
+          appendCanonicalObject(sp);
+          encodeBuf += `,"tick":${tickV},"x":${x},"y":${y}}`;
+          return;
+        }
+      }
+      sorted = shape.sorted;
+      prefixes = shape.prefixes;
+    }
+  } else {
+    let split = 0;
+    while (split < len && isArrayIndexKey(keys[split])) split++;
+    const tailLen = len - split;
+    if (tailLen === 2) {
+      if (keys[split] > keys[split + 1]) {
+        const tmp = keys[split];
+        keys[split] = keys[split + 1];
+        keys[split + 1] = tmp;
+      }
+    } else if (tailLen > 2 && tailLen <= 16) {
+      for (let i = split + 1; i < len; i++) {
+        const cur = keys[i];
+        let j = i - 1;
+        while (j >= split && keys[j] > cur) {
+          keys[j + 1] = keys[j];
+          j--;
+        }
+        keys[j + 1] = cur;
+      }
+    } else if (tailLen > 16) {
+      if (split === 0) {
+        keys.sort();
+      } else {
+        const tail = keys.slice(split).sort();
+        for (let i = 0; i < tailLen; i++) keys[split + i] = tail[i];
+      }
+    }
+    sorted = keys;
+  }
+  encodeBuf += '{';
+  let first = true;
+  for (let i = 0; i < len; i++) {
+    const k = sorted[i];
+    let v = obj[k];
+    if (v === null) {
+      if (!first) encodeBuf += ',';
+      else first = false;
+      encodeBuf += prefixes !== null ? prefixes[i] : encodeKeyPrefix(k);
+      encodeBuf += 'null';
+    } else {
+      let vt = typeof v;
+      if (vt === 'object') {
+        const withToJson = v as { toJSON?: (k: string) => unknown };
+        if (typeof withToJson.toJSON === 'function') {
+          v = withToJson.toJSON(k);
+          if (v === null) {
+            if (!first) encodeBuf += ',';
+            else first = false;
+            encodeBuf += prefixes !== null ? prefixes[i] : encodeKeyPrefix(k);
+            encodeBuf += 'null';
+            continue;
+          }
+          vt = typeof v;
+        }
+      }
+      if (vt === 'number') {
+        if (Number.isFinite(v as number)) {
+          if (!first) encodeBuf += ',';
+          else first = false;
+          encodeBuf += prefixes !== null ? prefixes[i] : encodeKeyPrefix(k);
+          encodeBuf += v as number;
+        } else if (v === Infinity) {
+          if (!first) encodeBuf += ',';
+          else first = false;
+          encodeBuf += prefixes !== null ? prefixes[i] : encodeKeyPrefix(k);
+          encodeBuf += '"Infinity"';
+        } else {
+          throw new Error('Cannot save invalid numeric state.');
+        }
+      } else if (vt === 'string') {
+        if (!first) encodeBuf += ',';
+        else first = false;
+        encodeBuf += prefixes !== null ? prefixes[i] : encodeKeyPrefix(k);
+        encodeBuf += encodeString(v as string);
+      } else if (vt === 'boolean') {
+        if (!first) encodeBuf += ',';
+        else first = false;
+        encodeBuf += prefixes !== null ? prefixes[i] : encodeKeyPrefix(k);
+        encodeBuf += v ? 'true' : 'false';
+      } else if (vt === 'object') {
+        if (!first) encodeBuf += ',';
+        else first = false;
+        encodeBuf += prefixes !== null ? prefixes[i] : encodeKeyPrefix(k);
+        if (Array.isArray(v)) appendCanonicalArray(v);
+        else appendCanonicalObject(v as Record<string, unknown>);
+      }
+    }
+  }
+  encodeBuf += '}';
+}
+
+function appendCanonicalArray(arr: unknown[]): void {
+  const len = arr.length;
+  if (len === 0) {
+    encodeBuf += '[]';
+    return;
+  }
+  if (len <= 2) {
+    const fast = encodeFastAudience(arr);
+    if (fast !== null) {
+      encodeBuf += fast;
+      return;
+    }
+  }
+  encodeBuf += '[';
+  for (let i = 0; i < len; i++) {
+    if (i > 0) encodeBuf += ',';
+    let item = arr[i];
+    if (item === null) {
+      encodeBuf += 'null';
+    } else {
+      let it = typeof item;
+      if (it === 'object') {
+        const withToJson = item as { toJSON?: (k: string) => unknown };
+        if (typeof withToJson.toJSON === 'function') {
+          item = withToJson.toJSON(String(i));
+          if (item === null) {
+            encodeBuf += 'null';
+            continue;
+          }
+          it = typeof item;
+        }
+      }
+      if (it === 'number') {
+        if (Number.isFinite(item as number)) encodeBuf += item as number;
+        else if (item === Infinity) encodeBuf += '"Infinity"';
+        else throw new Error('Cannot save invalid numeric state.');
+      } else if (it === 'string') {
+        encodeBuf += encodeString(item as string);
+      } else if (it === 'boolean') {
+        encodeBuf += item ? 'true' : 'false';
+      } else if (it === 'object') {
+        if (Array.isArray(item)) appendCanonicalArray(item);
+        else appendCanonicalObject(item as Record<string, unknown>);
+      } else {
+        encodeBuf += 'null';
+      }
+    }
+  }
+  encodeBuf += ']';
 }
 
 function encodeCanonical(value: unknown, key: string): string | undefined {
@@ -6460,58 +7206,15 @@ function encodeCanonical(value: unknown, key: string): string | undefined {
   if (t === 'string') return encodeString(value as string);
   if (t === 'boolean') return value ? 'true' : 'false';
   if (t !== 'object') return undefined;
-  if (Array.isArray(value)) {
-    const len = value.length;
-    if (len === 0) return '[]';
-    let out = '[';
-    for (let i = 0; i < len; i++) {
-      if (i > 0) out += ',';
-      const encoded = encodeCanonical(value[i], String(i));
-      out += encoded === undefined ? 'null' : encoded;
-    }
-    return out + ']';
+  const prev = encodeBuf;
+  encodeBuf = '';
+  try {
+    if (Array.isArray(value)) appendCanonicalArray(value);
+    else appendCanonicalObject(value as Record<string, unknown>);
+    return encodeBuf;
+  } finally {
+    encodeBuf = prev;
   }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj);
-  const len = keys.length;
-  if (len === 0) return '{}';
-  // Match Object.fromEntries(Object.entries(obj).sort(...)) key order:
-  // array-index keys stay first in ascending numeric order (as Object.keys returns them),
-  // followed by remaining string keys in UTF-16 code unit order.
-  let split = 0;
-  while (split < len && isArrayIndexKey(keys[split])) split++;
-  const tailLen = len - split;
-  if (tailLen === 2) {
-    if (keys[split] > keys[split + 1]) {
-      const tmp = keys[split];
-      keys[split] = keys[split + 1];
-      keys[split + 1] = tmp;
-    }
-  } else if (tailLen > 2 && tailLen <= 16) {
-    for (let i = split + 1; i < len; i++) {
-      const cur = keys[i];
-      let j = i - 1;
-      while (j >= split && keys[j] > cur) {
-        keys[j + 1] = keys[j];
-        j--;
-      }
-      keys[j + 1] = cur;
-    }
-  } else if (tailLen > 16) {
-    const tail = keys.slice(split).sort();
-    for (let i = 0; i < tailLen; i++) keys[split + i] = tail[i];
-  }
-  let out = '{';
-  let first = true;
-  for (let i = 0; i < len; i++) {
-    const k = keys[i];
-    const encoded = encodeCanonical(obj[k], k);
-    if (encoded === undefined) continue;
-    if (!first) out += ',';
-    first = false;
-    out += encodeString(k) + ':' + encoded;
-  }
-  return out + '}';
 }
 
 /** Infinity is an explicit disabled deadline, never JSON's ambiguous null. */

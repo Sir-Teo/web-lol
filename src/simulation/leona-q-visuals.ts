@@ -1,6 +1,6 @@
 import type { ChampionState, LuxImpactFrame, Team, Unit } from './types';
 import type { World } from './world';
-import { capturePoseFrame, samePose, validPoseFrame } from './pose-history';
+import { capturePoseFrame, clonePoseFrame, samePose, validPoseFrame } from './pose-history';
 import { impactTargetRig, type ImpactRig } from '../content/impact-target';
 import { LEONA_COMBAT_POLICY } from '../content/leona-combat-policy';
 import {
@@ -120,7 +120,7 @@ export function advanceDaybreakVisuals(world: World) {
         const f =
           r.detachedTick === null || r.detachedTick === world.tick
             ? frame(world, u)
-            : { ...structuredClone(old), tick: world.tick };
+            : clonePoseFrame(old, world.tick);
         if (r.detachedTick === null && !world.alive(u)) r.detachedTick = world.tick;
         append(r.frames, f);
       }
@@ -131,7 +131,7 @@ export function advanceDaybreakVisuals(world: World) {
       const f =
         (hit.detachedTick === null || hit.detachedTick === world.tick) && target
           ? frame(world, target)
-          : { ...structuredClone(old), tick: world.tick };
+          : clonePoseFrame(old, world.tick);
       if (hit.detachedTick === null && (!target || !world.alive(target)))
         hit.detachedTick = world.tick;
       append(hit.frames, f);

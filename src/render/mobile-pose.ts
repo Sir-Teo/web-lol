@@ -36,6 +36,31 @@ function clipDuration(durations: Readonly<Record<string, number>>, name: string)
   return value;
 }
 
+function writePose(
+  out: MobilePose | undefined,
+  kind: MobilePose['kind'],
+  clip: string,
+  time: number,
+  rate: number,
+  loop: boolean,
+  unclampedTime: number,
+  cut: boolean,
+  settled: boolean
+): MobilePose {
+  if (out) {
+    out.kind = kind;
+    out.clip = clip;
+    out.time = time;
+    out.rate = rate;
+    out.loop = loop;
+    out.unclampedTime = unclampedTime;
+    out.cut = cut;
+    out.settled = settled;
+    return out;
+  }
+  return { kind, clip, time, rate, loop, unclampedTime, cut, settled };
+}
+
 function fixedPose(
   unit: Unit,
   durations: Readonly<Record<string, number>>,
@@ -43,20 +68,22 @@ function fixedPose(
   clip: string,
   time: number,
   cut = false,
-  rate = 1
+  rate = 1,
+  out?: MobilePose
 ): MobilePose {
   const clamped = time > 0 ? time : 0;
   const length = clipDuration(durations, clip);
-  return {
+  return writePose(
+    out,
     kind,
     clip,
-    time: clamped < length ? clamped : length,
+    clamped < length ? clamped : length,
     rate,
-    loop: false,
-    unclampedTime: clamped,
-    cut: cut || (unit.kind === 'monster' && unit.animationTimeline?.primary.kind === 'spawn'),
-    settled: cut || time >= 0.08,
-  };
+    false,
+    clamped,
+    cut || (unit.kind === 'monster' && unit.animationTimeline?.primary.kind === 'spawn'),
+    cut || time >= 0.08
+  );
 }
 
 /** Pure selection of the current adapter's primary mobile-unit pose. Explicit
@@ -70,22 +97,26 @@ export function mobilePose(
   alpha: number,
   durations: Readonly<Record<string, number>>,
   terminalAge = 0,
-  movementSample?: boolean
+  movementSample?: boolean,
+  out?: MobilePose
 ): MobilePose {
   const at = tick - 1 + alpha;
   const scuttler = unit.kind === 'monster' && unit.monster.species === 'scuttler';
-  if (scuttler && unit.deadAt !== null) return fixedPose(unit, durations, 'death', 'hide', 0, true);
+  if (scuttler && unit.deadAt !== null)
+    return fixedPose(unit, durations, 'death', 'hide', 0, true, 1, out);
   if (scuttler && unit.monster!.spawn) {
     const age = at - unit.monster!.spawn.startTick;
     return age < SCUTTLER_POLICY.hiddenTicks
-      ? fixedPose(unit, durations, 'spawn', 'hide', 0, true)
+      ? fixedPose(unit, durations, 'spawn', 'hide', 0, true, 1, out)
       : fixedPose(
           unit,
           durations,
           'spawn',
           'spawn',
           (age - SCUTTLER_POLICY.hiddenTicks) / TICK_RATE,
-          true
+          true,
+          1,
+          out
         );
   }
   if (unit.deadAt !== null)
@@ -94,7 +125,10 @@ export function mobilePose(
       durations,
       'death',
       'death',
-      Math.max(0, (at - unit.deadAt) / TICK_RATE) + terminalAge
+      Math.max(0, (at - unit.deadAt) / TICK_RATE) + terminalAge,
+      false,
+      1,
+      out
     );
   if (unit.kind === 'monster' && unit.monster.spawn)
     return fixedPose(
@@ -103,7 +137,9 @@ export function mobilePose(
       'spawn',
       unit.monster.spawn.clip,
       (at - unit.monster.spawn.startTick) / TICK_RATE,
-      true
+      true,
+      1,
+      out
     );
   const leonaCycle = unit.champion === 'leona' ? unit.attackCycle : null;
   const meditate = unit.champion === 'masteryi' ? state?.meditate : null;
@@ -111,16 +147,7 @@ export function mobilePose(
     const clip = MASTER_YI_W.preparedLoopClip;
     const time = Math.max(0, (at - meditate.startTick) / TICK_RATE);
     const length = clipDuration(durations, clip);
-    return {
-      kind: 'cast',
-      clip,
-      time: time % length,
-      rate: 1,
-      loop: true,
-      unclampedTime: time,
-      cut: true,
-      settled: true,
-    };
+    return writePose(out, 'cast', clip, time % length, 1, true, time, true, true);
   }
   // The fixed-step updater already measured this endpoint. Other callers keep
   // the same full-precision distance calculation; no pose/time is approximated.
@@ -145,7 +172,8 @@ export function mobilePose(
       clip,
       age < windup ? age * rate : contact + (age - windup) * rate,
       false,
-      rate
+      rate,
+      out
     );
   }
   if (state?.garenE) {
@@ -154,16 +182,7 @@ export function mobilePose(
     const length = clipDuration(durations, clip);
     const rate = ((length / GAREN_E.durationSeconds) * spin.strikes) / GAREN_E.baseStrikes;
     const time = Math.max(0, (at - spin.startTick) / TICK_RATE) * rate;
-    return {
-      kind: 'cast',
-      clip,
-      time: time % length,
-      rate,
-      loop: true,
-      unclampedTime: time,
-      cut: true,
-      settled: true,
-    };
+    return writePose(out, 'cast', clip, time % length, rate, true, time, true, true);
   }
   const cast = state?.castAnimation;
   if (cast) {
@@ -174,9 +193,9 @@ export function mobilePose(
       const rate = age < windup ? GAREN_R_ANIMATION_CONTACT / windup : 1;
       const time = age < windup ? age * rate : GAREN_R_ANIMATION_CONTACT + age - windup;
       if (time < clipDuration(durations, clip))
-        return fixedPose(unit, durations, 'cast', clip, time, true, rate);
+        return fixedPose(unit, durations, 'cast', clip, time, true, rate, out);
     } else if (age < clipDuration(durations, clip))
-      return fixedPose(unit, durations, 'cast', clip, age, true);
+      return fixedPose(unit, durations, 'cast', clip, age, true, 1, out);
   }
   if (unit.champion === 'leona' && state?.leonaDash)
     return fixedPose(
@@ -185,12 +204,14 @@ export function mobilePose(
       'cast',
       'spell3',
       (at - state.leonaDash.castTick) / TICK_RATE,
-      true
+      true,
+      1,
+      out
     );
   if (state?.recallEnd != null) {
     const age = Math.max(0, (at - (state.recallEnd - RECALL_DURATION_TICKS)) / TICK_RATE);
     const pose = recallAnimationPose(unit.champion, age, durations);
-    return fixedPose(unit, durations, 'recall', pose.clip, pose.unclampedTime, true);
+    return fixedPose(unit, durations, 'recall', pose.clip, pose.unclampedTime, true, 1, out);
   }
 
   const cycle = unit.attackCycle;
@@ -205,7 +226,8 @@ export function mobilePose(
       clip,
       Math.max(0, (at - secondary.startTick) / TICK_RATE) * rate,
       false,
-      rate
+      rate,
+      out
     );
   }
   if (!moving && cycle && tick < cycle.endTick) {
@@ -219,7 +241,7 @@ export function mobilePose(
       const rate =
         age < windup ? contact / windup : (clipDuration(durations, 'attack1') - contact) / recovery;
       const time = age < windup ? age * rate : contact + (age - windup) * rate;
-      const pose = fixedPose(unit, durations, 'attack', 'attack1', time, false, rate);
+      const pose = fixedPose(unit, durations, 'attack', 'attack1', time, false, rate, out);
       pose.settled = age >= 0.08;
       return pose;
     }
@@ -232,7 +254,7 @@ export function mobilePose(
       const rate =
         age < windup ? contact / windup : (clipDuration(durations, clip) - contact) / recovery;
       const time = age < windup ? age * rate : contact + (age - windup) * rate;
-      const pose = fixedPose(unit, durations, 'attack', clip, time, false, rate);
+      const pose = fixedPose(unit, durations, 'attack', clip, time, false, rate, out);
       pose.settled = age >= 0.08;
       return pose;
     }
@@ -260,7 +282,7 @@ export function mobilePose(
                       : 'attack1';
     const rate = clipDuration(durations, clip) / ((cycle.endTick - cycle.startTick) / TICK_RATE),
       age = Math.max(0, (at - cycle.startTick) / TICK_RATE);
-    const pose = fixedPose(unit, durations, 'attack', clip, age * rate, false, rate);
+    const pose = fixedPose(unit, durations, 'attack', clip, age * rate, false, rate, out);
     pose.settled = age >= 0.08;
     return pose;
   }
@@ -291,14 +313,15 @@ export function mobilePose(
     clock = moving ? unit.runClock : unit.idleClock;
   const seconds = clock ? clock.previous + (clock.current - clock.previous) * alpha : 0,
     length = clipDuration(durations, clip);
-  return {
-    kind: moving ? 'run' : 'idle',
+  return writePose(
+    out,
+    moving ? 'run' : 'idle',
     clip,
-    time: length > 0 ? seconds % length : 0,
-    rate: moving && clock ? (clock.current - clock.previous) * TICK_RATE : 1,
-    loop: true,
-    unclampedTime: seconds,
-    cut: unit.kind === 'monster' && unit.animationTimeline?.primary.kind === 'spawn',
-    settled: !!clock && (tick - clock.startTick + alpha) / TICK_RATE >= 0.08,
-  };
+    length > 0 ? seconds % length : 0,
+    moving && clock ? (clock.current - clock.previous) * TICK_RATE : 1,
+    true,
+    seconds,
+    unit.kind === 'monster' && unit.animationTimeline?.primary.kind === 'spawn',
+    !!clock && (tick - clock.startTick + alpha) / TICK_RATE >= 0.08
+  );
 }

@@ -32,6 +32,7 @@ interface DxtBackingEntry {
   syncBytes: Uint8Array | null;
   loading: Promise<void> | null;
   placeholder: boolean;
+  needsUpload: boolean;
 }
 
 const DDS_LOADER = new DDSLoader();
@@ -64,12 +65,11 @@ function isDdsBytes(bytes: Uint8Array): boolean {
   );
 }
 
-function parseDdsBuffer(
-  raw: Uint8Array,
+function parseInflatedDds(
+  inflated: Uint8Array,
   name: string,
   record: DxtRecord
 ): { mipmaps: THREE.CompressedTextureMipmap[]; format: THREE.CompressedPixelFormat } {
-  const inflated = isGzipBytes(raw) ? gunzipSync(raw) : raw;
   if (inflated.byteLength < 128 || !isDdsBytes(inflated))
     throw new Error(`Invalid DDS header: ${name}`);
   const buffer =
@@ -100,6 +100,27 @@ function parseDdsBuffer(
   return { mipmaps: parsed.mipmaps, format };
 }
 
+function parseDdsBuffer(
+  raw: Uint8Array,
+  name: string,
+  record: DxtRecord
+): { mipmaps: THREE.CompressedTextureMipmap[]; format: THREE.CompressedPixelFormat } {
+  const inflated = isGzipBytes(raw) ? gunzipSync(raw) : raw;
+  return parseInflatedDds(inflated, name, record);
+}
+
+async function inflateGzipAsync(raw: Uint8Array): Promise<Uint8Array> {
+  if (!isGzipBytes(raw)) return raw;
+  if (typeof DecompressionStream !== 'function') return gunzipSync(raw);
+  const stream = new ReadableStream<BufferSource>({
+    start(controller) {
+      controller.enqueue(raw as unknown as BufferSource);
+      controller.close();
+    },
+  }).pipeThrough(new DecompressionStream('gzip'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
 /** Keeps uncompressed BC1/BC3 mipmaps out of V8 heap after GPU upload while preserving
  * bit-exact synchronous re-upload on residency eviction and WebGL context recovery. */
 class DxtTextureBacking {
@@ -125,12 +146,15 @@ class DxtTextureBacking {
       syncBytes: null,
       loading: null,
       placeholder: false,
+      needsUpload: true,
     };
     this.entries.set(texture, entry);
     if (syncBytes) this.storeSync(texture, entry, syncBytes);
     // Drop uncompressed BC blocks immediately after WebGL uploads them.
     texture.onUpdate = () => {
+      if (texture.mipmaps.length === 0) return;
       texture.mipmaps = [];
+      if (!entry.placeholder) entry.needsUpload = false;
     };
   }
 
@@ -166,23 +190,36 @@ class DxtTextureBacking {
   }
 
   private hydrateAsync(texture: THREE.CompressedTexture, entry: DxtBackingEntry): Promise<void> {
-    if (entry.syncBytes) return Promise.resolve();
+    if (texture.mipmaps.length > 0 && !entry.placeholder) return Promise.resolve();
     if (entry.loading) return entry.loading;
+    entry.needsUpload = true;
     entry.loading = (async () => {
-      let bytes: Uint8Array;
-      if (entry.blob) {
-        bytes = new Uint8Array(await entry.blob.arrayBuffer());
+      let bytes = entry.syncBytes;
+      if (!bytes) {
+        if (entry.blob) {
+          bytes = new Uint8Array(await entry.blob.arrayBuffer());
+        } else {
+          const response = await fetch(entry.uri);
+          if (!response.ok) throw new Error(`Failed map texture: ${entry.name}`);
+          bytes = new Uint8Array(await response.arrayBuffer());
+          if (!isGzipBytes(bytes) && !isDdsBytes(bytes))
+            throw new Error(`Invalid DDS header: ${entry.name}`);
+        }
+        this.storeSync(texture, entry, bytes);
       } else {
-        const response = await fetch(entry.uri);
-        if (!response.ok) throw new Error(`Failed map texture: ${entry.name}`);
-        bytes = new Uint8Array(await response.arrayBuffer());
+        this.touchSync(texture, bytes);
       }
-      this.storeSync(texture, entry, bytes);
+      const inflated = await inflateGzipAsync(bytes);
+      // Skip overwriting if a visible draw already uploaded synchronously while inflating.
+      if (!entry.needsUpload && !entry.placeholder) return;
+      const parsed = parseInflatedDds(inflated, entry.name, entry.record);
       if (entry.placeholder) {
         // Release temporary 4x4 immutable texStorage2D before re-uploading full mipmaps.
         texture.dispose();
         entry.placeholder = false;
       }
+      texture.format = parsed.format;
+      texture.mipmaps = parsed.mipmaps;
       texture.needsUpdate = true;
     })().finally(() => {
       entry.loading = null;
@@ -190,8 +227,9 @@ class DxtTextureBacking {
     return entry.loading;
   }
 
-  /** Synchronously prepares mipmaps when compressed bytes are cached; otherwise kicks off
-   * off-heap Blob hydration so prefetch skips the frame or draw binds a 4x4 placeholder. */
+  /** Synchronously prepares mipmaps when already inflated or cached;
+   * otherwise kicks off off-thread gzip inflation / Blob hydration so prefetch skips the
+   * frame or draw binds a 4x4 placeholder without main-thread gunzip stalls. */
   ensureForUpload(
     texture: THREE.Texture,
     residency: MapTextureResidency,
@@ -204,36 +242,50 @@ class DxtTextureBacking {
       if (entry.syncBytes) this.touchSync(compressed, entry.syncBytes);
       return true;
     }
-    if (compressed.mipmaps.length > 0 && !entry.placeholder) return true;
+    if (compressed.mipmaps.length > 0 && !entry.placeholder) {
+      if (entry.syncBytes) this.touchSync(compressed, entry.syncBytes);
+      return true;
+    }
     if (entry.syncBytes) {
       this.touchSync(compressed, entry.syncBytes);
       if (entry.placeholder) {
         compressed.dispose();
         entry.placeholder = false;
-        compressed.needsUpdate = true;
       }
       const parsed = parseDdsBuffer(entry.syncBytes, entry.name, entry.record);
       compressed.format = parsed.format;
       compressed.mipmaps = parsed.mipmaps;
+      compressed.needsUpdate = true;
       return true;
     }
     void this.hydrateAsync(compressed, entry);
     if (allowPlaceholder) {
-      if (!entry.placeholder) {
+      if (!entry.placeholder || compressed.mipmaps.length === 0) {
         compressed.mipmaps = [
           entry.record.format === 'DXT5' ? DUMMY_DXT5_MIP : DUMMY_DXT1_MIP,
         ];
         entry.placeholder = true;
+        compressed.needsUpdate = true;
       }
     }
     return false;
   }
 
+  contextRestored(): void {
+    for (const [texture, entry] of this.entries) {
+      entry.placeholder = false;
+      entry.needsUpload = true;
+      if (texture.mipmaps.length > 0) texture.needsUpdate = true;
+    }
+  }
+
   async warmTextures(textures: Iterable<THREE.Texture>): Promise<void> {
     const tasks: Promise<void>[] = [];
     for (const texture of textures) {
-      const entry = this.entries.get(texture as THREE.CompressedTexture);
-      if (entry && !entry.syncBytes) tasks.push(this.hydrateAsync(texture as THREE.CompressedTexture, entry));
+      const compressed = texture as THREE.CompressedTexture;
+      const entry = this.entries.get(compressed);
+      if (entry && (compressed.mipmaps.length === 0 || entry.placeholder))
+        tasks.push(this.hydrateAsync(compressed, entry));
     }
     if (tasks.length) await Promise.all(tasks);
   }
@@ -260,26 +312,27 @@ function attachMeshTextureHooks(
   residency: MapTextureResidency,
   backing: DxtTextureBacking | null,
   grassTint: THREE.Texture,
+  grassTintBytes: number,
   gpuBytesByTexture: ReadonlyMap<THREE.Texture, number>,
   maxAnisotropy: number
 ): void {
-  const previousRender = object.onBeforeRender;
-  object.onBeforeRender = function (...args) {
-    previousRender.apply(this, args);
-    const material = args[4] as THREE.MeshBasicMaterial;
-    if (material.map) {
-      const ready = !backing || backing.ensureForUpload(material.map, residency, true);
-      if (ready) residency.touch(material.map, textureBytes(material.map, gpuBytesByTexture));
-    }
-    if (material.name.endsWith('/VertexDeform_inst')) {
-      const ready = !backing || backing.ensureForUpload(grassTint, residency, true);
-      if (ready) residency.touch(grassTint, textureBytes(grassTint, gpuBytesByTexture));
-    }
-  };
-  for (const material of Array.isArray(object.material) ? object.material : [object.material]) {
+  const materials = Array.isArray(object.material) ? object.material : [object.material];
+  const matMeta = new Map<
+    THREE.Material,
+    { map: THREE.Texture | null; mapBytes: number; needsGrassTint: boolean }
+  >();
+  for (let i = 0; i < materials.length; i++) {
+    const material = materials[i];
     const basic = material as THREE.MeshBasicMaterial;
-    if (basic.map) basic.map.anisotropy = maxAnisotropy;
-    if (material.name.endsWith('/VertexDeform_inst')) {
+    const map = basic.map ?? null;
+    if (map) map.anisotropy = maxAnisotropy;
+    const needsGrassTint = material.name.endsWith('/VertexDeform_inst');
+    matMeta.set(material, {
+      map,
+      mapBytes: map ? textureBytes(map, gpuBytesByTexture) : 0,
+      needsGrassTint,
+    });
+    if (needsGrassTint) {
       // Static tint approximation from the source grass-color map. Motion,
       // see-through behavior and the precise source UV fit remain separate work.
       basic.onBeforeCompile = (shader) => {
@@ -297,13 +350,49 @@ function attachMeshTextureHooks(
       basic.customProgramCacheKey = () => 'rift-grass-tint-v1';
     }
   }
+  const previousRender = object.onBeforeRender;
+  const hasPrevious = previousRender !== THREE.Object3D.prototype.onBeforeRender;
+  const singleMat = materials.length === 1 ? materials[0] : null;
+  const singleMeta = singleMat ? matMeta.get(singleMat)! : null;
+  object.onBeforeRender = function (renderer, scene, camera, geometry, material, group) {
+    if (hasPrevious) previousRender.call(this, renderer, scene, camera, geometry, material, group);
+    const meta = material === singleMat ? singleMeta : matMeta.get(material);
+    if (meta) {
+      if (meta.map) {
+        const ready = !backing || backing.ensureForUpload(meta.map, residency, true);
+        if (ready) residency.touch(meta.map, meta.mapBytes);
+      }
+      if (meta.needsGrassTint) {
+        const ready = !backing || backing.ensureForUpload(grassTint, residency, true);
+        if (ready) residency.touch(grassTint, grassTintBytes);
+      }
+    } else {
+      const basic = material as THREE.MeshBasicMaterial;
+      if (basic.map) {
+        const ready = !backing || backing.ensureForUpload(basic.map, residency, true);
+        if (ready) residency.touch(basic.map, textureBytes(basic.map, gpuBytesByTexture));
+      }
+      if (material.name.endsWith('/VertexDeform_inst')) {
+        const ready = !backing || backing.ensureForUpload(grassTint, residency, true);
+        if (ready) residency.touch(grassTint, grassTintBytes);
+      }
+    }
+  };
 }
 
 function attachContextRestored(
   canvas: HTMLCanvasElement,
-  residency: MapTextureResidency
+  residency: MapTextureResidency,
+  backing: DxtTextureBacking | null
 ): void {
-  canvas.addEventListener('webglcontextrestored', () => residency.contextRestored());
+  canvas.addEventListener(
+    'webglcontextrestored',
+    () => {
+      backing?.contextRestored();
+      residency.contextRestored();
+    },
+    { capture: true }
+  );
 }
 
 function createPrepareVisibleTextures(
@@ -376,8 +465,15 @@ export async function loadRift(
   options: LoadRiftOptions = {}
 ): Promise<THREE.Group> {
   const base = 'assets/maps/';
-  const response = await fetch(`${base}rift-dxt.json`);
-  if (!response.ok) throw new Error('Map texture manifest could not be loaded');
+  const loader = new GLTFLoader();
+  const [response, releaseGeometryTransport] = await Promise.all([
+    fetch(`${base}rift-dxt.json`),
+    installMapGeometryTransport(loader, base),
+  ]);
+  if (!response.ok) {
+    releaseGeometryTransport();
+    throw new Error('Map texture manifest could not be loaded');
+  }
   const records = (await response.json()) as Record<string, DxtRecord>;
   const native =
     !forceWebP &&
@@ -385,6 +481,7 @@ export async function loadRift(
     renderer.extensions.has('WEBGL_compressed_texture_s3tc_srgb');
   const maxAnisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
   const cpuTextureCacheBytes = options.cpuTextureCacheBytes ?? Infinity;
+  const eagerAllVisible = !Number.isFinite(cpuTextureCacheBytes);
   const backing = native ? new DxtTextureBacking(cpuTextureCacheBytes) : null;
   const hiddenNodeSet = new Set(initialVisibility.hiddenNodes);
   const cache = new Map<string, Promise<THREE.CompressedTexture>>();
@@ -440,19 +537,20 @@ export async function loadRift(
     return pending;
   }
 
-  const loader = new GLTFLoader();
-  const releaseGeometryTransport = await installMapGeometryTransport(loader, base);
   let visibleImages: Set<string> | null = null;
   if (native)
     loader.register((parser) => ({
       // Replace the built-in WebP extension handler only for this source map.
       name: 'EXT_texture_webp',
       loadTexture: async (index: number) => {
-        visibleImages ??= collectVisibleImageNames(parser.json, hiddenNodeSet);
+        if (eagerAllVisible) visibleImages ??= collectVisibleImageNames(parser.json, hiddenNodeSet);
         const textureDef = parser.json.textures[index];
         const sourceIndex = textureDef.extensions?.EXT_texture_webp?.source ?? textureDef.source;
         const imageName = parser.json.images[sourceIndex].name;
-        const texture = await compressed(imageName, visibleImages.has(imageName));
+        const texture = await compressed(
+          imageName,
+          eagerAllVisible && visibleImages!.has(imageName)
+        );
         const sampler = parser.json.samplers?.[textureDef.sampler];
         // All authored samplers in this frozen artifact use linear filtering.
         const wrap = (value: number | undefined) =>
@@ -476,13 +574,14 @@ export async function loadRift(
   }
 
   const grassTint = native
-    ? await compressed('grasstint_srx', true)
+    ? await compressed('grasstint_srx', eagerAllVisible)
     : await new THREE.TextureLoader().loadAsync(`${base}textures/grasstint_srx.webp`);
   grassTint.flipY = false;
   grassTint.colorSpace = THREE.SRGBColorSpace;
   grassTint.wrapS = grassTint.wrapT = THREE.ClampToEdgeWrapping;
+  const grassTintBytes = textureBytes(grassTint, gpuBytesByTexture);
   const residency = new MapTextureResidency();
-  attachContextRestored(renderer.domElement, residency);
+  attachContextRestored(renderer.domElement, residency, backing);
   const scene = gltf.scene;
   scene.userData.textureResidency = residency;
   const meshTextures = new Map<THREE.Object3D, Map<THREE.Texture, number>>();
@@ -502,8 +601,7 @@ export async function loadRift(
       setStableMaterialOrder(material, sourceMaterial);
       const basic = material as THREE.MeshBasicMaterial;
       if (basic.map) textures.set(basic.map, textureBytes(basic.map, gpuBytesByTexture));
-      if (material.name.endsWith('/VertexDeform_inst'))
-        textures.set(grassTint, textureBytes(grassTint, gpuBytesByTexture));
+      if (material.name.endsWith('/VertexDeform_inst')) textures.set(grassTint, grassTintBytes);
     }
     meshTextures.set(object, textures);
     attachMeshTextureHooks(
@@ -511,6 +609,7 @@ export async function loadRift(
       residency,
       backing,
       grassTint,
+      grassTintBytes,
       gpuBytesByTexture,
       maxAnisotropy
     );
@@ -524,6 +623,7 @@ export async function loadRift(
     backing ? createPrefetchPrepare(backing, residency) : undefined
   );
   if (backing) {
+    scene.userData.resetTextureBacking = () => backing.contextRestored();
     scene.userData.prepareVisibleTextures = createPrepareVisibleTextures(
       scene,
       meshTextures,

@@ -8,6 +8,11 @@ import type { World } from '../simulation/world';
 
 type CampMarker = { point: Vec2; seconds: number | null };
 const campCueSeconds = 30;
+const RIFT_CAMP_BY_ID = new Map(RIFT_CAMPS.map((entry) => [entry.id, entry]));
+const SCUTTLER_CAMP_POINT = {
+  baron: SCUTTLER_SOURCE.camps.find((camp) => camp.id === 'baron-scuttler')!.point,
+  dragon: SCUTTLER_SOURCE.camps.find((camp) => camp.id === 'dragon-scuttler')!.point,
+} as const;
 
 export function dragonCountdownTick(world: World): number | null {
   const readyTick = world.riftObjectives?.dragon.nextReadyTick;
@@ -48,7 +53,9 @@ export function scuttlerCountdowns(world: World) {
   const { scuttlers, tick } = world;
   if (!scuttlers) return [];
   const opening = tick < SCUTTLER_POLICY.firstReadyTick;
-  return RIVER_SIDES.flatMap((side) => {
+  const result: { side: (typeof RIVER_SIDES)[number]; point: Vec2; readyTick: number }[] = [];
+  for (let i = 0; i < RIVER_SIDES.length; i++) {
+    const side = RIVER_SIDES[i];
     let readyTick: number | undefined;
     if (opening) readyTick = SCUTTLER_POLICY.firstReadyTick;
     else if (scuttlers.pending?.side === side) readyTick = scuttlers.pending.readyTick;
@@ -63,25 +70,31 @@ export function scuttlerCountdowns(world: World) {
       readyTick <= tick ||
       (!opening && readyTick - tick > campCueSeconds * TICK_RATE)
     )
-      return [];
-    const point = SCUTTLER_SOURCE.camps.find((camp) => camp.id === `${side}-scuttler`)!.point;
-    return [{ side, point, readyTick }];
-  });
+      continue;
+    result.push({ side, point: SCUTTLER_CAMP_POINT[side], readyTick });
+  }
+  return result;
 }
 
 export function minimapCampMarkers(world: World): CampMarker[] {
   const { tick } = world;
-  const markers: CampMarker[] = world.jungleCamps.map((camp) => {
-    const def = RIFT_CAMPS.find((entry) => entry.id === camp.id)!;
-    const readyTick =
-      tick < def.firstReadyTick ? def.firstReadyTick : camp.knownRespawnTicks[world.hero.team];
-    return {
+  const team = world.hero.team;
+  const camps = world.jungleCamps;
+  const markers: CampMarker[] = new Array(camps.length);
+  for (let i = 0; i < camps.length; i++) {
+    const camp = camps[i];
+    const def = RIFT_CAMP_BY_ID.get(camp.id)!;
+    const readyTick = tick < def.firstReadyTick ? def.firstReadyTick : camp.knownRespawnTicks[team];
+    markers[i] = {
       point: def.point,
       seconds: readyTick === null ? null : Math.ceil((readyTick - tick) / TICK_RATE),
     };
-  });
-  for (const { point, readyTick } of scuttlerCountdowns(world))
+  }
+  const scuttlers = scuttlerCountdowns(world);
+  for (let i = 0; i < scuttlers.length; i++) {
+    const { point, readyTick } = scuttlers[i];
     markers.push({ point, seconds: Math.ceil((readyTick - tick) / TICK_RATE) });
+  }
   return markers;
 }
 

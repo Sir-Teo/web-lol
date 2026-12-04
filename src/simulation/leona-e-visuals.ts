@@ -1,7 +1,7 @@
 import type { ChampionState, LuxImpactFrame, Projectile, Team, Unit } from './types';
 import type { World } from './world';
 import type { Vec2 } from './math';
-import { capturePoseFrame } from './pose-history';
+import { capturePoseFrame, clonePointFrame, clonePoseFrame } from './pose-history';
 import { impactTargetRig, type ImpactRig } from '../content/impact-target';
 import timing from '../content/leona-e-history-bounds.json';
 
@@ -102,7 +102,7 @@ export function beginZenithVisual(world: World, source: Unit, state: ChampionSta
     endTick: null,
     endReason: null,
     death: null,
-    frames: [structuredClone(first)],
+    frames: [clonePointFrame(first)],
     flight: null,
     dash: null,
     arrival: null,
@@ -266,7 +266,7 @@ export function advanceZenithVisuals(world: World) {
       append(
         r.frames,
         r.death && world.tick > r.death.tick
-          ? { ...structuredClone(old), tick: world.tick }
+          ? clonePointFrame(old, world.tick)
           : pointFrame(world, source)
       );
       if (r.frames.length > timing.bounds.sourceWindow)
@@ -284,7 +284,7 @@ export function advanceZenithVisuals(world: World) {
           const next =
             (c.detachedTick === null || c.detachedTick === world.tick) && target
               ? poseFrame(world, target)
-              : { ...structuredClone(old), tick: world.tick };
+              : clonePoseFrame(old, world.tick);
           if (c.detachedTick === null && (!target || !world.alive(target)))
             c.detachedTick = world.tick;
           append(c.frames, next);
@@ -295,7 +295,7 @@ export function advanceZenithVisuals(world: World) {
         const next =
           a.detachedTick === null || a.detachedTick === world.tick
             ? poseFrame(world, source)
-            : { ...structuredClone(old), tick: world.tick };
+            : clonePoseFrame(old, world.tick);
         if (a.detachedTick === null && !world.alive(source)) a.detachedTick = world.tick;
         append(a.frames, next);
       }

@@ -136,19 +136,38 @@ export function triggerScorchclaw(w: World, source: Unit, primary: Unit, categor
 }
 /** Four one-second pulses; an already applied burn survives its owner's death. */
 export function advanceScorchclawBurns(w: World): void {
-  for (const target of w.units) {
-    if (!target.scorchclawBurns.length) continue;
-    if (!w.alive(target) || (target.kind === 'monster' && target.monster.phase === 'returning')) {
-      target.scorchclawBurns = [];
+  const units = w.units;
+  const tick = w.tick;
+  for (let i = 0; i < units.length; i++) {
+    const target = units[i];
+    const burns = target.scorchclawBurns;
+    if (burns.length === 0) continue;
+    if (target.hp <= 0 || (target.kind === 'monster' && target.monster.phase === 'returning')) {
+      burns.length = 0;
       continue;
     }
-    for (const burn of [...target.scorchclawBurns]) {
+    const snapshot = burns.length === 1 ? null : burns.slice();
+    if (snapshot === null) {
+      const burn = burns[0];
       const source = w.unit(burn.sourceId);
-      if (source && w.tick <= burn.endTick && w.tick >= burn.nextTick) {
+      if (source && tick <= burn.endTick && tick >= burn.nextTick) {
         burn.nextTick += P.burnIntervalTicks;
         w.damage(source, target, burn.damagePerTick, 'true', 'companion-passive');
       }
+    } else {
+      for (let j = 0; j < snapshot.length; j++) {
+        const burn = snapshot[j];
+        const source = w.unit(burn.sourceId);
+        if (source && tick <= burn.endTick && tick >= burn.nextTick) {
+          burn.nextTick += P.burnIntervalTicks;
+          w.damage(source, target, burn.damagePerTick, 'true', 'companion-passive');
+        }
+      }
     }
-    target.scorchclawBurns = target.scorchclawBurns.filter((b) => b.endTick > w.tick);
+    let write = 0;
+    for (let j = 0; j < burns.length; j++) {
+      if (burns[j].endTick > tick) burns[write++] = burns[j];
+    }
+    burns.length = write;
   }
 }

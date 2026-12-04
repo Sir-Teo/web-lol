@@ -182,10 +182,16 @@ const replayEnvelopeSchema = z.object({
     .min(1),
 });
 
+const REPLAY_TEXT_ENCODER = new TextEncoder();
+const HEX_BYTE_LUT = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+
 export async function digestSnapshotSha256(snapshotText: string): Promise<string> {
-  const bytes = new TextEncoder().encode(snapshotText);
+  const bytes = REPLAY_TEXT_ENCODER.encode(snapshotText);
   const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  const view = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < view.length; i++) hex += HEX_BYTE_LUT[view[i]];
+  return hex;
 }
 
 export function cloneCommand(command: Command): Command {
@@ -417,16 +423,28 @@ export class MatchReplayRecorder {
     const endTick = this.world.tick;
     this.endTickValue = endTick;
     const finalSnapshot = this.world.snapshot();
-    const entries = structuredClone(this.entries);
-    const snapshots = [...this.checkpointSnapshots].sort(([a], [b]) => a - b);
-    const checkpoints: ReplayCheckpoint[] = [];
-    for (const [tick, snapshot] of snapshots) {
-      checkpoints.push({
-        tick,
-        sha256: await digestSnapshotSha256(snapshot),
-      });
+    const entries: ReplayEntry[] = new Array(this.entries.length);
+    for (let i = 0; i < this.entries.length; i++) {
+      const entry = this.entries[i];
+      const action = entry.action;
+      entries[i] = {
+        tick: entry.tick,
+        action:
+          action.type === 'enqueue'
+            ? { type: 'enqueue', command: cloneCommand(action.command) }
+            : { ...action },
+      };
     }
-    const finalSha256 = await digestSnapshotSha256(finalSnapshot);
+    const snapshots = [...this.checkpointSnapshots].sort(([a], [b]) => a - b);
+    const [checkpoints, finalSha256] = await Promise.all([
+      Promise.all(
+        snapshots.map(async ([tick, snapshot]) => ({
+          tick,
+          sha256: await digestSnapshotSha256(snapshot),
+        }))
+      ),
+      digestSnapshotSha256(finalSnapshot),
+    ]);
     return {
       format: REPLAY_FORMAT,
       version: SNAPSHOT_VERSION,
@@ -548,6 +566,8 @@ export class MatchReplayPlayer {
   private readonly checkpointByTick: ReadonlyMap<number, string>;
   private readonly verifiedTicks = new Set<number>();
   private readonly keyframes: ReplayKeyframe[] = [];
+  private readonly keyframeTicks = new Set<number>();
+  private readonly checkpointTicks: number[];
   private pendingVerification: Promise<void> = Promise.resolve();
 
   constructor(
@@ -556,12 +576,14 @@ export class MatchReplayPlayer {
     private readonly keyframeIntervalTicks = 10 * TICK_RATE
   ) {
     this.checkpointByTick = new Map(log.checkpoints.map((cp) => [cp.tick, cp.sha256]));
+    this.checkpointTicks = log.checkpoints.map((cp) => cp.tick);
     this.world = World.fromSnapshot(log.initialSnapshot, battlefield);
     this.keyframes.push({
       tick: log.startTick,
       snapshot: log.initialSnapshot,
       cursor: 0,
     });
+    this.keyframeTicks.add(log.startTick);
     this.scheduleCheckpointVerification(
       log.startTick,
       log.checkpoints[0].sha256,
@@ -615,42 +637,78 @@ export class MatchReplayPlayer {
     });
   }
 
+  private nextCheckpointAfter(tick: number): number {
+    const cps = this.checkpointTicks;
+    let lo = 0;
+    let hi = cps.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (cps[mid] <= tick) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < cps.length ? cps[lo] : this.log.endTick;
+  }
+
   step(count = 1): number {
     if (this.divergenceError) return 0;
     let stepped = 0;
-    for (let i = 0; i < count; i++) {
+    let remaining = count;
+    while (remaining > 0) {
       this.applyEntriesForCurrentTick();
       if (this.world.tick >= this.log.endTick || this.world.winner !== null) {
         this.playing = false;
         break;
       }
-      this.world.step(1);
-      stepped++;
+      const curTick = this.world.tick;
+      let nextStop = Math.min(this.log.endTick, curTick + remaining);
+      if (this.cursor < this.log.entries.length) {
+        const nextEntryTick = this.log.entries[this.cursor].tick;
+        if (nextEntryTick > curTick && nextEntryTick < nextStop) nextStop = nextEntryTick;
+      }
+      const nextCp = this.nextCheckpointAfter(curTick);
+      if (nextCp < nextStop) nextStop = nextCp;
+      if (this.keyframeIntervalTicks > 0) {
+        const rem = (curTick - this.log.startTick) % this.keyframeIntervalTicks;
+        const nextKf = curTick + (this.keyframeIntervalTicks - rem);
+        if (nextKf < nextStop) nextStop = nextKf;
+      }
+      const batch = Math.max(1, nextStop - curTick);
+      const tickBefore = curTick;
+      this.world.step(batch);
+      const advanced = this.world.tick - tickBefore;
+      stepped += advanced;
+      remaining -= advanced;
+
+      let cachedSnap: string | null = null;
+      const getSnap = () => (cachedSnap ??= this.world.snapshot());
       const expectedStepCheckpoint = this.checkpointByTick.get(this.world.tick);
       if (expectedStepCheckpoint !== undefined) {
-        this.scheduleCheckpointVerification(
-          this.world.tick,
-          expectedStepCheckpoint,
-          this.world.snapshot()
-        );
+        this.scheduleCheckpointVerification(this.world.tick, expectedStepCheckpoint, getSnap());
       }
       if (
         this.keyframeIntervalTicks > 0 &&
         (this.world.tick - this.log.startTick) % this.keyframeIntervalTicks === 0 &&
-        !this.keyframes.some((kf) => kf.tick === this.world.tick)
+        !this.keyframeTicks.has(this.world.tick)
       ) {
+        this.keyframeTicks.add(this.world.tick);
         this.keyframes.push({
           tick: this.world.tick,
-          snapshot: this.world.snapshot(),
+          snapshot: getSnap(),
           cursor: this.cursor,
         });
       }
       this.applyEntriesForCurrentTick();
       if (this.world.tick >= this.log.endTick || this.world.winner !== null) {
+        // Re-snapshot if entries applied on the final tick mutated world state.
+        const finalSnap =
+          cachedSnap !== null &&
+          (this.cursor === 0 || this.log.entries[this.cursor - 1].tick !== this.world.tick)
+            ? cachedSnap
+            : this.world.snapshot();
         this.scheduleCheckpointVerification(
           this.world.tick,
           this.log.finalSha256,
-          this.world.snapshot(),
+          finalSnap,
           false
         );
         this.playing = false;
@@ -686,7 +744,16 @@ export class MatchReplayPlayer {
     this.seek(this.log.startTick);
     while (this.world.tick < this.log.endTick && this.world.winner === null) {
       this.applyEntriesForCurrentTick();
-      this.world.step(1);
+      const curTick = this.world.tick;
+      let nextStop = this.log.endTick;
+      if (this.cursor < this.log.entries.length) {
+        const nextEntryTick = this.log.entries[this.cursor].tick;
+        if (nextEntryTick > curTick && nextEntryTick < nextStop) nextStop = nextEntryTick;
+      }
+      const nextCp = this.nextCheckpointAfter(curTick);
+      if (nextCp < nextStop) nextStop = nextCp;
+      const batch = Math.max(1, nextStop - curTick);
+      this.world.step(batch);
       const expected = this.checkpointByTick.get(this.world.tick);
       if (expected !== undefined) {
         const actual = await digestSnapshotSha256(this.world.snapshot());

@@ -1,5 +1,6 @@
 import { ALPHA_CONTACT_HISTORY_TICKS } from '../content/masteryi-q-contact-timing';
 import { ALPHA_MARK_TICKS, alphaVanished, type AlphaStrikeMark } from './masteryi-alpha-strike';
+import { clonePointFrame } from './pose-history';
 import {
   isStructureKind,
   type ChampionState,
@@ -94,7 +95,7 @@ export function advanceAlphaContacts(world: World): void {
       const current =
         r.detachedTick === null && target
           ? frame(world, target)
-          : { ...structuredClone(previous), tick: world.tick };
+          : clonePointFrame(previous, world.tick);
       if (
         target &&
         !world.alive(target) &&

@@ -9,7 +9,7 @@ import {
 import type { LuxImpactFrame, Projectile, Team, Unit } from './types';
 import type { Vec2 } from './math';
 import type { World } from './world';
-import { capturePoseFrame } from './pose-history';
+import { capturePoseFrame, clonePoseFrame } from './pose-history';
 
 export interface BaronFlightFrame {
   tick: number;
@@ -185,7 +185,7 @@ export function advanceBaronAttackContacts(world: World) {
     const frame =
       impact.detachedTick === null && target
         ? impactFrame(world, target)
-        : { ...structuredClone(previous), tick: world.tick };
+        : clonePoseFrame(previous, world.tick);
     if (impact.detachedTick === null && (!target || !world.alive(target)))
       impact.detachedTick = world.tick;
     if (previous.tick === world.tick) impact.frames[impact.frames.length - 1] = frame;

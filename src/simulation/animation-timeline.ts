@@ -97,6 +97,106 @@ export function advanceAnimationTimeline(
   return { tick, primary, transition };
 }
 
+/** Mutates `previous` in place when available; caller must supply a detached `nextPrimary`
+ * (e.g. a scratch pose) and every external consumer must clone via `cloneAnimationTimeline`. */
+export function advanceAnimationTimelineInPlace(
+  previous: AnimationTimeline | null,
+  nextPrimary: MobilePose,
+  tick: number,
+  durations: Readonly<Record<string, number>>
+): AnimationTimeline {
+  if (!previous) {
+    return {
+      tick,
+      primary: {
+        kind: nextPrimary.kind,
+        clip: nextPrimary.clip,
+        time: nextPrimary.time,
+        rate: nextPrimary.rate,
+        loop: nextPrimary.loop,
+        unclampedTime: nextPrimary.unclampedTime,
+        cut: nextPrimary.cut,
+        settled: nextPrimary.settled,
+      },
+      transition: null,
+    };
+  }
+  const prevPrimary = previous.primary;
+  if (nextPrimary.cut) {
+    previous.transition = null;
+  } else if (prevPrimary.clip !== nextPrimary.clip) {
+    const transition = previous.transition;
+    const share = transition
+      ? Math.max(0, Math.min(1, (tick - transition.startTick) / ANIMATION_FADE_TICKS))
+      : 1;
+    const outgoing: PoseLayer[] = [];
+    if (share > 1e-8) {
+      const duration = durations[prevPrimary.clip];
+      const unclamped = Math.max(
+        0,
+        prevPrimary.unclampedTime + ((tick - previous.tick) / 60) * prevPrimary.rate
+      );
+      outgoing.push({
+        clip: prevPrimary.clip,
+        time: prevPrimary.loop && duration > 0 ? unclamped % duration : Math.min(unclamped, duration),
+        rate: prevPrimary.rate,
+        loop: prevPrimary.loop,
+        unclampedTime: unclamped,
+        weight: share,
+      });
+    }
+    if (transition && share < 1) {
+      const rem = 1 - share;
+      const dt = (tick - transition.startTick) / 60;
+      const prevOut = transition.outgoing;
+      for (let i = 0; i < prevOut.length; i++) {
+        const layer = prevOut[i];
+        if (layer.clip === nextPrimary.clip) continue;
+        const weight = layer.weight * rem;
+        if (weight > 1e-8) {
+          const duration = durations[layer.clip];
+          const unclamped = Math.max(0, layer.unclampedTime + dt * layer.rate);
+          outgoing.push({
+            clip: layer.clip,
+            time: layer.loop && duration > 0 ? unclamped % duration : Math.min(unclamped, duration),
+            rate: layer.rate,
+            loop: layer.loop,
+            unclampedTime: unclamped,
+            weight,
+          });
+        }
+      }
+    }
+    previous.transition = { startTick: tick, outgoing };
+  } else if (previous.transition && tick - 1 >= previous.transition.startTick + ANIMATION_FADE_TICKS) {
+    previous.transition = null;
+  }
+  previous.tick = tick;
+  prevPrimary.kind = nextPrimary.kind;
+  prevPrimary.clip = nextPrimary.clip;
+  prevPrimary.time = nextPrimary.time;
+  prevPrimary.rate = nextPrimary.rate;
+  prevPrimary.loop = nextPrimary.loop;
+  prevPrimary.unclampedTime = nextPrimary.unclampedTime;
+  prevPrimary.cut = nextPrimary.cut;
+  prevPrimary.settled = nextPrimary.settled;
+  return previous;
+}
+
+function invalidLayer(
+  layer: Pick<PoseLayer, 'clip' | 'time' | 'loop' | 'unclampedTime'>,
+  durations: Readonly<Record<string, number>>
+): boolean {
+  if (!Object.hasOwn(durations, layer.clip)) return true;
+  const duration = durations[layer.clip];
+  if (layer.time > duration + 1e-7) return true;
+  const mappedTime =
+    layer.loop && duration > 0
+      ? layer.unclampedTime % duration
+      : Math.min(layer.unclampedTime, duration);
+  return Math.abs(layer.time - mappedTime) > 1e-7;
+}
+
 export function validAnimationTimeline(
   timeline: AnimationTimeline | null,
   durations: Readonly<Record<string, number>> | undefined,
@@ -104,26 +204,24 @@ export function validAnimationTimeline(
 ): boolean {
   if (!!durations !== !!timeline) return false;
   if (!timeline || !durations) return true;
-  const layers = [timeline.primary, ...(timeline.transition?.outgoing ?? [])];
-  const outgoing = timeline.transition?.outgoing ?? [];
-  return !(
-    timeline.tick > at ||
-    layers.some((layer) => {
-      if (!Object.hasOwn(durations, layer.clip) || layer.time > durations[layer.clip] + 1e-7)
-        return true;
-      const duration = durations[layer.clip];
-      const mappedTime =
-        layer.loop && duration > 0
-          ? layer.unclampedTime % duration
-          : Math.min(layer.unclampedTime, duration);
-      return Math.abs(layer.time - mappedTime) > 1e-7;
-    }) ||
-    new Set(outgoing.map((layer) => layer.clip)).size !== outgoing.length ||
-    outgoing.some((layer) => layer.clip === timeline.primary.clip) ||
-    outgoing.reduce((sum, layer) => sum + layer.weight, 0) > 1 + 1e-7 ||
-    (timeline.transition &&
-      (timeline.primary.cut ||
-        timeline.transition.startTick > timeline.tick ||
-        timeline.tick - 1 >= timeline.transition.startTick + ANIMATION_FADE_TICKS))
-  );
+  if (timeline.tick > at) return false;
+  if (invalidLayer(timeline.primary, durations)) return false;
+  const transition = timeline.transition;
+  if (!transition) return true;
+  if (
+    timeline.primary.cut ||
+    transition.startTick > timeline.tick ||
+    timeline.tick - 1 >= transition.startTick + ANIMATION_FADE_TICKS
+  )
+    return false;
+  const outgoing = transition.outgoing;
+  const primaryClip = timeline.primary.clip;
+  let weightSum = 0;
+  for (let i = 0; i < outgoing.length; i++) {
+    const layer = outgoing[i];
+    if (layer.clip === primaryClip || invalidLayer(layer, durations)) return false;
+    for (let j = 0; j < i; j++) if (outgoing[j].clip === layer.clip) return false;
+    weightSum += layer.weight;
+  }
+  return weightSum <= 1 + 1e-7;
 }

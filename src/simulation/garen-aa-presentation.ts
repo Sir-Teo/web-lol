@@ -6,7 +6,7 @@ import {
 } from '../content/garen-aa-particle-timing';
 import { MOBILE_CLIP_DURATIONS } from '../content/mobile-clip-durations';
 import { STRUCTURE_ANIMATION_PROFILES } from '../content/structure-animation';
-import { capturePoseFrame, validPoseFrame, samePose } from './pose-history';
+import { capturePoseFrame, clonePoseFrame, validPoseFrame, samePose } from './pose-history';
 import {
   attackSoundMaterial,
   attackSoundMaterialForRig,
@@ -127,7 +127,7 @@ export function advanceGarenAttackPoses(world: World) {
             ...capturePoseFrame(target, world.tick),
             audience: (['blue', 'red'] as const).filter((team) => world.visible(target, team)),
           }
-        : { ...structuredClone(previous), tick: world.tick };
+        : clonePoseFrame(previous, world.tick);
       // Lethal cleanup may remove the last vision source after the accepted
       // contact. Preserve its already-known endpoint, never a later hidden move.
       if (

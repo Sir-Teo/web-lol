@@ -1,6 +1,6 @@
 import type { ChampionState, LuxImpactFrame, Team, Unit } from './types';
 import type { World } from './world';
-import { capturePoseFrame, samePose, validPoseFrame } from './pose-history';
+import { capturePoseFrame, clonePoseFrame, samePose, validPoseFrame } from './pose-history';
 import { impactTargetRig, type ImpactRig } from '../content/impact-target';
 import timing from '../content/leona-w-presentation.json';
 import { LEONA_COMBAT_POLICY } from '../content/leona-combat-policy';
@@ -117,7 +117,7 @@ export function advanceEclipseVisuals(world: World) {
       const f =
         r.detachedTick === null || r.detachedTick === world.tick
           ? frame(world, source)
-          : { ...structuredClone(last), tick: world.tick };
+          : clonePoseFrame(last, world.tick);
       if (r.detachedTick === null && !world.alive(source)) r.detachedTick = world.tick;
       append(r.frames, f);
       if (!r.detonation || world.tick >= r.detonation.tick + timing.targetHistoryTicks) continue;
@@ -127,7 +127,7 @@ export function advanceEclipseVisuals(world: World) {
         const f =
           (c.detachedTick === null || c.detachedTick === world.tick) && target
             ? frame(world, target)
-            : { ...structuredClone(old), tick: world.tick };
+            : clonePoseFrame(old, world.tick);
         if (c.detachedTick === null && (!target || !world.alive(target)))
           c.detachedTick = world.tick;
         append(c.frames, f);

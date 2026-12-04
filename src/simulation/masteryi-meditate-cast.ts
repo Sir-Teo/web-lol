@@ -1,5 +1,6 @@
 import { MEDITATE_CAST_HISTORY_TICKS } from '../content/masteryi-w-cast-timing';
 import { alphaVanished } from './masteryi-alpha-strike';
+import { clonePointFrame } from './pose-history';
 import type { ChampionState, Team, Unit } from './types';
 import type { World } from './world';
 
@@ -54,7 +55,7 @@ export function advanceMeditateCasts(world: World): void {
       const current =
         record.detachedTick === null
           ? frame(world, unit)
-          : { ...structuredClone(previous), tick: world.tick };
+          : clonePointFrame(previous, world.tick);
       if (!world.alive(unit) && record.detachedTick === null) {
         record.detachedTick = world.tick;
         if (world.tick === record.startTick) current.audience = [...record.audience];

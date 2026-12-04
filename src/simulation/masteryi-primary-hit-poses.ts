@@ -1,6 +1,6 @@
 import { PRIMARY_HIT_HISTORY_TICKS } from '../content/masteryi-primary-hit-timing';
 import { STRUCTURE_ANIMATION_PROFILES } from '../content/structure-animation';
-import { capturePoseFrame, validPoseFrame, samePose } from './pose-history';
+import { capturePoseFrame, clonePoseFrame, validPoseFrame, samePose } from './pose-history';
 import type { MasterYiAttackAudio } from './masteryi-aa-presentation';
 import type { Unit } from './types';
 import type { World } from './world';
@@ -22,7 +22,7 @@ export function advancePrimaryHitPoses(world: World): void {
               ...capturePoseFrame(target, world.tick),
               audience: (['blue', 'red'] as const).filter((t) => world.visible(target, t)),
             }
-          : { ...structuredClone(previous), tick: world.tick };
+          : clonePoseFrame(previous, world.tick);
       if (
         target &&
         !world.alive(target) &&

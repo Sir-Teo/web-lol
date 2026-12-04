@@ -182,7 +182,14 @@ import { HawkshotSnow } from './hawkshot-snow';
 import { HawkshotLingerAurora } from './hawkshot-linger-aurora';
 import { HawkshotEchoes } from './hawkshot-echo';
 import { buildTerrain, SCALE } from './terrain';
-import { disposeModel, expectedModelAsset, makeModel, type UnitModel } from './models';
+import {
+  disposeModel,
+  ensureModelLoaded,
+  expectedModelAsset,
+  hasReferenceModel,
+  makeModel,
+  type UnitModel,
+} from './models';
 import { unitBarHeight } from './unit-bar-height';
 
 const PER_SIDE_CAMERA_LEAD = 470;
@@ -406,12 +413,16 @@ export class GameView {
   private fogMask = document.createElement('canvas');
   private readonly fogMaskCtx: CanvasRenderingContext2D;
   private fogPixels = new ImageData(128, 128);
+  private fogPixelsU32: Uint32Array | null = null;
   private fogTexture: THREE.CanvasTexture;
   private lastFogTick = -100;
   private fogSampler?: FogSampler;
   private readonly presentIds = new Set<number>();
+  private readonly activeNumberIds = new Set<number>();
+  private readonly activeStringIds = new Set<string>();
   private readonly groundFn = (p: Vec2) => this.ground(p);
   private readonly barPoint: Vec2 = { x: 0, y: 0 };
+  private softDepthActiveMask = 0;
   private bars: HTMLDivElement;
   private readonly shopkeeperMarker?: HTMLDivElement;
   /** Last presentation timestamp, available to development pose inspectors. */
@@ -485,7 +496,8 @@ export class GameView {
     if (!import.meta.env.DEV) this.renderer.debug.checkShaderErrors = false;
     this.renderer.setOpaqueSort(groundDisplayListSort);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.shadowMap.enabled = true;
+    const initialShadows = battlefield.id !== 'rift';
+    this.renderer.shadowMap.enabled = initialShadows;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.domElement.id = 'battlefield';
     this.renderer.domElement.setAttribute(
@@ -514,7 +526,7 @@ export class GameView {
     const sun = new THREE.DirectionalLight(0xffecd0, 2.4);
     this.sun = sun;
     sun.position.set(-20, 40, 18);
-    sun.castShadow = true;
+    sun.castShadow = initialShadows;
     sun.shadow.mapSize.set(2048, 2048);
     sun.shadow.camera.left = sun.shadow.camera.bottom = -45;
     sun.shadow.camera.right = sun.shadow.camera.top = 45;
@@ -616,6 +628,10 @@ export class GameView {
     this.fogCanvas = document.createElement('canvas');
     this.fogCanvas.width = this.fogCanvas.height = 256;
     if (battlefield.id === 'rift') this.fogPixels = new ImageData(256, 256);
+    this.fogPixelsU32 =
+      new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 4
+        ? new Uint32Array(this.fogPixels.data.buffer)
+        : null;
     const fogData = this.fogPixels.data;
     for (let i = 0; i < fogData.length; i += 4) {
       fogData[i] = 5;
@@ -641,6 +657,8 @@ export class GameView {
   }
   private mapTextureResidency?: MapTextureResidency;
   private mapTexturePrefetch?: MapTexturePrefetch;
+  private mapTextureBackingReset?: () => void;
+  private mapPrepareVisibleTextures?: (camera: THREE.Camera) => Promise<void>;
   async loadEnvironment(): Promise<void> {
     if (this.battlefield.id !== 'rift') return;
     const [terrain, image] = await Promise.all([
@@ -658,6 +676,8 @@ export class GameView {
     root.add(terrain);
     this.mapTextureResidency = terrain.userData.textureResidency;
     this.mapTexturePrefetch = terrain.userData.texturePrefetch;
+    this.mapTextureBackingReset = terrain.userData.resetTextureBacking;
+    this.mapPrepareVisibleTextures = terrain.userData.prepareVisibleTextures;
     this.scene.add(root);
     // Terrain has no animated transforms. Bake its final world placement once;
     // fog uniforms and materials remain live, as do all separate unit models.
@@ -675,9 +695,10 @@ export class GameView {
     canvas.getContext('2d')!.drawImage(image, 0, 0);
     this.mapTexture.needsUpdate = true;
     this.applyRiftFog(terrain);
-    await (
-      terrain.userData.prepareVisibleTextures as ((camera: THREE.Camera) => Promise<void>) | undefined
-    )?.(this.camera);
+    await this.prepareVisibleTextures();
+  }
+  async prepareVisibleTextures(): Promise<void> {
+    await this.mapPrepareVisibleTextures?.(this.camera);
   }
   private applyRiftFog(root: THREE.Object3D): void {
     root.traverse((object) => {
@@ -780,12 +801,19 @@ export class GameView {
     point: Vec2 & { structureTransform?: readonly number[] },
     elevation = 0
   ): { x: number; y: number; visible: boolean } {
-    return this.projectPosition(
-      point.x * SCALE,
-      (point.structureTransform ? point.structureTransform[13] * SCALE : this.ground(point)) +
-        elevation,
-      point.y * SCALE
-    );
+    this.projector
+      .set(
+        point.x * SCALE,
+        (point.structureTransform ? point.structureTransform[13] * SCALE : this.ground(point)) +
+          elevation,
+        point.y * SCALE
+      )
+      .project(this.camera);
+    return {
+      x: (this.projector.x + 1) * 0.5 * this.width,
+      y: (1 - this.projector.y) * 0.5 * this.height,
+      visible: this.projector.z > -1 && this.projector.z < 1,
+    };
   }
   private projectPosition(x: number, y: number, z: number) {
     this.projector.set(x, y, z).project(this.camera);
@@ -1015,10 +1043,10 @@ export class GameView {
     this.translateCamera(before.x - after.x, before.y - after.y);
     this.positionCamera();
   }
-  render(world: World, alpha: number, elapsed: number): void {
-    world.withVisionSnapshot(() => this.renderFrame(world, alpha, elapsed));
+  render(world: World, alpha: number, elapsed: number, skipPrefetch = false): void {
+    world.withVisionSnapshot(() => this.renderFrame(world, alpha, elapsed, skipPrefetch));
   }
-  private renderFrame(world: World, alpha: number, elapsed: number): void {
+  private renderFrame(world: World, alpha: number, elapsed: number, skipPrefetch = false): void {
     // No new simulation interval follows victory. A cycling accumulator alpha
     // would repeatedly rewind the last movement/pose beneath terminal playback.
     if (world.winner) alpha = 1;
@@ -1046,11 +1074,24 @@ export class GameView {
         this.positionCamera();
       } else this.frameLockedCamera(anchor, world.hero.team);
     } else this.positionCamera();
+    // On Summoner's Rift, terrain uses unlit MeshBasicMaterial and units have
+    // receiveShadow = false; only target dummies receive directional shadows.
+    // Skip the 2048x2048 shadow map pass and shadow-frustum rig updates when no
+    // receiver exists in the scene.
+    let hasShadowReceiver = this.battlefield.id !== 'rift';
+    if (!hasShadowReceiver) {
+      for (let i = 0; i < world.units.length; i++) {
+        if (world.units[i].kind === 'dummy') {
+          hasShadowReceiver = true;
+          break;
+        }
+      }
+    }
+    this.renderer.shadowMap.enabled = hasShadowReceiver;
+    this.sun.castShadow = hasShadowReceiver;
     this.rigPoseCulling.beginFrame(
       this.camera,
-      this.renderer.shadowMap.enabled && this.sun.visible && this.sun.castShadow
-        ? this.sun
-        : undefined
+      hasShadowReceiver && this.sun.visible ? this.sun : undefined
     );
     const present = this.presentIds;
     present.clear();
@@ -1067,6 +1108,13 @@ export class GameView {
         model = undefined;
       }
       if (!model) {
+        if (expectedAsset && !hasReferenceModel(expectedAsset)) {
+          void ensureModelLoaded(expectedAsset).then(
+            () => this.onAssetsReady?.(),
+            () => {}
+          );
+          continue;
+        }
         model = makeModel(u);
         if (u.structureTransform) {
           // Geometry already has centimeters baked in; preserve source rotation
@@ -1078,7 +1126,6 @@ export class GameView {
         if (isStructureKind(u.kind) && this.battlefield.id === 'rift')
           this.applyRiftFog(model.root);
         this.models.set(u.id, model);
-        this.scene.add(model.root);
       }
       const deathDuration = model.actions?.death?.getClip().duration ?? 0.65;
       const deathAge =
@@ -1093,7 +1140,8 @@ export class GameView {
         // Three propagates matrices through invisible children too. Retain the
         // rig in the model cache, outside the scene traversal until it is seen.
         if (model.root.parent === this.scene) this.scene.remove(model.root);
-        const bar = this.healthBars.get(u.id);
+        let bar = this.healthBars.get(u.id);
+        if (!bar && this.showHealthBars) bar = this.ensureBar(u);
         if (bar && !bar.hidden) bar.hidden = true;
         // The saved timeline supplies absolute pose/blend clocks on reveal.
         // Hidden actors cannot cast shadows or supply visible buff attachments.
@@ -1102,8 +1150,10 @@ export class GameView {
       if (model.root.parent !== this.scene) this.scene.add(model.root);
       const x = lerp(u.previous.x, u.x, alpha),
         y = lerp(u.previous.y, u.y, alpha);
+      this.barPoint.x = x;
+      this.barPoint.y = y;
       if (!u.structureTransform) {
-        model.root.position.set(x * SCALE, this.ground({ x, y }), y * SCALE);
+        model.root.position.set(x * SCALE, this.ground(this.barPoint), y * SCALE);
         model.root.rotation.y = u.kind === 'dummy' ? 0.3 : isStructureKind(u.kind) ? 0 : u.facing;
         model.root.rotation.z =
           u.deadAt === null || model.mixer
@@ -1219,77 +1269,83 @@ export class GameView {
         this.healthBars.get(id)?.remove();
         this.healthBars.delete(id);
       }
-    this.syncProjectiles(world, alpha);
-    this.syncFoxFires(world, alpha);
-    this.syncSpiritBolts(world, alpha);
-    this.syncEssences(world, alpha);
-    this.luxBeams.update(world, alpha, this.camera, terminalAge);
-    this.luxStreaks.update(world, alpha, terminalAge);
-    this.luxScorches.update(world, alpha, terminalAge);
-    this.luxGroundCharge.update(world, alpha);
-    this.luxGroundWarnings.update(world, alpha);
-    this.luxBokeh.update(world, alpha, this.camera, terminalAge);
-    this.luxChargeRays.update(world, alpha, this.camera);
-    this.luxAttackHoops.update(world, alpha, this.camera, terminalAge);
-    this.luxAttackTrails.update(world, alpha, terminalAge);
-    this.luxAttackCrescents.update(world, alpha, terminalAge);
-    this.luxImpacts.update(world, alpha, this.camera, terminalAge);
-    this.leonaDaybreak.update(world, alpha, this.camera, terminalAge);
-    this.leonaEclipseSkins.update(world, alpha, terminalAge);
-    this.leonaZenithSkins.update(world, alpha, terminalAge);
-    this.leonaSolarSkins.update(world, alpha, terminalAge);
-    this.leonaSolarProjections.update(world, alpha, terminalAge);
-    this.leonaZenithTrails.update(world, alpha, terminalAge);
-    this.leonaZenithSurfaces.update(world, alpha, this.camera, terminalAge);
-    this.leonaSolarSurfaces.update(world, alpha, this.camera, terminalAge);
-    this.leonaEclipseSurfaces.update(world, alpha, this.camera, terminalAge);
-    this.sunlight.update(world, alpha, this.camera, this.models, terminalAge);
-    this.luxIllumination.update(world, alpha, this.camera, this.models);
-    this.luxIlluminationTriggers.update(world, alpha, this.camera, terminalAge);
-    this.luxSingularities.update(world, alpha, terminalAge);
-    this.wind.update(world);
-    this.garenSpin.update(world, alpha, terminalAge);
-    this.garenJustice.update(world, alpha, this.camera, this.models, terminalAge);
-    this.garenPerseverance.update(world, alpha, terminalAge);
-    this.garenCourage.update(world, alpha, this.camera, this.models, terminalAge);
+    if (!(skipPrefetch && world.matchMode === 'lanes' && world.tick === 0)) {
+      this.syncProjectiles(world, alpha);
+      this.syncFoxFires(world, alpha);
+      this.syncSpiritBolts(world, alpha);
+      this.syncEssences(world, alpha);
+      this.luxBeams.update(world, alpha, this.camera, terminalAge);
+      this.luxStreaks.update(world, alpha, terminalAge);
+      this.luxScorches.update(world, alpha, terminalAge);
+      this.luxGroundCharge.update(world, alpha);
+      this.luxGroundWarnings.update(world, alpha);
+      this.luxBokeh.update(world, alpha, this.camera, terminalAge);
+      this.luxChargeRays.update(world, alpha, this.camera);
+      this.luxAttackHoops.update(world, alpha, this.camera, terminalAge);
+      this.luxAttackTrails.update(world, alpha, terminalAge);
+      this.luxAttackCrescents.update(world, alpha, terminalAge);
+      this.luxImpacts.update(world, alpha, this.camera, terminalAge);
+      this.leonaDaybreak.update(world, alpha, this.camera, terminalAge);
+      this.leonaEclipseSkins.update(world, alpha, terminalAge);
+      this.leonaZenithSkins.update(world, alpha, terminalAge);
+      this.leonaSolarSkins.update(world, alpha, terminalAge);
+      this.leonaSolarProjections.update(world, alpha, terminalAge);
+      this.leonaZenithTrails.update(world, alpha, terminalAge);
+      this.leonaZenithSurfaces.update(world, alpha, this.camera, terminalAge);
+      this.leonaSolarSurfaces.update(world, alpha, this.camera, terminalAge);
+      this.leonaEclipseSurfaces.update(world, alpha, this.camera, terminalAge);
+      this.sunlight.update(world, alpha, this.camera, this.models, terminalAge);
+      this.luxIllumination.update(world, alpha, this.camera, this.models);
+      this.luxIlluminationTriggers.update(world, alpha, this.camera, terminalAge);
+      this.luxSingularities.update(world, alpha, terminalAge);
+      this.wind.update(world);
+      this.garenSpin.update(world, alpha, terminalAge);
+      this.garenJustice.update(world, alpha, this.camera, this.models, terminalAge);
+      this.garenPerseverance.update(world, alpha, terminalAge);
+      this.garenCourage.update(world, alpha, this.camera, this.models, terminalAge);
+    }
     this.riverShrines.update(world, this.groundFn);
     this.ownedCompanions.update(world, alpha, this.groundFn);
-    this.oracleLens.update(world, alpha, this.groundFn, this.camera, terminalAge);
+    if (!(skipPrefetch && world.matchMode === 'lanes' && world.tick === 0)) {
+      this.oracleLens.update(world, alpha, this.groundFn, this.camera, terminalAge);
+    }
     this.milestone6Visuals.update(world, alpha, this.groundFn);
     this.originalVisuals.update(world, alpha, this.groundFn);
-    this.grompDeath.update(world, alpha, this.camera, this.models, terminalAge);
-    this.grompAttack.update(world, alpha, this.camera, terminalAge);
-    this.baronHits.update(world, alpha, this.camera, terminalAge);
-    this.baronFlights.update(world, alpha, this.camera, terminalAge);
-    this.garenDecisiveStrike.update(world, alpha, this.camera, this.models, terminalAge);
-    this.garenBasicAttacks.update(world, alpha, this.camera, terminalAge);
-    this.primaryTrails.update(world, alpha, this.camera, this.models, terminalAge);
-    this.passiveTrails.update(world, alpha, this.camera, this.models, terminalAge);
-    this.swordGlows.update(world, alpha, this.camera, this.models, terminalAge);
-    this.primaryHits.update(world, alpha, this.camera, terminalAge);
-    this.meditateDamage.update(world, alpha, this.camera, terminalAge);
-    this.highlanderKills.update(world, alpha, this.camera, terminalAge);
-    this.highlanderCasts.update(world, alpha, this.camera, terminalAge);
-    this.alphaEnds.update(world, alpha, this.camera, terminalAge);
-    this.alphaCasts.update(world, alpha, this.camera, terminalAge);
-    this.ahriQCasts.update(world, alpha, this.camera, terminalAge);
-    this.ahriQProjectiles.update(world, alpha, this.camera, terminalAge);
-    this.ahriWParticles.update(world, alpha, this.camera, terminalAge);
-    this.ahriEParticles.update(world, alpha, this.camera, terminalAge);
-    this.ahriRParticles.update(world, alpha, this.camera, terminalAge);
-    this.alphaContacts.update(world, alpha, this.camera, terminalAge);
-    this.meditateCasts.update(world, alpha, this.camera, terminalAge);
-    this.meditateBuffs.update(world, alpha, this.camera, terminalAge);
-    this.dust.update(world, this.camera);
-    this.smoke.update(world, this.camera);
-    this.echoes.update(world);
-    this.arrivals.update(world);
-    this.arrivalGlows.update(world, this.camera);
-    this.darkness.update(world, this.camera);
-    this.radial.update(world, this.camera);
-    this.sparkle.update(world, this.camera);
-    this.snow.forEach((layer) => layer.update(world, this.camera));
-    this.lingerAurora.update(world);
+    if (!(skipPrefetch && world.matchMode === 'lanes' && world.tick === 0)) {
+      this.grompDeath.update(world, alpha, this.camera, this.models, terminalAge);
+      this.grompAttack.update(world, alpha, this.camera, terminalAge);
+      this.baronHits.update(world, alpha, this.camera, terminalAge);
+      this.baronFlights.update(world, alpha, this.camera, terminalAge);
+      this.garenDecisiveStrike.update(world, alpha, this.camera, this.models, terminalAge);
+      this.garenBasicAttacks.update(world, alpha, this.camera, terminalAge);
+      this.primaryTrails.update(world, alpha, this.camera, this.models, terminalAge);
+      this.passiveTrails.update(world, alpha, this.camera, this.models, terminalAge);
+      this.swordGlows.update(world, alpha, this.camera, this.models, terminalAge);
+      this.primaryHits.update(world, alpha, this.camera, terminalAge);
+      this.meditateDamage.update(world, alpha, this.camera, terminalAge);
+      this.highlanderKills.update(world, alpha, this.camera, terminalAge);
+      this.highlanderCasts.update(world, alpha, this.camera, terminalAge);
+      this.alphaEnds.update(world, alpha, this.camera, terminalAge);
+      this.alphaCasts.update(world, alpha, this.camera, terminalAge);
+      this.ahriQCasts.update(world, alpha, this.camera, terminalAge);
+      this.ahriQProjectiles.update(world, alpha, this.camera, terminalAge);
+      this.ahriWParticles.update(world, alpha, this.camera, terminalAge);
+      this.ahriEParticles.update(world, alpha, this.camera, terminalAge);
+      this.ahriRParticles.update(world, alpha, this.camera, terminalAge);
+      this.alphaContacts.update(world, alpha, this.camera, terminalAge);
+      this.meditateCasts.update(world, alpha, this.camera, terminalAge);
+      this.meditateBuffs.update(world, alpha, this.camera, terminalAge);
+      this.dust.update(world, this.camera);
+      this.smoke.update(world, this.camera);
+      this.echoes.update(world);
+      this.arrivals.update(world);
+      this.arrivalGlows.update(world, this.camera);
+      this.darkness.update(world, this.camera);
+      this.radial.update(world, this.camera);
+      this.sparkle.update(world, this.camera);
+      this.snow.forEach((layer) => layer.update(world, this.camera));
+      this.lingerAurora.update(world);
+    }
     const selected = world.unit(this.selected ?? world.player.id);
     this.selection.visible = !!selected && world.alive(selected) && unitVisible(world, selected);
     if (selected) {
@@ -1383,90 +1439,132 @@ export class GameView {
       this.particleBatcher.restore();
     }
     this.mapTextureResidency?.endFrame();
-    this.mapTexturePrefetch?.update(this.renderer, this.camera);
+    if (!skipPrefetch) this.mapTexturePrefetch?.update(this.renderer, this.camera);
   }
   private prepareSoftParticleDepth(): void {
     type SoftMesh = THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
-    const collect = (
-      maps: ReadonlyArray<ReadonlyMap<string, SoftMesh> | undefined>
-    ): SoftMesh[] => {
-      const result: SoftMesh[] = [];
-      for (const map of maps) {
-        if (!map?.size) continue;
-        for (const mesh of map.values()) {
-          if (mesh.material.uniforms.softDepth) result.push(mesh);
-        }
-      }
-      return result;
-    };
-    const entries: Array<{
-      run: () => void;
-      meshes: SoftMesh[];
-    }> = [
-      {
-        run: () => this.leonaEclipseSurfaces.prepareDepth(this.renderer, this.camera),
-        meshes: collect([this.leonaEclipseSurfaces.models]),
-      },
-      {
-        run: () => this.leonaZenithSurfaces.prepareDepth(this.renderer, this.camera),
-        meshes: collect([this.leonaZenithSurfaces.models]),
-      },
-      {
-        run: () => this.leonaSolarSurfaces.prepareDepth(this.renderer, this.camera),
-        meshes: collect([this.leonaSolarSurfaces.models]),
-      },
-      {
-        run: () => this.ahriQProjectiles.prepareDepth(this.renderer, this.camera),
-        meshes: collect([this.ahriQProjectiles.surfaces?.models, this.ahriQProjectiles.models]),
-      },
-      {
-        run: () => this.ahriWParticles.prepareDepth(this.renderer, this.camera),
-        meshes: collect([this.ahriWParticles.surfaces?.models, this.ahriWParticles.models]),
-      },
-      {
-        run: () => this.ahriEParticles.prepareDepth(this.renderer, this.camera),
-        meshes: collect([this.ahriEParticles.surfaces?.models, this.ahriEParticles.models]),
-      },
-      {
-        run: () => this.ahriRParticles.prepareDepth(this.renderer, this.camera),
-        meshes: collect([
-          this.ahriRParticles.surfaces?.models,
-          this.ahriRParticles.models,
-          this.ahriRParticles.buffSurfaces?.models,
-          this.ahriRParticles.buffModels,
-        ]),
-      },
-    ];
+    type SoftMap = ReadonlyMap<string, SoftMesh> | undefined;
+    const m0 = this.leonaEclipseSurfaces.models;
+    const m1 = this.leonaZenithSurfaces.models;
+    const m2 = this.leonaSolarSurfaces.models;
+    const m3a = this.ahriQProjectiles.surfaces?.models;
+    const m3b = this.ahriQProjectiles.models;
+    const m4a = this.ahriWParticles.surfaces?.models;
+    const m4b = this.ahriWParticles.models;
+    const m5a = this.ahriEParticles.surfaces?.models;
+    const m5b = this.ahriEParticles.models;
+    const m6a = this.ahriRParticles.surfaces?.models;
+    const m6b = this.ahriRParticles.models;
+    const m6c = this.ahriRParticles.buffSurfaces?.models;
+    const m6d = this.ahriRParticles.buffModels;
+
+    const anyPresent =
+      (m0?.size ?? 0) |
+      (m1?.size ?? 0) |
+      (m2?.size ?? 0) |
+      (m3a?.size ?? 0) |
+      (m3b?.size ?? 0) |
+      (m4a?.size ?? 0) |
+      (m4b?.size ?? 0) |
+      (m5a?.size ?? 0) |
+      (m5b?.size ?? 0) |
+      (m6a?.size ?? 0) |
+      (m6b?.size ?? 0) |
+      (m6c?.size ?? 0) |
+      (m6d?.size ?? 0);
+    if (!anyPresent && this.softDepthActiveMask === 0) return;
+
     let sharedDepth: THREE.Texture | null = null;
     let sharedWidth = 1;
     let sharedHeight = 1;
     const nearInv = 1 / this.camera.near;
     const farSpan = 1 / this.camera.far - nearInv;
-    for (const entry of entries) {
-      if (!entry.meshes.length) {
-        entry.run();
-        continue;
+    let nextActiveMask = 0;
+
+    const process = (
+      bit: number,
+      run: () => void,
+      a: SoftMap,
+      b?: SoftMap,
+      c?: SoftMap,
+      d?: SoftMap
+    ) => {
+      let hasSoft = false;
+      let needsCapture = false;
+      let firstSoft: SoftMesh | undefined;
+      const scan = (map: SoftMap) => {
+        if (!map?.size) return;
+        for (const m of map.values()) {
+          const sd = m.material.uniforms.softDepth;
+          if (!sd) continue;
+          if (!firstSoft) firstSoft = m;
+          hasSoft = true;
+          if (
+            !needsCapture &&
+            (!sd.value ||
+              (m.visible && (!m.frustumCulled || this.particleBatcher.intersectsMesh(m))))
+          ) {
+            needsCapture = true;
+          }
+        }
+      };
+      scan(a);
+      if (b) scan(b);
+      if (c) scan(c);
+      if (d) scan(d);
+
+      if (!hasSoft) {
+        if (this.softDepthActiveMask & bit) run();
+        return;
       }
-      const needsCapture = entry.meshes.some(
-        (m) =>
-          !m.material.uniforms.softDepth.value ||
-          (m.visible && (!m.frustumCulled || this.particleBatcher.intersectsMesh(m)))
-      );
-      if (!needsCapture) continue;
+      nextActiveMask |= bit;
+      if (!needsCapture) return;
       if (!sharedDepth) {
-        entry.run();
-        const sample = entry.meshes[0].material.uniforms;
+        run();
+        const sample = firstSoft!.material.uniforms;
         sharedDepth = sample.softDepth.value as THREE.Texture | null;
         sharedWidth = sample.softSize.value.x;
         sharedHeight = sample.softSize.value.y;
       } else {
-        for (const m of entry.meshes) {
-          m.material.uniforms.softDepth.value = sharedDepth;
-          m.material.uniforms.softSize.value.set(sharedWidth, sharedHeight);
-          m.material.uniforms.depthConversion.value.set(nearInv, farSpan);
-        }
+        const apply = (map: SoftMap) => {
+          if (!map?.size) return;
+          for (const m of map.values()) {
+            const u = m.material.uniforms;
+            if (!u.softDepth) continue;
+            u.softDepth.value = sharedDepth;
+            u.softSize.value.set(sharedWidth, sharedHeight);
+            u.depthConversion.value.set(nearInv, farSpan);
+          }
+        };
+        apply(a);
+        if (b) apply(b);
+        if (c) apply(c);
+        if (d) apply(d);
       }
-    }
+    };
+
+    if (m0?.size || this.softDepthActiveMask & 1)
+      process(1, () => this.leonaEclipseSurfaces.prepareDepth(this.renderer, this.camera), m0);
+    if (m1?.size || this.softDepthActiveMask & 2)
+      process(2, () => this.leonaZenithSurfaces.prepareDepth(this.renderer, this.camera), m1);
+    if (m2?.size || this.softDepthActiveMask & 4)
+      process(4, () => this.leonaSolarSurfaces.prepareDepth(this.renderer, this.camera), m2);
+    if (m3a?.size || m3b?.size || this.softDepthActiveMask & 8)
+      process(8, () => this.ahriQProjectiles.prepareDepth(this.renderer, this.camera), m3a, m3b);
+    if (m4a?.size || m4b?.size || this.softDepthActiveMask & 16)
+      process(16, () => this.ahriWParticles.prepareDepth(this.renderer, this.camera), m4a, m4b);
+    if (m5a?.size || m5b?.size || this.softDepthActiveMask & 32)
+      process(32, () => this.ahriEParticles.prepareDepth(this.renderer, this.camera), m5a, m5b);
+    if (m6a?.size || m6b?.size || m6c?.size || m6d?.size || this.softDepthActiveMask & 64)
+      process(
+        64,
+        () => this.ahriRParticles.prepareDepth(this.renderer, this.camera),
+        m6a,
+        m6b,
+        m6c,
+        m6d
+      );
+    this.softDepthActiveMask = nextActiveMask;
   }
   private overheadLabelBounds(id: number) {
     const bar = this.healthBars.get(id);
@@ -1483,6 +1581,28 @@ export class GameView {
     const role = world.championState(u.id)?.role;
     return role ? `${u.team === world.hero.team ? 'Ally' : 'Opponent'} · ${ROLE_LABELS[role]}` : u.name;
   }
+  private ensureBar(u: Unit): HTMLDivElement {
+    const existing = this.healthBars.get(u.id);
+    if (existing) return existing;
+    const bar = document.createElement('div');
+    bar.className = `unit-bar ${u.team} ${u.kind}${u.kind === 'monster' && (u.monster.species === 'wolf-mini' || u.monster.species === 'raptor-mini' || u.monster.species === 'krug-mini') ? ' small-monster' : ''}`;
+    bar.dataset.unit = String(u.id);
+    bar.innerHTML =
+      '<div class="unit-name"></div><div class="unit-hp"><i></i><span class="unit-shield"></span></div><div class="unit-mana"><i></i></div><div class="unit-status"></div>';
+    const name = bar.querySelector<HTMLElement>('.unit-name')!;
+    name.textContent = u.name;
+    this.bars.append(bar);
+    this.healthBars.set(u.id, bar);
+    this.barParts.set(bar, {
+      name,
+      health: bar.querySelector<HTMLElement>('.unit-hp i')!,
+      shield: bar.querySelector<HTMLElement>('.unit-shield')!,
+      mana: bar.querySelector<HTMLElement>('.unit-mana i')!,
+      status: bar.querySelector<HTMLElement>('.unit-status')!,
+      smallMonster: bar.classList.contains('small-monster'),
+    });
+    return bar;
+  }
   private updateBar(
     u: Unit,
     world: World,
@@ -1495,25 +1615,7 @@ export class GameView {
       if (bar && !bar.hidden) bar.hidden = true;
       return;
     }
-    if (!bar) {
-      bar = document.createElement('div');
-      bar.className = `unit-bar ${u.team} ${u.kind}${u.kind === 'monster' && (u.monster.species === 'wolf-mini' || u.monster.species === 'raptor-mini' || u.monster.species === 'krug-mini') ? ' small-monster' : ''}`;
-      bar.dataset.unit = String(u.id);
-      bar.innerHTML =
-        '<div class="unit-name"></div><div class="unit-hp"><i></i><span class="unit-shield"></span></div><div class="unit-mana"><i></i></div><div class="unit-status"></div>';
-      const name = bar.querySelector<HTMLElement>('.unit-name')!;
-      name.textContent = u.name;
-      this.bars.append(bar);
-      this.healthBars.set(u.id, bar);
-      this.barParts.set(bar, {
-        name,
-        health: bar.querySelector<HTMLElement>('.unit-hp i')!,
-        shield: bar.querySelector<HTMLElement>('.unit-shield')!,
-        mana: bar.querySelector<HTMLElement>('.unit-mana i')!,
-        status: bar.querySelector<HTMLElement>('.unit-status')!,
-        smallMonster: bar.classList.contains('small-monster'),
-      });
-    }
+    if (!bar) bar = this.ensureBar(u);
     const screen = this.screenPoint(
       u.structureTransform ? u : p,
       unitBarHeight(u, model ?? this.models.get(u.id))
@@ -1621,7 +1723,13 @@ export class GameView {
     }
   }
   private syncFoxFires(world: World, alpha: number): void {
-    const active = new Set<string>();
+    if (
+      (this.ahriWParticles.ready || world.ahriFoxFires.length === 0) &&
+      this.foxFireModels.size === 0
+    )
+      return;
+    const active = this.activeStringIds;
+    active.clear();
     for (const cast of this.ahriWParticles.ready ? [] : world.ahriFoxFires)
       for (const fire of cast.fires) {
         if (fire.phase === 'spent') continue;
@@ -1640,12 +1748,15 @@ export class GameView {
           this.foxFireModels.set(key, model);
         }
         model.name = `Ahri W development ${fire.phase}`;
-        const point = {
-          x: fire.previous.x + (fire.position.x - fire.previous.x) * alpha,
-          y: fire.previous.y + (fire.position.y - fire.previous.y) * alpha,
-        };
-        model.position.set(point.x * SCALE, this.ground(point) + 0.9, point.y * SCALE);
-        model.visible = cast.team === world.hero.team || world.pointVisible(point, world.hero.team);
+        this.barPoint.x = fire.previous.x + (fire.position.x - fire.previous.x) * alpha;
+        this.barPoint.y = fire.previous.y + (fire.position.y - fire.previous.y) * alpha;
+        model.position.set(
+          this.barPoint.x * SCALE,
+          this.ground(this.barPoint) + 0.9,
+          this.barPoint.y * SCALE
+        );
+        model.visible =
+          cast.team === world.hero.team || world.pointVisible(this.barPoint, world.hero.team);
       }
     for (const [key, model] of this.foxFireModels)
       if (!active.has(key)) {
@@ -1660,7 +1771,9 @@ export class GameView {
       }
   }
   private syncEssences(world: World, alpha: number): void {
-    const active = new Set<number>();
+    if (world.ahriEssences.length === 0 && this.essenceModels.size === 0) return;
+    const active = this.activeNumberIds;
+    active.clear();
     for (const fire of world.ahriEssences) {
       if (fire.stopTick !== null) continue;
       const key = fire.id;
@@ -1678,12 +1791,15 @@ export class GameView {
         this.essenceModels.set(key, model);
       }
       model.name = `Ahri ${fire.kind} development Essence`;
-      const point = {
-        x: fire.previous.x + (fire.position.x - fire.previous.x) * alpha,
-        y: fire.previous.y + (fire.position.y - fire.previous.y) * alpha,
-      };
-      model.position.set(point.x * SCALE, this.ground(point) + 0.9, point.y * SCALE);
-      model.visible = fire.team === world.hero.team || world.pointVisible(point, world.hero.team);
+      this.barPoint.x = fire.previous.x + (fire.position.x - fire.previous.x) * alpha;
+      this.barPoint.y = fire.previous.y + (fire.position.y - fire.previous.y) * alpha;
+      model.position.set(
+        this.barPoint.x * SCALE,
+        this.ground(this.barPoint) + 0.9,
+        this.barPoint.y * SCALE
+      );
+      model.visible =
+        fire.team === world.hero.team || world.pointVisible(this.barPoint, world.hero.team);
     }
     for (const [key, model] of this.essenceModels)
       if (!active.has(key)) {
@@ -1698,7 +1814,13 @@ export class GameView {
       }
   }
   private syncSpiritBolts(world: World, alpha: number): void {
-    const active = new Set<string>();
+    if (
+      (this.ahriRParticles.ready || world.ahriRushes.length === 0) &&
+      this.spiritBoltModels.size === 0
+    )
+      return;
+    const active = this.activeStringIds;
+    active.clear();
     for (const cast of world.ahriRushes)
       for (const burst of cast.bursts)
         for (const fire of burst.bolts) {
@@ -1718,13 +1840,15 @@ export class GameView {
             this.spiritBoltModels.set(key, model);
           }
           model.name = 'Ahri R development essence bolt';
-          const point = {
-            x: fire.previous.x + (fire.position.x - fire.previous.x) * alpha,
-            y: fire.previous.y + (fire.position.y - fire.previous.y) * alpha,
-          };
-          model.position.set(point.x * SCALE, this.ground(point) + 0.9, point.y * SCALE);
+          this.barPoint.x = fire.previous.x + (fire.position.x - fire.previous.x) * alpha;
+          this.barPoint.y = fire.previous.y + (fire.position.y - fire.previous.y) * alpha;
+          model.position.set(
+            this.barPoint.x * SCALE,
+            this.ground(this.barPoint) + 0.9,
+            this.barPoint.y * SCALE
+          );
           model.visible =
-            cast.team === world.hero.team || world.pointVisible(point, world.hero.team);
+            cast.team === world.hero.team || world.pointVisible(this.barPoint, world.hero.team);
         }
     for (const [key, model] of this.spiritBoltModels)
       if (!active.has(key)) {
@@ -1739,7 +1863,14 @@ export class GameView {
       }
   }
   private syncProjectiles(world: World, alpha: number): void {
-    const active = new Set<number>();
+    if (
+      world.projectiles.length === 0 &&
+      (this.ahriQProjectiles.ready || world.ahriOrbs.length === 0) &&
+      this.projectileModels.size === 0
+    )
+      return;
+    const active = this.activeNumberIds;
+    active.clear();
     for (const p of world.projectiles) {
       // The rig increment does not borrow a generic arrow for Leona's unimported E effect.
       if (p.type === 'zenith') continue;
@@ -2085,7 +2216,13 @@ export class GameView {
       this.battlefield.lineOfSight,
       this.battlefield.visibilityRevision
     );
-    for (let i = 0; i < mask.length; i++) pixels[(i << 2) + 3] = mask[i] ? 0 : 186;
+    if (!this.fogSampler.changed) return;
+    const u32 = this.fogPixelsU32;
+    if (u32) {
+      for (let i = 0; i < mask.length; i++) u32[i] = mask[i] ? 0x00121105 : 0xba121105;
+    } else {
+      for (let i = 0; i < mask.length; i++) pixels[(i << 2) + 3] = mask[i] ? 0 : 186;
+    }
     this.fogMaskCtx.putImageData(this.fogPixels, 0, 0);
     const context = this.fogCanvasCtx;
     context.clearRect(0, 0, 256, 256);
@@ -2097,6 +2234,10 @@ export class GameView {
 
   /** Dispose all context-owned render targets and clear stale soft-depth bindings on WebGL loss. */
   disposeContextResources(): void {
+    this.mapTextureBackingReset?.();
+    this.mapTextureResidency?.contextRestored();
+    this.softDepthActiveMask = 0;
+    this.fogTexture.needsUpdate = true;
     this.smoke.depth.dispose();
     this.leonaEclipseSurfaces.disposeDepth();
     this.leonaZenithSurfaces.disposeDepth();

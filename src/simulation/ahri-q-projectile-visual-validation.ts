@@ -8,22 +8,25 @@ import type { Team, Unit } from './types';
 import type { Vec2 } from './math';
 
 const equal = (a: Vec2, b: Vec2) => a.x === b.x && a.y === b.y;
-export function validateQProjectileVisuals(state: {
-  tick: number;
-  nextId: number;
-  winner: Team | null;
-  units: Unit[];
-  ahriOrbs: AhriOrb[];
-  ahriOrbAudio?: AhriOrbAudioRecord[];
-  ahriQProjectileVisuals?: AhriQProjectileVisual[];
-}) {
+export function validateQProjectileVisuals(
+  state: {
+    tick: number;
+    nextId: number;
+    winner: Team | null;
+    units: Unit[];
+    ahriOrbs: AhriOrb[];
+    ahriOrbAudio?: AhriOrbAudioRecord[];
+    ahriQProjectileVisuals?: AhriQProjectileVisual[];
+  },
+  unitById?: Map<number, Unit>
+) {
   const fail = () => {
     throw Error('Saved match contains invalid Ahri Q projectile visual history.');
   };
   const seen = new Set<number>();
   let previous = 0;
   for (const r of state.ahriQProjectileVisuals ?? []) {
-    const source = state.units.find((u) => u.id === r.sourceId);
+    const source = unitById ? unitById.get(r.sourceId) : state.units.find((u) => u.id === r.sourceId);
     const live = state.ahriOrbs.find((o) => o.id === r.id);
     if (
       r.id <= previous ||
@@ -42,8 +45,10 @@ export function validateQProjectileVisuals(state: {
     seen.add(r.id);
     const checkAudience = (a: Team[]) => {
       if (
-        !a.includes(r.team) ||
-        a.join() !== ['blue', 'red'].filter((t) => a.includes(t as Team)).join()
+        !(
+          (a.length === 1 && a[0] === r.team) ||
+          (a.length === 2 && a[0] === 'blue' && a[1] === 'red')
+        )
       )
         fail();
     };

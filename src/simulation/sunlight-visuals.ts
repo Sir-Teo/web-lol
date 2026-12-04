@@ -1,6 +1,6 @@
 import type { World } from './world';
 import type { Unit, LuxIlluminationVisual, LuxImpactFrame, Team } from './types';
-import { capturePoseFrame } from './pose-history';
+import { capturePoseFrame, clonePoseFrame } from './pose-history';
 import { impactTargetRig } from '../content/impact-target';
 import { SUNLIGHT_VISUAL_HISTORY_TICKS } from '../content/leona-sunlight-presentation';
 
@@ -49,7 +49,7 @@ export function advanceSunlightVisuals(world: World) {
     const current =
       (v.detachedTick === null || v.detachedTick === world.tick) && target
         ? frame(world, target)
-        : { ...structuredClone(previous), tick: world.tick };
+        : clonePoseFrame(previous, world.tick);
     if (v.detachedTick === null && (!target || !world.alive(target))) v.detachedTick = world.tick;
     if (previous.tick === world.tick) v.frames[v.frames.length - 1] = current;
     else v.frames.push(current);

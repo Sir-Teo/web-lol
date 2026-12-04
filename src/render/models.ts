@@ -38,6 +38,8 @@ export interface UnitModel {
 interface ReferenceModel {
   scene: THREE.Group;
   clips: THREE.AnimationClip[];
+  clipDurations: Readonly<Record<string, number>>;
+  barHeights: Map<string, number>;
 }
 const references = new Map<string, ReferenceModel>();
 const referenceNames = [
@@ -59,13 +61,44 @@ const referenceNames = [
   'red-inhibitor',
 ];
 const pendingLoads = new Map<string, Promise<void>>();
+const prefetchedBytes = new Map<string, Promise<ArrayBuffer>>();
+const sharedLoader = new GLTFLoader();
+
+/** Start downloading model bytes without stalling the main thread on GLTF parsing yet. */
+export function prefetchReferenceModelBytes(names: readonly string[]): Promise<void> {
+  const jobs: Promise<unknown>[] = [];
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    if (references.has(name) || pendingLoads.has(name) || prefetchedBytes.has(name)) continue;
+    const job = fetch(`assets/models/${name}.glb`).then((res) => {
+      if (!res.ok) throw new Error(`Failed to fetch model: ${name}`);
+      return res.arrayBuffer();
+    });
+    prefetchedBytes.set(name, job);
+    // Avoid unhandled rejection if caller ignores or aborts before parsing.
+    jobs.push(
+      job.catch(() => {
+        if (prefetchedBytes.get(name) === job) prefetchedBytes.delete(name);
+      })
+    );
+  }
+  return jobs.length ? Promise.all(jobs).then(() => {}) : Promise.resolve();
+}
 
 async function loadSingleReferenceModel(loader: GLTFLoader, name: string): Promise<void> {
   if (references.has(name)) return;
   const inFlight = pendingLoads.get(name);
   if (inFlight) return inFlight;
   const task = (async () => {
-    const gltf = await loader.loadAsync(`assets/models/${name}.glb`);
+    const prefetched = prefetchedBytes.get(name);
+    let gltf;
+    if (prefetched) {
+      prefetchedBytes.delete(name);
+      const buffer = await prefetched;
+      gltf = await loader.parseAsync(buffer, 'assets/models/');
+    } else {
+      gltf = await loader.loadAsync(`assets/models/${name}.glb`);
+    }
     const monster = Object.values(MONSTERS).find((p) => p.rig === name);
     if (monster) gltf.animations = monsterClipAliases(gltf.animations, monster.clips, name);
     if (monster || name === 'ahri-base') {
@@ -168,9 +201,14 @@ async function loadSingleReferenceModel(loader: GLTFLoader, name: string): Promi
       gltf.animations,
       name !== 'leona-base' && !/-(turret|nexus|inhibitor)$/.test(name)
     );
+    const clips = removeConstantBoneTracks(gltf.scene, gltf.animations);
+    const clipDurations: Record<string, number> = Object.create(null);
+    for (let i = 0; i < clips.length; i++) clipDurations[clips[i].name] = clips[i].duration;
     references.set(name, {
       scene: gltf.scene,
-      clips: removeConstantBoneTracks(gltf.scene, gltf.animations),
+      clips,
+      clipDurations,
+      barHeights: new Map(),
     });
   })();
   pendingLoads.set(name, task);
@@ -181,9 +219,13 @@ async function loadSingleReferenceModel(loader: GLTFLoader, name: string): Promi
   }
 }
 
+export function hasReferenceModel(name: string): boolean {
+  return references.has(name);
+}
+
 export async function ensureModelLoaded(name: string): Promise<void> {
   if (references.has(name)) return;
-  await loadSingleReferenceModel(new GLTFLoader(), name);
+  await loadSingleReferenceModel(sharedLoader, name);
 }
 
 export async function loadReferenceModels(
@@ -196,7 +238,6 @@ export async function loadReferenceModels(
   extraChampions: readonly ('darius' | 'vi' | 'ezreal' | 'morgana' | OriginalChampion)[] = [],
   includeVisionVariants = false
 ): Promise<void> {
-  const loader = new GLTFLoader();
   const species =
     includeMonsters === true
       ? ['gromp' as const]
@@ -217,7 +258,7 @@ export async function loadReferenceModels(
       ...(includeVisionVariants ? ['farsightward-base', 'controlward-base'] : []),
     ]),
   ];
-  await Promise.all(names.map((name) => loadSingleReferenceModel(loader, name)));
+  await Promise.all(names.map((name) => loadSingleReferenceModel(sharedLoader, name)));
 }
 /** Sampler owns a private skeleton; loaded geometry, materials and clips stay shared. */
 export function createTargetPoseSampler(
@@ -321,9 +362,11 @@ export function makeModel(u: Unit): UnitModel {
       }
     });
     const mixer = new THREE.AnimationMixer(model);
-    const actions = Object.fromEntries(
-      reference.clips.map((clip) => [clip.name, mixer.clipAction(clip)])
-    );
+    const actions: Record<string, THREE.AnimationAction> = {};
+    for (let i = 0; i < reference.clips.length; i++) {
+      const clip = reference.clips[i];
+      actions[clip.name] = mixer.clipAction(clip);
+    }
     const idleClip =
       u.kind === 'ward'
         ? WARD_SOURCE.clips.idle.clip
@@ -340,10 +383,29 @@ export function makeModel(u: Unit): UnitModel {
     model.traverse((object) => {
       if (object instanceof THREE.SkinnedMesh) object.skeleton.update();
     });
-    const bounds = new THREE.Box3();
-    model.traverseVisible((object) => {
-      if (object instanceof THREE.Mesh) bounds.expandByObject(object);
-    });
+    let barHeight: number;
+    if (u.kind === 'ward') {
+      barHeight = WARD_SOURCE.healthBarHeight * 0.01;
+    } else if (u.structure) {
+      barHeight = u.structure.healthBarHeight * 0.01;
+    } else if (u.kind === 'champion') {
+      barHeight = 2.3;
+    } else {
+      const poseKey =
+        u.summonedObjective === 'voidmite' && key === MONSTERS.voidgrub.rig
+          ? `${idleClip}:0.55`
+          : idleClip;
+      let cachedHeight = reference.barHeights.get(poseKey);
+      if (cachedHeight === undefined) {
+        const bounds = new THREE.Box3();
+        model.traverseVisible((object) => {
+          if (object instanceof THREE.Mesh) bounds.expandByObject(object);
+        });
+        cachedHeight = bounds.max.y + 0.18;
+        reference.barHeights.set(poseKey, cachedHeight);
+      }
+      barHeight = cachedHeight;
+    }
     return {
       root,
       submeshes: isStructureKind(u.kind) ? submeshes : undefined,
@@ -353,16 +415,9 @@ export function makeModel(u: Unit): UnitModel {
       deadIdleClip: model.userData.deadIdleClip,
       mixer,
       actions,
-      clipDurations: Object.fromEntries(reference.clips.map((clip) => [clip.name, clip.duration])),
+      clipDurations: reference.clipDurations,
       actionName: idleClip,
-      barHeight:
-        u.kind === 'ward'
-          ? WARD_SOURCE.healthBarHeight * 0.01
-          : u.structure
-            ? u.structure.healthBarHeight * 0.01
-            : u.kind === 'champion'
-              ? 2.3
-              : bounds.max.y + 0.18,
+      barHeight,
       referenceAsset: key,
     };
   }

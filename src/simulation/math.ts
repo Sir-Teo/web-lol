@@ -16,11 +16,19 @@ export function segmentDistance(p: Vec2, a: Vec2, b: Vec2): number {
   return Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t));
 }
 /** First contact along a swept circle, including an initial overlap. */
-export function sweepCircle(a: Vec2, b: Vec2, c: Vec2, radius: number): number | null {
-  const dx = b.x - a.x,
-    dy = b.y - a.y,
-    fx = a.x - c.x,
-    fy = a.y - c.y;
+export function sweepCircleXY(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  radius: number
+): number | null {
+  const dx = bx - ax,
+    dy = by - ay,
+    fx = ax - cx,
+    fy = ay - cy;
   const cc = fx * fx + fy * fy - radius * radius;
   if (cc <= 0) return 0;
   const aa = dx * dx + dy * dy;
@@ -30,6 +38,9 @@ export function sweepCircle(a: Vec2, b: Vec2, c: Vec2, radius: number): number |
   if (disc < 0) return null;
   const t = (-bb - Math.sqrt(disc)) / (2 * aa);
   return t >= 0 && t <= 1 ? t : null;
+}
+export function sweepCircle(a: Vec2, b: Vec2, c: Vec2, radius: number): number | null {
+  return sweepCircleXY(a.x, a.y, b.x, b.y, c.x, c.y, radius);
 }
 export class Random {
   constructor(public state: number) {

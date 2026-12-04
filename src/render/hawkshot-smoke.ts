@@ -154,6 +154,10 @@ diffuseColor.a *= vSmoke.y * mask * smoothstep(0.0, ${D.softDistance}, gap);`
       if (area.kind === 'scout' && area.flight) add(area.flight, area.team);
     this.allocate(particles.length);
     if (!this.mesh) return;
+    if (particles.length === 0) {
+      if (this.mesh.count !== 0) this.mesh.count = 0;
+      return;
+    }
     this.mesh.count = particles.length;
     const frame = this.mesh.geometry.getAttribute('smokeFrame') as THREE.InstancedBufferAttribute;
     const alpha = this.mesh.geometry.getAttribute('smokeAlpha') as THREE.InstancedBufferAttribute;

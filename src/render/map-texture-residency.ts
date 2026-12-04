@@ -8,15 +8,22 @@ export class MapTextureResidency {
     THREE.Texture,
     { bytes: number; lastFrame: number; drawnFrame: number; resident: boolean }
   >();
+  private _residentBytes = 0;
+  private _residentCount = 0;
+  private _currentFrameBytes = 0;
   evictions = 0;
   constructor(readonly budgetBytes = 256 * 1024 * 1024) {}
   /** The restored WebGL context has no old allocations. Keep original CPU
    * textures and lifetime eviction counters, but forget all residency claims. */
   contextRestored() {
     this.entries.clear();
+    this._residentBytes = 0;
+    this._residentCount = 0;
+    this._currentFrameBytes = 0;
   }
   beginFrame() {
     this.frame++;
+    this._currentFrameBytes = 0;
   }
   isResident(texture: THREE.Texture): boolean {
     return this.entries.get(texture)?.resident === true;
@@ -24,27 +31,50 @@ export class MapTextureResidency {
   touch(texture: THREE.Texture, bytes: number) {
     const existing = this.entries.get(texture);
     if (existing) {
-      existing.lastFrame = existing.drawnFrame = this.frame;
-      existing.resident = true;
-    } else
+      if (!existing.resident) {
+        this._residentBytes += bytes;
+        this._residentCount++;
+        existing.resident = true;
+        existing.bytes = bytes;
+      } else if (existing.bytes !== bytes) {
+        this._residentBytes += bytes - existing.bytes;
+        if (existing.drawnFrame === this.frame) this._currentFrameBytes += bytes - existing.bytes;
+        existing.bytes = bytes;
+      }
+      if (existing.drawnFrame !== this.frame) {
+        this._currentFrameBytes += existing.bytes;
+        existing.drawnFrame = this.frame;
+      }
+      existing.lastFrame = this.frame;
+    } else {
       this.entries.set(texture, {
         bytes,
         lastFrame: this.frame,
         drawnFrame: this.frame,
         resident: true,
       });
+      this._residentBytes += bytes;
+      this._residentCount++;
+      this._currentFrameBytes += bytes;
+    }
   }
   endFrame() {
-    let bytes = this.residentBytes;
-    if (bytes <= this.budgetBytes) return;
-    const candidates = [...this.entries]
-      .filter(([, e]) => e.resident && e.drawnFrame !== this.frame)
-      .sort((a, b) => a[1].lastFrame - b[1].lastFrame);
-    for (const [texture, entry] of candidates) {
-      if (bytes <= this.budgetBytes) break;
+    if (this._residentBytes <= this.budgetBytes) return;
+    const candidates: Array<
+      [THREE.Texture, { bytes: number; lastFrame: number; drawnFrame: number; resident: boolean }]
+    > = [];
+    for (const pair of this.entries) {
+      const e = pair[1];
+      if (e.resident && e.drawnFrame !== this.frame) candidates.push(pair);
+    }
+    candidates.sort((a, b) => a[1].lastFrame - b[1].lastFrame);
+    for (let i = 0; i < candidates.length; i++) {
+      if (this._residentBytes <= this.budgetBytes) break;
+      const [texture, entry] = candidates[i];
       texture.dispose();
       entry.resident = false;
-      bytes -= entry.bytes;
+      this._residentBytes -= entry.bytes;
+      this._residentCount--;
       this.evictions++;
     }
   }
@@ -62,36 +92,70 @@ export class MapTextureResidency {
     let count = 0;
     for (const [texture, bytes] of nearby) {
       if (count >= maxUploads || now() - start >= maxMS) break;
-      if (this.entries.get(texture)?.resident) continue;
-      const candidates = [...this.entries]
-        .filter(([t, e]) => e.resident && e.drawnFrame !== this.frame && !nearby.has(t))
-        .sort((a, b) => a[1].lastFrame - b[1].lastFrame);
-      let available = this.budgetBytes - this.residentBytes;
-      if (available + candidates.reduce((sum, [, e]) => sum + e.bytes, 0) < bytes) continue;
+      const existing = this.entries.get(texture);
+      if (existing?.resident) continue;
+      let available = this.budgetBytes - this._residentBytes;
+      let candidates:
+        | Array<
+            [
+              THREE.Texture,
+              { bytes: number; lastFrame: number; drawnFrame: number; resident: boolean },
+            ]
+          >
+        | undefined;
+      if (available < bytes) {
+        candidates = [];
+        let reclaimable = 0;
+        for (const pair of this.entries) {
+          const e = pair[1];
+          if (e.resident && e.drawnFrame !== this.frame && !nearby.has(pair[0])) {
+            candidates.push(pair);
+            reclaimable += e.bytes;
+          }
+        }
+        if (available + reclaimable < bytes) continue;
+        candidates.sort((a, b) => a[1].lastFrame - b[1].lastFrame);
+      }
       if (prepare && !prepare(texture)) continue;
-      for (const [old, entry] of candidates) {
-        if (available >= bytes) break;
-        old.dispose();
-        entry.resident = false;
-        available += entry.bytes;
-        this.evictions++;
+      if (candidates) {
+        for (let i = 0; i < candidates.length; i++) {
+          if (available >= bytes) break;
+          const [old, entry] = candidates[i];
+          old.dispose();
+          entry.resident = false;
+          available += entry.bytes;
+          this._residentBytes -= entry.bytes;
+          this._residentCount--;
+          this.evictions++;
+        }
       }
       upload(texture);
-      this.entries.set(texture, { bytes, lastFrame: this.frame, drawnFrame: -1, resident: true });
+      if (existing) {
+        existing.bytes = bytes;
+        existing.lastFrame = this.frame;
+        existing.drawnFrame = -1;
+        existing.resident = true;
+      } else {
+        this.entries.set(texture, {
+          bytes,
+          lastFrame: this.frame,
+          drawnFrame: -1,
+          resident: true,
+        });
+      }
+      this._residentBytes += bytes;
+      this._residentCount++;
       count++;
     }
     return count;
   }
   get residentBytes() {
-    return [...this.entries.values()].reduce((sum, e) => sum + (e.resident ? e.bytes : 0), 0);
+    return this._residentBytes;
   }
   get currentFrameBytes() {
-    return [...this.entries.values()].reduce(
-      (sum, e) => sum + (e.resident && e.drawnFrame === this.frame ? e.bytes : 0),
-      0
-    );
+    return this._currentFrameBytes;
   }
   get residentCount() {
-    return [...this.entries.values()].filter((e) => e.resident).length;
+    return this._residentCount;
   }
 }

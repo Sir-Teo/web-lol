@@ -1,7 +1,7 @@
 import type { ChampionState, LuxImpactFrame, Team, Unit } from './types';
 import type { World } from './world';
 import type { Vec2 } from './math';
-import { capturePoseFrame } from './pose-history';
+import { capturePoseFrame, clonePoseFrame } from './pose-history';
 import { impactTargetRig, type ImpactRig } from '../content/impact-target';
 import { championDeathTicks } from './champion-death';
 import timing from '../content/leona-r-history-bounds.json';
@@ -148,7 +148,7 @@ export function advanceSolarVisuals(world: World) {
       }
       if (r.death?.tick === world.tick) r.death.frame = poseFrame(world, source);
       const f = r.death
-        ? { ...structuredClone(r.death.frame), tick: world.tick }
+        ? clonePoseFrame(r.death.frame, world.tick)
         : poseFrame(world, source);
       append(r.frames, { ...f, areaAudience: areaAudience(world, r.point) });
       r.frames = r.frames.filter((f) => f.tick > world.tick - timing.bounds.sourceWindow);
@@ -159,7 +159,7 @@ export function advanceSolarVisuals(world: World) {
         const f =
           (c.detachedTick === null || c.detachedTick === world.tick) && target
             ? poseFrame(world, target)
-            : { ...structuredClone(last), tick: world.tick };
+            : clonePoseFrame(last, world.tick);
         if (c.detachedTick === null && (!target || !world.alive(target)))
           c.detachedTick = world.tick;
         append(c.frames, f);

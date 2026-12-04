@@ -1,4 +1,5 @@
 import { captureAlphaEnd } from './masteryi-q-end';
+import { cloneOrder } from './pose-history';
 import { MASTER_YI_Q } from '../content/masteryi-q';
 import { TICK_RATE } from '../content/rules';
 import { distance } from './math';
@@ -103,7 +104,7 @@ export function settleAlphaStrike(world: World, owner: ChampionState, unit: Unit
 export function captureAlphaOrder(world: World, unit: Unit, order: Order): boolean {
   const q = world.championState(unit.id)?.alphaStrike;
   if (!q) return false;
-  if (q.reappearTick !== null || order.type === 'idle') q.resumeOrder = structuredClone(order);
+  if (q.reappearTick !== null || order.type === 'idle') q.resumeOrder = cloneOrder(order);
   else {
     const target = world.unit(q.primaryTargetId);
     const center = target ?? q.primaryPoint;

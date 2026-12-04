@@ -58,11 +58,11 @@ import { loadLuxChargeRayTextures } from './render/lux-charge-rays';
 import { loadLuxBokehTextures } from './render/lux-bokeh';
 import { loadLuxRStreakTextures } from './render/lux-r-streaks';
 import { loadLuxBeamTextures } from './render/lux-beams';
-import { ensureModelLoaded, loadReferenceModels } from './render/models';
+import { ensureModelLoaded, loadReferenceModels, prefetchReferenceModelBytes } from './render/models';
 import type { RuneLoadout } from './content/runes';
 import { applyInitialRuneShards, createChampionRuneState } from './simulation/runes';
 import { RIFT_CAMPS } from './content/rift-camps';
-import type { MonsterSpecies } from './content/monsters';
+import { MONSTERS, type MonsterSpecies } from './content/monsters';
 import { loadHawkshotWind } from './render/hawkshot-wind';
 import { loadAsheAttackArrow } from './render/ashe-attack-arrow';
 import { loadHawkshotDust } from './render/hawkshot-dust';
@@ -106,7 +106,48 @@ async function boot(): Promise<void> {
     !masterYiRiftTrial &&
     !leonaRiftTrial &&
     !garenRiftTrial;
-  const rawBattlefield = fixture ? PRACTICE_FIXTURE : await loadRiftBattlefield();
+  const saveKey = rosterRiftTrial
+    ? rosterPlaytest
+      ? 'roster-playtest'
+      : liveBaron
+        ? 'development-roster-baron'
+        : 'development-roster-rift'
+    : baronEncounter
+      ? 'development-baron-encounter'
+      : ahriBotRiftTrial
+        ? 'development-ahri-bots-rift'
+        : ahriRiftTrial
+          ? 'development-ahri-rift'
+          : masterYiBotRiftTrial
+            ? 'development-masteryi-bots-rift'
+            : masterYiRiftTrial
+              ? 'development-masteryi-rift'
+              : masterYiPlayerFixture
+                ? 'development-masteryi-player-fixture'
+                : masterYiNpc
+                  ? 'development-masteryi-npc-fixture'
+                  : leonaRiftTrial
+                    ? 'development-leona-rift'
+                    : garenRiftTrial
+                      ? 'development-garen-rift'
+                      : ahriPlayerFixture
+                        ? 'development-ahri-player-fixture'
+                        : fixture
+                          ? PRACTICE_FIXTURE.id
+                          : 'rift';
+  // Start battlefield, saved match, recovery probe, and font loads concurrently.
+  const fontsReady = loadInterfaceFonts();
+  const savedMatchRead = readMatch(saveKey)
+    .then((saved) => ({ saved, error: null as unknown }))
+    .catch((error) => ({ saved: undefined as string | undefined, error }));
+  const recoveryMatchRead = readMatch(recoveryMatchKey(saveKey))
+    .then((value) => value !== undefined)
+    .catch(() => false);
+  const [rawBattlefield, savedResult, recoveryAvailable] = await Promise.all([
+    fixture ? Promise.resolve(PRACTICE_FIXTURE) : loadRiftBattlefield(),
+    savedMatchRead,
+    recoveryMatchRead,
+  ]);
   const loadedBattlefield = baronEncounter
     ? { ...rawBattlefield, developmentBaron: true as const }
     : rawBattlefield;
@@ -145,33 +186,6 @@ async function boot(): Promise<void> {
                 : publicRift
                   ? { ...loadedBattlefield, publicRift: true as const }
                   : loadedBattlefield;
-  const saveKey = rosterRiftTrial
-    ? rosterPlaytest
-      ? 'roster-playtest'
-      : liveBaron
-        ? 'development-roster-baron'
-        : 'development-roster-rift'
-    : baronEncounter
-      ? 'development-baron-encounter'
-      : ahriBotRiftTrial
-        ? 'development-ahri-bots-rift'
-        : ahriRiftTrial
-          ? 'development-ahri-rift'
-          : masterYiBotRiftTrial
-            ? 'development-masteryi-bots-rift'
-            : masterYiRiftTrial
-              ? 'development-masteryi-rift'
-              : masterYiPlayerFixture
-                ? 'development-masteryi-player-fixture'
-                : masterYiNpc
-                  ? 'development-masteryi-npc-fixture'
-                  : leonaRiftTrial
-                    ? 'development-leona-rift'
-                    : garenRiftTrial
-                      ? 'development-garen-rift'
-                      : ahriPlayerFixture
-                        ? 'development-ahri-player-fixture'
-                        : battlefield.id;
   const leonaNpc =
     fixture && !baronEncounter && new URLSearchParams(location.search).get('npc') === 'leona';
   const ahriNpc = fixture && !baronEncounter && query.get('npc') === 'ahri';
@@ -218,61 +232,63 @@ async function boot(): Promise<void> {
     created.botDifficulty = botDifficulty;
     return created;
   };
-  let world = rosterRiftTrial
-    ? createLaneMatch(battlefield, 'ashe')
-    : ahriRiftTrial
-      ? createLaneMatch(battlefield, 'ahri')
-      : masterYiRiftTrial
-        ? createLaneMatch(battlefield, 'masteryi', { d: 'smite', f: 'flash' })
-        : leonaRiftTrial
-          ? createLaneMatch(battlefield, 'leona')
-          : garenRiftTrial
-            ? createLaneMatch(battlefield, 'garen')
-            : freshPractice(
-                masterYiPlayerFixture
-                  ? 'masteryi'
-                  : ahriPlayerFixture
-                    ? 'ahri'
-                    : garenFixture
-                      ? 'garen'
-                      : leonaFixture
-                        ? 'leona'
-                        : 'ashe'
-              );
   let restored = false,
-    saveNotice = '',
-    recoveryAvailable = false;
-  try {
-    const saved = await readMatch(saveKey);
-    const candidate = saved ? World.fromSnapshot(saved, battlefield) : null;
-    if (
-      candidate &&
-      (!garenFixture || candidate.hero.champion === 'garen') &&
-      (!leonaFixture || candidate.hero.champion === 'leona') &&
-      (!masterYiPlayerFixture ||
-        (candidate.hero.champion === 'masteryi' && candidate.matchMode === 'practice')) &&
-      (!ahriPlayerFixture ||
-        (candidate.hero.champion === 'ahri' && candidate.matchMode === 'practice')) &&
-      (!leonaNpc || candidate.units.some((u) => u.champion === 'leona')) &&
-      (!ahriNpc || candidate.units.some((u) => u.champion === 'ahri')) &&
-      (!masterYiNpc ||
-        (candidate.hero.champion === 'ashe' &&
-          candidate.units.some((u) => u.champion === 'masteryi'))) &&
-      candidate.encounter === (baronEncounter ? 'baron' : grompEncounter ? 'gromp' : null) &&
-      (candidate.companions.find(
-        (p) => p.ownerId === candidate.player.id && p.acquisition.kind === 'fixture'
-      )?.kind ?? null) === companionKind
-    ) {
-      world = candidate;
-      restored = true;
+    saveNotice = '';
+  let world: World | null = null;
+  if (savedResult.error) {
+    saveNotice =
+      savedResult.error instanceof Error
+        ? savedResult.error.message
+        : 'Saved match could not be loaded.';
+  } else if (savedResult.saved) {
+    try {
+      const candidate = World.fromSnapshot(savedResult.saved, battlefield);
+      if (
+        (!garenFixture || candidate.hero.champion === 'garen') &&
+        (!leonaFixture || candidate.hero.champion === 'leona') &&
+        (!masterYiPlayerFixture ||
+          (candidate.hero.champion === 'masteryi' && candidate.matchMode === 'practice')) &&
+        (!ahriPlayerFixture ||
+          (candidate.hero.champion === 'ahri' && candidate.matchMode === 'practice')) &&
+        (!leonaNpc || candidate.units.some((u) => u.champion === 'leona')) &&
+        (!ahriNpc || candidate.units.some((u) => u.champion === 'ahri')) &&
+        (!masterYiNpc ||
+          (candidate.hero.champion === 'ashe' &&
+            candidate.units.some((u) => u.champion === 'masteryi'))) &&
+        candidate.encounter === (baronEncounter ? 'baron' : grompEncounter ? 'gromp' : null) &&
+        (candidate.companions.find(
+          (p) => p.ownerId === candidate.player.id && p.acquisition.kind === 'fixture'
+        )?.kind ?? null) === companionKind
+      ) {
+        world = candidate;
+        restored = true;
+      }
+    } catch (error) {
+      saveNotice = error instanceof Error ? error.message : 'Saved match could not be loaded.';
     }
-  } catch (error) {
-    saveNotice = error instanceof Error ? error.message : 'Saved match could not be loaded.';
   }
-  try {
-    recoveryAvailable = (await readMatch(recoveryMatchKey(saveKey))) !== undefined;
-  } catch {
-    // Optional discovery must not prevent a valid manual checkpoint from opening.
+  if (!world) {
+    world = rosterRiftTrial
+      ? createLaneMatch(battlefield, 'ashe')
+      : ahriRiftTrial
+        ? createLaneMatch(battlefield, 'ahri')
+        : masterYiRiftTrial
+          ? createLaneMatch(battlefield, 'masteryi', { d: 'smite', f: 'flash' })
+          : leonaRiftTrial
+            ? createLaneMatch(battlefield, 'leona')
+            : garenRiftTrial
+              ? createLaneMatch(battlefield, 'garen')
+              : freshPractice(
+                  masterYiPlayerFixture
+                    ? 'masteryi'
+                    : ahriPlayerFixture
+                      ? 'ahri'
+                      : garenFixture
+                        ? 'garen'
+                        : leonaFixture
+                          ? 'leona'
+                          : 'ashe'
+                );
   }
   let view: GameView;
   try {
@@ -338,6 +354,7 @@ async function boot(): Promise<void> {
       error: replayPlayer.divergenceError,
     });
   };
+  let suppressPauseRepaint = false;
   const setPaused = (value: boolean) => {
     paused = value || document.hidden || !!hud.graphicsState;
     hud.paused = paused;
@@ -354,7 +371,7 @@ async function boot(): Promise<void> {
       if (!replayPlayer) checkpoints?.checkpoint(world.tick, true);
     }
     syncReplayHud();
-    requestFrame();
+    if (!suppressPauseRepaint) requestFrame();
   };
   const prepareImport = (file: File) =>
     prepareMatchImport(
@@ -772,18 +789,22 @@ async function boot(): Promise<void> {
     const spec = deferred5v5Spec(targetWorld);
     if (!spec.canDeferEarly5v5) return Promise.resolve();
     if (stage === 'requests') {
-      // Begin fetching scheduled objective rigs immediately so subpath/network checks observe them
-      // without stalling the initial loading dismissal on heavy off-screen VFX or shader compiles.
-      const eagerObjectives: MonsterSpecies[] = [
-        ...(targetWorld.riftBaron ? (['baron'] as const) : []),
-        ...(spec.deferredMonsters.includes('gromp') ? (['gromp'] as const) : []),
-      ];
-      if (!eagerObjectives.length) return Promise.resolve();
-      return loadReferenceModels(eagerObjectives, false, false, false, false, false, [], false).catch(
-        () => {}
-      );
+      // Fetch Baron bytes immediately (without blocking main-thread GLB parsing during load dismissal)
+      // and load the much smaller Gromp rig so scheduled camp checks observe both immediately.
+      const jobs: Promise<unknown>[] = [];
+      if (targetWorld.riftBaron) jobs.push(prefetchReferenceModelBytes([MONSTERS.baron.rig]));
+      if (spec.deferredMonsters.includes('gromp'))
+        jobs.push(
+          loadReferenceModels(['gromp'], false, false, false, false, false, [], false).catch(
+            () => {}
+          )
+        );
+      return jobs.length ? Promise.all(jobs).then(() => {}) : Promise.resolve();
     }
-    const remainingMonsters = spec.deferredMonsters.filter((m) => m !== 'baron' && m !== 'gromp');
+    const remainingMonsters: MonsterSpecies[] = spec.deferredMonsters.filter(
+      (m) => m !== 'gromp' && m !== 'baron'
+    );
+    if (spec.deferredMonsters.includes('baron')) remainingMonsters.push('baron');
     const steps: (() => Promise<unknown>)[] = [];
     for (const species of remainingMonsters) {
       steps.push(() =>
@@ -808,7 +829,7 @@ async function boot(): Promise<void> {
         await step().catch(() => {});
         await new Promise<void>((resolve) => window.setTimeout(resolve, 120));
       }
-      if (!signal.aborted) requestFrame();
+      if (!signal.aborted && (!paused || activeWorld().tick > 0)) requestFrame();
     })();
   };
   // A scheduled camp can appear after boot, including a checkpoint whose last
@@ -850,7 +871,7 @@ async function boot(): Promise<void> {
         ? [loadOracleLens(), audio.oracle.load()]
         : []),
       loadOwnedCompanions(targetWorld.companions.map((p) => p.kind)),
-      loadInterfaceFonts(),
+      fontsReady,
       audio.load({
         garenPresent: hasGaren && !spec.deferGarenVfx,
         masterYiPresent: hasMasterYi && !spec.deferMasterYiVfx,
@@ -939,14 +960,20 @@ async function boot(): Promise<void> {
     cancelWarmup = cancel;
     try {
       const current = activeWorld();
-      view.render(current, 1, elapsed);
       if (deferFullCompile) {
+        view.render(current, 1, elapsed, true);
         return generation === graphicsGeneration && !view.renderer.getContext().isContextLost();
       }
-      await Promise.race([view.renderer.compileAsync(view.scene, view.camera), interrupted]);
+      await Promise.race([
+        Promise.all([
+          view.renderer.compileAsync(view.scene, view.camera),
+          view.prepareVisibleTextures(),
+        ]),
+        interrupted,
+      ]);
       if (generation !== graphicsGeneration || view.renderer.getContext().isContextLost())
         return false;
-      view.render(current, 1, elapsed);
+      view.render(current, 1, elapsed, true);
       return true;
     } finally {
       if (cancelWarmup === cancel) cancelWarmup = undefined;
@@ -974,8 +1001,15 @@ async function boot(): Promise<void> {
           await assetsReady;
           if (generation !== graphicsGeneration) return;
           if (!(await warmGraphics()) || generation !== graphicsGeneration) return;
-          hud.setGraphicsState(null);
-          setPaused(true);
+          // warmGraphics() just rendered the restored frame; sync the paused HUD without a redundant second 3D draw.
+          suppressPauseRepaint = true;
+          try {
+            hud.setGraphicsState(null);
+            setPaused(true);
+            hud.update(frameRate.value);
+          } finally {
+            suppressPauseRepaint = false;
+          }
           hud.toast('Graphics restored. Resume when you’re ready.');
         } catch (error) {
           if (generation !== graphicsGeneration) return;
@@ -990,7 +1024,9 @@ async function boot(): Promise<void> {
   await assetsReady;
   const early5v5Boot = deferred5v5Spec(world).canDeferEarly5v5;
   // A loss during loading hands warmup to the restoration handler.
-  if (!hud.graphicsState) await warmGraphics(early5v5Boot);
+  // First render already compiles every visible shader; defer off-screen compilation
+  // on initial boot while retaining full compileAsync() on WebGL context restore.
+  if (!hud.graphicsState) await warmGraphics(true);
   if (early5v5Boot) void warmDeferred5v5Assets(world, 'requests');
   loading.classList.add('finished');
   if (saveNotice) hud.toast(saveNotice);
@@ -1007,6 +1043,9 @@ async function boot(): Promise<void> {
   else if (ahriRiftTrial) hud.toast('Development trial: Ahri mid on Summoner’s Rift.');
   window.setTimeout(() => {
     loading.remove();
+    if (!signal.aborted && (!paused || activeWorld().winner) && !hud.graphicsState) {
+      requestFrame();
+    }
     if (early5v5Boot) {
       window.setTimeout(() => {
         if (signal.aborted) return;
@@ -1130,8 +1169,20 @@ async function boot(): Promise<void> {
   // A paused frame is static. Paint once after an interaction or resize, then
   // sleep again; menus and asynchronous DOM feedback retain their own events.
   for (const event of ['resize', 'click', 'keydown', 'keyup', 'wheel'])
-    window.addEventListener(event, () => requestFrame(), { signal });
-  requestFrame();
+    window.addEventListener(
+      event,
+      (ev) => {
+        if (ev instanceof KeyboardEvent && ev.repeat && paused) return;
+        requestFrame();
+      },
+      { signal }
+    );
+  // warmGraphics() already rendered the initial frame; sync the HUD immediately so
+  // the live scene + HUD are visible under the fading overlay without starving the
+  // fade-out timer. Live stepping starts once loading detaches (above).
+  if (!hud.graphicsState) {
+    hud.update(frameRate.value);
+  }
   let sessionDisposed = false;
   const disposeSession = async () => {
     if (sessionDisposed) return;

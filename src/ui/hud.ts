@@ -413,8 +413,39 @@ export class Hud {
   private readonly minimapStructures: StructureMarker[] = [];
   private readonly elementCache = new Map<string, HTMLElement | null>();
   private readonly widthCache = new Map<string, string>();
-  private cachedAbilityButtons: HTMLButtonElement[] | null = null;
-  private cachedLearnButtons: HTMLButtonElement[] | null = null;
+  private cachedAbilityButtons: {
+    button: HTMLButtonElement;
+    ability: Ability;
+    cooldown: Element;
+    cost: Element;
+    img: Element | null;
+    charges: Element | null;
+    recharge: HTMLElement | null;
+    rechargeBar: HTMLElement | null;
+    lastElapsed: string;
+    lastCost: string;
+    lastAria: string;
+    lastCharges: string;
+    lastRechargeTransform: string;
+  }[] | null = null;
+  private cachedLearnButtons: {
+    button: HTMLButtonElement;
+    ability: 'q' | 'w' | 'e' | 'r';
+    pips: Element[];
+    lastRank: number;
+  }[] | null = null;
+  private cachedStaticHud: {
+    recall: HTMLDivElement;
+    recallBar: HTMLElement;
+    deathOverlay: HTMLElement;
+    targetPanel: HTMLElement;
+    targetHealthBar: HTMLElement;
+    toast: HTMLElement;
+    lastRecallWidth: string;
+    lastTargetWidth: string;
+  } | null = null;
+  private cachedCompanionStatus: HTMLElement | null = null;
+  private cachedRoleQuestStatus: HTMLElement | null = null;
   private cachedFocusPips: HTMLElement[] | null = null;
   private cachedTrinket: {
     button: HTMLButtonElement;
@@ -437,6 +468,9 @@ export class Hud {
     this.widthCache.clear();
     this.cachedAbilityButtons = null;
     this.cachedLearnButtons = null;
+    this.cachedStaticHud = null;
+    this.cachedCompanionStatus = null;
+    this.cachedRoleQuestStatus = null;
     this.cachedFocusPips = null;
     this.cachedTrinket = null;
     this.lastTrinketAria = '';
@@ -614,7 +648,7 @@ export class Hud {
       const { width } = this.mini.getBoundingClientRect();
       if (width > 0 && this.minimapDisplayWidth !== width) {
         this.minimapDisplayWidth = width;
-        this.options.repaint?.();
+        this.drawMinimap();
       }
     };
     let fitFrame = 0;
@@ -643,7 +677,7 @@ export class Hud {
       world.matchMode === 'lanes';
     this.updateCameraButton();
     this.updateSoundButton();
-    this.applySettingsToHud(this.currentSettings());
+    this.applySettingsToHud(this.currentSettings(), false);
     this.updateGold();
     this.updateResourceMeter('health-text', Math.ceil(world.hero.hp), Math.ceil(world.hero.maxHp));
     this.updateResourceMeter(
@@ -724,7 +758,7 @@ export class Hud {
         `${(['q', 'w', 'e', 'r'] as Ability[]).map((a) => this.abilityMarkup(a)).join('')}<div class="summoners">${(['d', 'f'] as Ability[]).map((a) => this.abilityMarkup(a)).join('')}</div>`;
       this.bindAbilityButtons();
     }
-    if (controlsChanged) this.applySettingsToHud(this.currentSettings());
+    if (controlsChanged) this.applySettingsToHud(this.currentSettings(), false);
   }
   syncEventsToCurrentTick(): void {
     this.lastEventId = Math.max(0, ...this.world.events.map((event) => event.id));
@@ -882,7 +916,7 @@ export class Hud {
     const settings = this.currentSettings();
     return this.saveSettings({ ...settings, showFpsDisplay: !settings.showFpsDisplay }).showFpsDisplay;
   }
-  applySettingsToHud(settings: PlayerSettings): void {
+  applySettingsToHud(settings: PlayerSettings, redrawMinimap = true): void {
     settings = this.controlsSettings(settings);
     const doc = document.documentElement;
     if (settings.colorVision === 'default') delete doc.dataset.colorVision;
@@ -945,6 +979,7 @@ export class Hud {
       camBtn.title = `${this.view.locked ? 'Unlock' : 'Lock'} camera (${camKey})`;
     }
     this.lastInventory = '';
+    if (redrawMinimap) this.drawMinimap();
   }
   private abilityMarkup(a: Ability): string {
     const spec = this.spellSpec(a);
@@ -3466,6 +3501,7 @@ export class Hud {
     this.root.querySelector<HTMLElement>('.advanced-player-stats')!.hidden = !show;
   }
   scoreboard(show: boolean): void {
+    const changed = this.scoreboardOpen !== show;
     this.scoreboardOpen = show;
     let panel = this.root.querySelector<HTMLDivElement>('.scoreboard');
     if (!panel) {
@@ -3476,6 +3512,7 @@ export class Hud {
       this.root.append(panel);
     }
     panel.hidden = !show;
+    if (changed) this.drawMinimap();
     if (!show) {
       this.itemTooltip.clear();
       return;
@@ -3971,9 +4008,28 @@ export class Hud {
     const cooldownDisplay = this.currentSettings().abilityCooldownDisplay;
     this.cachedAbilityButtons ??= [
       ...this.root.querySelectorAll<HTMLButtonElement>('[data-ability]'),
-    ];
-    for (const button of this.cachedAbilityButtons) {
-      const a = button.dataset.ability as Ability,
+    ].map((button) => {
+      const recharge = button.querySelector<HTMLElement>('.ability-recharge');
+      return {
+        button,
+        ability: button.dataset.ability as Ability,
+        cooldown: button.querySelector('.cooldown-text')!,
+        cost: button.querySelector('.ability-cost')!,
+        img: button.querySelector('img'),
+        charges: button.querySelector('.ability-charges'),
+        recharge,
+        rechargeBar: recharge?.querySelector<HTMLElement>('i') ?? null,
+        lastElapsed: '',
+        lastCost: '\0',
+        lastAria: '',
+        lastCharges: '\0',
+        lastRechargeTransform: '',
+      };
+    });
+    for (let bi = 0; bi < this.cachedAbilityButtons.length; bi++) {
+      const entry = this.cachedAbilityButtons[bi];
+      const button = entry.button,
+        a = entry.ability,
         spinning = this.isGarenRecast(a),
         lock = spinning ? garenRecastLockTicks(w) : 0,
         recast =
@@ -3985,9 +4041,8 @@ export class Hud {
             w.abilityCooldownTicks(a) === 0),
         remainingTicks = spinning ? lock : recast ? 0 : w.abilityCooldownTicks(a),
         cd = remainingTicks / TICK_RATE;
-      const cooldown = button.querySelector('.cooldown-text')!;
       const label = recast ? 'RECAST' : abilityCooldownText(cd, cooldownDisplay);
-      if (cooldown.textContent !== label) cooldown.textContent = label;
+      if (entry.cooldown.textContent !== label) entry.cooldown.textContent = label;
       button.classList.toggle('recasting', recast);
       button.classList.toggle('cooling', remainingTicks > 0);
       const { mana, cooldownSeconds } = recast
@@ -4012,20 +4067,25 @@ export class Hud {
         } else if (a === 'r' && ahriRush?.remainingCasts === 0) {
           duration = Math.max(ahriRush.endTick, p.cooldowns.r) - ahriRush.startTick;
         }
-        button.style.setProperty(
-          '--cooldown-elapsed',
-          `${(1 - remainingTicks / Math.max(remainingTicks, duration)) * 100}%`
-        );
-      } else {
+        const elapsedPct = `${(1 - remainingTicks / Math.max(remainingTicks, duration)) * 100}%`;
+        if (entry.lastElapsed !== elapsedPct) {
+          button.style.setProperty('--cooldown-elapsed', elapsedPct);
+          entry.lastElapsed = elapsedPct;
+        }
+      } else if (entry.lastElapsed !== '') {
         button.style.removeProperty('--cooldown-elapsed');
+        entry.lastElapsed = '';
       }
-      if (smite) {
+      if (smite && entry.img) {
         const spec = w.abilitySpec(a),
-          img = button.querySelector('img')!,
           src = `assets/icons/${spec.icon}.png`;
-        if (img.getAttribute('src') !== src) img.setAttribute('src', src);
+        if (entry.img.getAttribute('src') !== src) entry.img.setAttribute('src', src);
       }
-      button.querySelector('.ability-cost')!.textContent = mana ? String(mana) : '';
+      const costText = mana ? String(mana) : '';
+      if (entry.lastCost !== costText) {
+        entry.cost.textContent = costText;
+        entry.lastCost = costText;
+      }
       button.classList.toggle('insufficient', !w.abilityRank(a) || h.mana < mana);
       button.classList.toggle(
         'empowered',
@@ -4046,58 +4106,89 @@ export class Hud {
               (a === 'w' && !!p.garenW && w.tick < p.garenW.defenseUntil) ||
               spinning))
       );
-      if (h.champion === 'lux' && a === 'e')
-        button.setAttribute(
-          'aria-label',
-          recast ? 'Detonate Lucent Singularity' : 'Lucent Singularity'
-        );
-      if (h.champion === 'garen' && a === 'e')
-        button.setAttribute(
-          'aria-label',
-          spinning
-            ? lock
-              ? `Judgment, spinning, recast in ${Math.ceil(lock / TICK_RATE)} seconds`
-              : 'End Judgment'
-            : 'Judgment'
-        );
+      if (h.champion === 'lux' && a === 'e') {
+        const aria = recast ? 'Detonate Lucent Singularity' : 'Lucent Singularity';
+        if (entry.lastAria !== aria) {
+          button.setAttribute('aria-label', aria);
+          entry.lastAria = aria;
+        }
+      }
+      if (h.champion === 'garen' && a === 'e') {
+        const aria = spinning
+          ? lock
+            ? `Judgment, spinning, recast in ${Math.ceil(lock / TICK_RATE)} seconds`
+            : 'End Judgment'
+          : 'Judgment';
+        if (entry.lastAria !== aria) {
+          button.setAttribute('aria-label', aria);
+          entry.lastAria = aria;
+        }
+      }
       if (smite && p.smite) {
         const remaining = Math.max(0, (p.smite.rechargeTick ?? w.tick) - w.tick) / TICK_RATE;
-        button.querySelector('.ability-charges')!.textContent = String(p.smite.charges);
-        const recharge = button.querySelector<HTMLElement>('.ability-recharge')!;
-        recharge.hidden = p.smite.rechargeTick === null;
-        recharge.querySelector<HTMLElement>('i')!.style.transform =
-          `scaleX(${Math.max(0, Math.min(1, 1 - remaining / SUMMONER_SMITE.rechargeSeconds))})`;
-        button.setAttribute(
-          'aria-label',
-          `${w.abilitySpec(a).name}, ${p.smite.charges} charges${remaining > 0 ? `, next charge in ${Math.ceil(remaining)} seconds` : ''}`
-        );
+        const chargeStr = String(p.smite.charges);
+        if (entry.charges && entry.lastCharges !== chargeStr) {
+          entry.charges.textContent = chargeStr;
+          entry.lastCharges = chargeStr;
+        }
+        const rechargeHidden = p.smite.rechargeTick === null;
+        if (entry.recharge && entry.recharge.hidden !== rechargeHidden)
+          entry.recharge.hidden = rechargeHidden;
+        const transform = `scaleX(${Math.max(0, Math.min(1, 1 - remaining / SUMMONER_SMITE.rechargeSeconds))})`;
+        if (entry.rechargeBar && entry.lastRechargeTransform !== transform) {
+          entry.rechargeBar.style.transform = transform;
+          entry.lastRechargeTransform = transform;
+        }
+        const aria = `${w.abilitySpec(a).name}, ${p.smite.charges} charges${remaining > 0 ? `, next charge in ${Math.ceil(remaining)} seconds` : ''}`;
+        if (entry.lastAria !== aria) {
+          button.setAttribute('aria-label', aria);
+          entry.lastAria = aria;
+        }
       }
       if (a === 'r' && h.champion === 'ahri') {
         const charges = ahriRush?.remainingCasts ?? (p.spellRanks.r ? AHRI_R.maxCasts : 0),
           remaining = ahriRush ? Math.max(0, ahriRush.endTick - w.tick) / TICK_RATE : 0;
-        button.querySelector('.ability-charges')!.textContent = String(charges);
-        const windowMeter = button.querySelector<HTMLElement>('.ability-recharge')!;
-        windowMeter.hidden = !ahriRush;
-        windowMeter.querySelector<HTMLElement>('i')!.style.transform =
-          `scaleX(${Math.min(1, remaining / AHRI_R.recastWindowSeconds)})`;
-        button.setAttribute(
-          'aria-label',
-          ahriRush
-            ? `Spirit Rush, ${charges} of 3 casts, ${Math.ceil(remaining)} seconds to recast`
-            : `Spirit Rush, ${charges} casts when ready${cd > 0 ? `, ${Math.ceil(cd)} seconds cooldown` : ''}`
-        );
+        const chargeStr = String(charges);
+        if (entry.charges && entry.lastCharges !== chargeStr) {
+          entry.charges.textContent = chargeStr;
+          entry.lastCharges = chargeStr;
+        }
+        const hideWindow = !ahriRush;
+        if (entry.recharge && entry.recharge.hidden !== hideWindow)
+          entry.recharge.hidden = hideWindow;
+        const transform = `scaleX(${Math.min(1, remaining / AHRI_R.recastWindowSeconds)})`;
+        if (entry.rechargeBar && entry.lastRechargeTransform !== transform) {
+          entry.rechargeBar.style.transform = transform;
+          entry.lastRechargeTransform = transform;
+        }
+        const aria = ahriRush
+          ? `Spirit Rush, ${charges} of 3 casts, ${Math.ceil(remaining)} seconds to recast`
+          : `Spirit Rush, ${charges} casts when ready${cd > 0 ? `, ${Math.ceil(cd)} seconds cooldown` : ''}`;
+        if (entry.lastAria !== aria) {
+          button.setAttribute('aria-label', aria);
+          entry.lastAria = aria;
+        }
       }
       if (a === 'e' && h.champion === 'ashe') {
         const remaining = Math.max(0, (p.eRechargeTick ?? w.tick) - w.tick) / TICK_RATE;
-        button.querySelector('.ability-charges')!.textContent = String(p.eCharges);
-        const recharge = button.querySelector<HTMLElement>('.ability-recharge')!;
-        recharge.hidden = p.eRechargeTick === null;
-        recharge.querySelector<HTMLElement>('i')!.style.transform =
-          `scaleX(${Math.max(0, Math.min(1, 1 - remaining / (p.eRechargeDurationTicks / TICK_RATE)))})`;
-        button.setAttribute(
-          'aria-label',
-          `Hawkshot, ${p.eCharges} of ${ASHE_E.maximumCharges} charges${p.eRechargeTick === null ? '' : `, next charge in ${Math.ceil(remaining)} seconds`}`
-        );
+        const chargeStr = String(p.eCharges);
+        if (entry.charges && entry.lastCharges !== chargeStr) {
+          entry.charges.textContent = chargeStr;
+          entry.lastCharges = chargeStr;
+        }
+        const rechargeHidden = p.eRechargeTick === null;
+        if (entry.recharge && entry.recharge.hidden !== rechargeHidden)
+          entry.recharge.hidden = rechargeHidden;
+        const transform = `scaleX(${Math.max(0, Math.min(1, 1 - remaining / (p.eRechargeDurationTicks / TICK_RATE)))})`;
+        if (entry.rechargeBar && entry.lastRechargeTransform !== transform) {
+          entry.rechargeBar.style.transform = transform;
+          entry.lastRechargeTransform = transform;
+        }
+        const aria = `Hawkshot, ${p.eCharges} of ${ASHE_E.maximumCharges} charges${p.eRechargeTick === null ? '' : `, next charge in ${Math.ceil(remaining)} seconds`}`;
+        if (entry.lastAria !== aria) {
+          button.setAttribute('aria-label', aria);
+          entry.lastAria = aria;
+        }
       }
     }
     const recommended =
@@ -4108,9 +4199,18 @@ export class Hud {
             (spell) => w.spellLearningError(spell) === null
           )
         : undefined;
-    this.cachedLearnButtons ??= [...this.root.querySelectorAll<HTMLButtonElement>('[data-learn]')];
-    for (const button of this.cachedLearnButtons) {
-      const ability = button.dataset.learn as 'q' | 'w' | 'e' | 'r';
+    this.cachedLearnButtons ??= [
+      ...this.root.querySelectorAll<HTMLButtonElement>('[data-learn]'),
+    ].map((button) => ({
+      button,
+      ability: button.dataset.learn as 'q' | 'w' | 'e' | 'r',
+      pips: [...button.parentElement!.querySelectorAll('.spell-ranks i')],
+      lastRank: -1,
+    }));
+    for (let li = 0; li < this.cachedLearnButtons.length; li++) {
+      const entry = this.cachedLearnButtons[li];
+      const button = entry.button,
+        ability = entry.ability;
       const hideLearn = w.spellLearningError(ability) !== null;
       if (button.hidden !== hideLearn) button.hidden = hideLearn;
       const learnTitle = `Upgrade ${ability.toUpperCase()} (Ctrl+${ability.toUpperCase()}) · ${p.skillPoints} skill points`;
@@ -4121,21 +4221,28 @@ export class Hud {
         if (suggested) button.setAttribute('aria-description', 'Recommended upgrade');
         else button.removeAttribute('aria-description');
       }
-      button
-        .parentElement!.querySelectorAll('.spell-ranks i')
-        .forEach((pip, index) => pip.classList.toggle('learned', index < p.spellRanks[ability]));
+      const rank = p.spellRanks[ability];
+      if (entry.lastRank !== rank) {
+        entry.lastRank = rank;
+        for (let pi = 0; pi < entry.pips.length; pi++)
+          entry.pips[pi].classList.toggle('learned', pi < rank);
+      }
     }
     this.updateCameraButton();
-    let companionStatus = this.root.querySelector<HTMLElement>('#companion-status');
     const companion = ownedCompanion(w, p.id);
-    if (companion && !companionStatus) {
-      companionStatus = document.createElement('div');
-      companionStatus.id = 'companion-status';
-      companionStatus.className = 'companion-status';
-      this.root.append(companionStatus);
+    if (companion && !this.cachedCompanionStatus) {
+      const el =
+        this.root.querySelector<HTMLElement>('#companion-status') ?? document.createElement('div');
+      if (!el.parentElement) {
+        el.id = 'companion-status';
+        el.className = 'companion-status';
+        this.root.append(el);
+      }
+      this.cachedCompanionStatus = el;
     }
+    const companionStatus = this.cachedCompanionStatus;
     if (companionStatus) {
-      companionStatus.hidden = !companion;
+      if (companionStatus.hidden !== !companion) companionStatus.hidden = !companion;
       if (companion) {
         const passive = companion.passive;
         const effect =
@@ -4146,18 +4253,23 @@ export class Hud {
               : passive?.kind === 'mosstomper'
                 ? ` · Shield ${Math.ceil(h.shields.filter((s) => s.companionGrantTick !== undefined).reduce((n, s) => n + s.amount, 0))}${passive.rechargeTick !== null ? ` · refresh ${Math.ceil(Math.max(0, passive.rechargeTick - w.tick) / 60)}s` : ''}`
                 : '';
-        companionStatus.textContent = `${COMPANION_SOURCE.profiles[companion.kind].name} · ${companion.fed}/35 treats · ${companion.bonusTreats} bonus · Smite ${companionSmiteDamage(companion.fed)}${effect}`;
+        const textValue = `${COMPANION_SOURCE.profiles[companion.kind].name} · ${companion.fed}/35 treats · ${companion.bonusTreats} bonus · Smite ${companionSmiteDamage(companion.fed)}${effect}`;
+        if (companionStatus.textContent !== textValue) companionStatus.textContent = textValue;
       }
     }
-    let roleQuestStatus = this.root.querySelector<HTMLElement>('#role-quest-status');
-    if (p.roleQuest && !roleQuestStatus) {
-      roleQuestStatus = document.createElement('div');
-      roleQuestStatus.id = 'role-quest-status';
-      roleQuestStatus.className = 'role-quest-status';
-      this.root.append(roleQuestStatus);
+    if (p.roleQuest && !this.cachedRoleQuestStatus) {
+      const el =
+        this.root.querySelector<HTMLElement>('#role-quest-status') ?? document.createElement('div');
+      if (!el.parentElement) {
+        el.id = 'role-quest-status';
+        el.className = 'role-quest-status';
+        this.root.append(el);
+      }
+      this.cachedRoleQuestStatus = el;
     }
+    const roleQuestStatus = this.cachedRoleQuestStatus;
     if (roleQuestStatus) {
-      roleQuestStatus.hidden = !p.roleQuest;
+      if (roleQuestStatus.hidden !== !p.roleQuest) roleQuestStatus.hidden = !p.roleQuest;
       if (p.roleQuest) {
         const meta = ROLE_QUESTS[p.roleQuest.role];
         const done = isRoleQuestComplete(p.roleQuest);
@@ -4167,28 +4279,54 @@ export class Hud {
           ? `✓ ${meta.name}: ${meta.rewardName}${runeTag}`
           : `${meta.name}: ${Math.floor(p.roleQuest.progress)} / ${p.roleQuest.target} ${meta.unitLabel}${runeTag}`;
         if (roleQuestStatus.textContent !== textValue) roleQuestStatus.textContent = textValue;
-        roleQuestStatus.title = `${meta.summary} → ${meta.rewardSummary}`;
+        const questTitle = `${meta.summary} → ${meta.rewardSummary}`;
+        if (roleQuestStatus.title !== questTitle) roleQuestStatus.title = questTitle;
       }
     }
-    const recall = this.root.querySelector<HTMLDivElement>('.recall-progress')!;
-    recall.hidden = p.recallEnd === null;
-    if (p.recallEnd !== null)
-      (recall.querySelector('i') as HTMLElement).style.width =
-        `${(1 - (p.recallEnd - w.tick) / 480) * 100}%`;
-    this.root.querySelector<HTMLElement>('.death-overlay')!.hidden = h.hp > 0;
+    let staticHud = this.cachedStaticHud;
+    if (!staticHud) {
+      const recall = this.root.querySelector<HTMLDivElement>('.recall-progress')!;
+      const targetPanel = this.root.querySelector<HTMLElement>('#target-panel')!;
+      staticHud = {
+        recall,
+        recallBar: recall.querySelector<HTMLElement>('i')!,
+        deathOverlay: this.root.querySelector<HTMLElement>('.death-overlay')!,
+        targetPanel,
+        targetHealthBar: targetPanel.querySelector<HTMLElement>('.target-health i')!,
+        toast: this.root.querySelector<HTMLElement>('#toast')!,
+        lastRecallWidth: '',
+        lastTargetWidth: '',
+      };
+      this.cachedStaticHud = staticHud;
+    }
+    const recallHidden = p.recallEnd === null;
+    if (staticHud.recall.hidden !== recallHidden) staticHud.recall.hidden = recallHidden;
+    if (p.recallEnd !== null) {
+      const rw = `${(1 - (p.recallEnd - w.tick) / 480) * 100}%`;
+      if (staticHud.lastRecallWidth !== rw) {
+        staticHud.recallBar.style.width = rw;
+        staticHud.lastRecallWidth = rw;
+      }
+    }
+    const deathHidden = h.hp > 0;
+    if (staticHud.deathOverlay.hidden !== deathHidden) staticHud.deathOverlay.hidden = deathHidden;
     if (h.respawnTick)
       text('respawn-count', `Respawning in ${Math.ceil((h.respawnTick - w.tick) / 60)}`);
     const target = this.view.selected === null ? undefined : w.unit(this.view.selected);
-    const panel = this.root.querySelector<HTMLElement>('#target-panel')!;
-    panel.hidden = !target || target.id === p.id || !w.visible(target) || !w.alive(target);
-    if (target && !panel.hidden) {
+    const panel = staticHud.targetPanel;
+    const panelHidden = !target || target.id === p.id || !w.visible(target) || !w.alive(target);
+    if (panel.hidden !== panelHidden) panel.hidden = panelHidden;
+    if (target && !panelHidden) {
       text('target-name', target.name);
       text(
         'target-hp',
         `${Math.ceil(target.hp)} / ${Math.ceil(target.maxHp)}${w.vulnerable(target) ? '' : ' · Protected'}${w.baronEmpoweredMinion(target) ? ' · Baron-empowered' : ''}`
       );
-      (panel.querySelector('.target-health i') as HTMLElement).style.width =
-        `${(target.hp / target.maxHp) * 100}%`;
+      const tw = `${(target.hp / target.maxHp) * 100}%`;
+      if (staticHud.lastTargetWidth !== tw) {
+        staticHud.targetHealthBar.style.width = tw;
+        staticHud.lastTargetWidth = tw;
+      }
     }
     if (Math.floor(w.time) !== this.lastSecond) {
       this.lastSecond = Math.floor(w.time);
@@ -4198,18 +4336,28 @@ export class Hud {
       );
     }
     text('fps', fps === null ? '— FPS' : `${Math.round(fps)} FPS`);
-    if (performance.now() > this.toastUntil)
-      this.root.querySelector('#toast')!.classList.remove('visible');
+    if (performance.now() > this.toastUntil && staticHud.toast.classList.contains('visible'))
+      staticHud.toast.classList.remove('visible');
     let playerHit = false;
-    for (const event of w.events)
-      if (event.id > this.lastEventId) {
+    const events = w.events;
+    if (events.length > 0 && events[events.length - 1].id > this.lastEventId) {
+      let start = events.length - 1;
+      while (start > 0 && events[start - 1].id > this.lastEventId) start--;
+      for (let ei = start; ei < events.length; ei++) {
+        const event = events[ei];
+        if (event.id <= this.lastEventId) continue;
         this.lastEventId = event.id;
         if (!w.eventVisible(event)) continue;
         if (event.type === 'damage' && event.unit === p.id && (event.value ?? 0) > 0) {
           playerHit = true;
         }
         if (event.type === 'message' && isPlayerFeedback(event, p.id)) this.toast(event.text ?? '');
-        if (['damage', 'gold', 'heal', 'level'].includes(event.type)) {
+        if (
+          event.type === 'damage' ||
+          event.type === 'gold' ||
+          event.type === 'heal' ||
+          event.type === 'level'
+        ) {
           const screen = this.view.screenPoint(event, 1.6);
           const element = document.createElement('span');
           element.className = `combat-text ${event.type}`;
@@ -4231,6 +4379,7 @@ export class Hud {
           }
         }
       }
+    }
     const immobilized = this.isPlayerImmobilized();
     const lostControl = immobilized && !this.playerImmobilized;
     this.playerImmobilized = immobilized;
@@ -4261,7 +4410,7 @@ export class Hud {
     if (!image) {
       image = new Image();
       const { signal } = this.abort;
-      image.addEventListener('load', () => this.options.repaint?.(), { once: true, signal });
+      image.addEventListener('load', () => this.drawMinimap(), { once: true, signal });
       image.addEventListener(
         'error',
         () => console.warn(`Could not load the minimap portrait for ${champion}`),

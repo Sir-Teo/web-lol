@@ -5,6 +5,36 @@ interface Envelope {
   scale: number;
 }
 
+const SIMPLE_PROPS = new Set(['position', 'scale', 'quaternion']);
+
+function parseTrackBinding(name: string): {
+  nodeName: string;
+  propertyName: string;
+  simple: boolean;
+} {
+  const dot = name.lastIndexOf('.');
+  if (dot > 0) {
+    const prop = name.slice(dot + 1);
+    if (SIMPLE_PROPS.has(prop)) {
+      let complex = false;
+      for (let i = 0; i < dot; i++) {
+        const c = name.charCodeAt(i);
+        if (c === 46 || c === 47 || c === 58 || c === 91 || c === 93) {
+          complex = true;
+          break;
+        }
+      }
+      if (!complex) return { nodeName: name.slice(0, dot), propertyName: prop, simple: true };
+    }
+  }
+  const parsed = THREE.PropertyBinding.parseTrackName(name);
+  return {
+    nodeName: parsed.nodeName,
+    propertyName: parsed.propertyName,
+    simple: !parsed.objectName && parsed.propertyIndex === undefined,
+  };
+}
+
 /** Conservative bounds for imported TRS rigs and ordinary (non-additive) clip blends.
  * Rotation is bounded in every direction; translation/scale include every key and
  * the rest pose. Unsupported rigs retain disabled culling instead of a guessed bound.
@@ -46,9 +76,12 @@ export function prepareAnimationBounds(
       scale: Math.max(Math.abs(node.scale.x), Math.abs(node.scale.y), Math.abs(node.scale.z)),
     });
   });
-  for (const clip of clips) {
+  for (let ci = 0; ci < clips.length; ci++) {
+    const clip = clips[ci];
     if (clip.blendMode !== THREE.NormalAnimationBlendMode) supported = false;
-    for (const track of clip.tracks) {
+    const tracks = clip.tracks;
+    for (let ti = 0; ti < tracks.length; ti++) {
+      const track = tracks[ti];
       // GLTF cubic splines can report linear interpolation while replacing the factory.
       if (
         'createInterpolant' in track &&
@@ -58,18 +91,16 @@ export function prepareAnimationBounds(
         supported = false;
         continue;
       }
-      const binding = THREE.PropertyBinding.parseTrackName(track.name);
+      const binding = parseTrackBinding(track.name);
       const node =
         nodesByName.get(binding.nodeName) ??
         THREE.PropertyBinding.findNode(scene, binding.nodeName);
+      const prop = binding.propertyName;
       if (
         !(node instanceof THREE.Object3D) ||
         !local.has(node) ||
-        binding.objectName ||
-        binding.propertyIndex !== undefined ||
-        (binding.propertyName !== 'position' &&
-          binding.propertyName !== 'scale' &&
-          binding.propertyName !== 'quaternion') ||
+        !binding.simple ||
+        (prop !== 'position' && prop !== 'scale' && prop !== 'quaternion') ||
         (track.getInterpolation() !== THREE.InterpolateLinear &&
           track.getInterpolation() !== THREE.InterpolateDiscrete)
       ) {
@@ -77,48 +108,69 @@ export function prepareAnimationBounds(
         continue;
       }
       animated.add(node);
-      const prop = binding.propertyName;
       const size = prop === 'quaternion' ? 4 : 3;
       const values = track.values;
       if (track.getValueSize() !== size) {
         supported = false;
         continue;
       }
-      let allFinite = true;
-      for (let i = 0; i < values.length; i++) {
-        if (!Number.isFinite(values[i])) {
-          allFinite = false;
-          break;
-        }
-      }
-      if (!allFinite) {
-        supported = false;
-        continue;
-      }
       const envelope = local.get(node)!;
+      const len = values.length;
       if (prop === 'position') {
-        for (let i = 0; i < values.length; i += 3) {
-          envelope.translation = Math.max(
-            envelope.translation,
-            Math.hypot(values[i], values[i + 1], values[i + 2])
-          );
+        let maxSq = envelope.translation * envelope.translation;
+        let allFinite = true;
+        for (let i = 0; i < len; i += 3) {
+          const x = values[i],
+            y = values[i + 1],
+            z = values[i + 2];
+          if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+            allFinite = false;
+            break;
+          }
+          const d2 = x * x + y * y + z * z;
+          if (d2 > maxSq) maxSq = d2;
+        }
+        if (!allFinite) {
+          supported = false;
+          continue;
+        }
+        if (maxSq > envelope.translation * envelope.translation) {
+          envelope.translation = Math.sqrt(maxSq);
         }
       } else if (prop === 'scale') {
-        for (let i = 0; i < values.length; i += 3) {
-          envelope.scale = Math.max(
-            envelope.scale,
-            Math.abs(values[i]),
-            Math.abs(values[i + 1]),
-            Math.abs(values[i + 2])
-          );
+        let maxScale = envelope.scale;
+        let allFinite = true;
+        for (let i = 0; i < len; i += 3) {
+          const x = values[i],
+            y = values[i + 1],
+            z = values[i + 2];
+          if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+            allFinite = false;
+            break;
+          }
+          const ax = x < 0 ? -x : x;
+          const ay = y < 0 ? -y : y;
+          const az = z < 0 ? -z : z;
+          if (ax > maxScale) maxScale = ax;
+          if (ay > maxScale) maxScale = ay;
+          if (az > maxScale) maxScale = az;
         }
+        if (!allFinite) {
+          supported = false;
+          continue;
+        }
+        envelope.scale = maxScale;
       } else {
-        for (let i = 0; i < values.length; i += 4) {
+        for (let i = 0; i < len; i += 4) {
           const x = values[i],
             y = values[i + 1],
             z = values[i + 2],
             w = values[i + 3];
-          if (Math.abs(x * x + y * y + z * z + w * w - 1) > 1e-5) supported = false;
+          const err = Math.abs(x * x + y * y + z * z + w * w - 1);
+          if (!(err <= 1e-5)) {
+            supported = false;
+            break;
+          }
         }
       }
     }
@@ -138,7 +190,8 @@ export function prepareAnimationBounds(
     world.set(node, result);
     return result;
   }
-  for (const mesh of meshes) {
+  for (let mi = 0; mi < meshes.length; mi++) {
+    const mesh = meshes[mi];
     if (
       mesh.bindMode !== THREE.AttachedBindMode ||
       Object.keys(mesh.geometry.morphAttributes).length
@@ -153,54 +206,151 @@ export function prepareAnimationBounds(
     const weights = mesh.geometry.getAttribute('skinWeight');
     if (!position || !indices || !weights || indices.itemSize !== 4 || weights.itemSize !== 4)
       continue;
-    const radii = new Array<number>(mesh.skeleton.bones.length).fill(-1);
-    const vertex = new THREE.Vector3(),
-      bound = new THREE.Vector3();
+    const boneInverses = mesh.skeleton.boneInverses;
+    const boneCount = mesh.skeleton.bones.length;
+    const boneInvElems = new Array<number[] | Float32Array | undefined>(boneCount);
+    for (let b = 0; b < boneCount; b++) boneInvElems[b] = boneInverses[b]?.elements;
+    const radiiSq = new Float64Array(boneCount);
+    radiiSq.fill(-1);
+    const bm = mesh.bindMatrix.elements;
+    const isIdentityBind =
+      bm[0] === 1 &&
+      bm[1] === 0 &&
+      bm[2] === 0 &&
+      bm[3] === 0 &&
+      bm[4] === 0 &&
+      bm[5] === 1 &&
+      bm[6] === 0 &&
+      bm[7] === 0 &&
+      bm[8] === 0 &&
+      bm[9] === 0 &&
+      bm[10] === 1 &&
+      bm[11] === 0 &&
+      bm[12] === 0 &&
+      bm[13] === 0 &&
+      bm[14] === 0 &&
+      bm[15] === 1;
+    const canFastAttr =
+      !(position as THREE.InterleavedBufferAttribute).isInterleavedBufferAttribute &&
+      !(indices as THREE.InterleavedBufferAttribute).isInterleavedBufferAttribute &&
+      !(weights as THREE.InterleavedBufferAttribute).isInterleavedBufferAttribute &&
+      !position.normalized &&
+      !indices.normalized &&
+      !weights.normalized &&
+      position.itemSize === 3;
     let valid = true,
       maxWeight = 1;
-    for (let i = 0; i < position.count; i++) {
-      vertex.fromBufferAttribute(position, i).applyMatrix4(mesh.bindMatrix);
-      let sum = 0;
-      for (let k = 0; k < 4; k++) {
-        const weight = weights.getComponent(i, k),
-          joint = indices.getComponent(i, k);
-        if (!Number.isFinite(weight) || weight < 0) {
+    const count = position.count;
+    if (canFastAttr) {
+      const posArr = position.array;
+      const idxArr = indices.array;
+      const wtArr = weights.array;
+      for (let i = 0; i < count; i++) {
+        const p3 = i * 3;
+        const px = posArr[p3],
+          py = posArr[p3 + 1],
+          pz = posArr[p3 + 2];
+        let vx: number, vy: number, vz: number;
+        if (isIdentityBind) {
+          vx = px;
+          vy = py;
+          vz = pz;
+        } else {
+          const w = 1 / (bm[3] * px + bm[7] * py + bm[11] * pz + bm[15]);
+          vx = (bm[0] * px + bm[4] * py + bm[8] * pz + bm[12]) * w;
+          vy = (bm[1] * px + bm[5] * py + bm[9] * pz + bm[13]) * w;
+          vz = (bm[2] * px + bm[6] * py + bm[10] * pz + bm[14]) * w;
+        }
+        let sum = 0;
+        const k4 = i * 4;
+        for (let k = 0; k < 4; k++) {
+          const weight = wtArr[k4 + k];
+          if (!(weight >= 0) || !Number.isFinite(weight)) {
+            valid = false;
+            break;
+          }
+          if (weight === 0) continue;
+          const joint = idxArr[k4 + k];
+          const bi = Number.isInteger(joint) ? boneInvElems[joint] : undefined;
+          if (!bi) {
+            valid = false;
+            break;
+          }
+          const iw = 1 / (bi[3] * vx + bi[7] * vy + bi[11] * vz + bi[15]);
+          const bx = (bi[0] * vx + bi[4] * vy + bi[8] * vz + bi[12]) * iw;
+          const by = (bi[1] * vx + bi[5] * vy + bi[9] * vz + bi[13]) * iw;
+          const bz = (bi[2] * vx + bi[6] * vy + bi[10] * vz + bi[14]) * iw;
+          const r2 = bx * bx + by * by + bz * bz;
+          if (!Number.isFinite(r2)) {
+            valid = false;
+            break;
+          }
+          if (r2 > radiiSq[joint]) radiiSq[joint] = r2;
+          sum += weight;
+        }
+        if (!valid) break;
+        if (Math.abs(sum - 1) > 1e-5) {
           valid = false;
           break;
         }
-        if (!weight) continue;
-        if (!Number.isInteger(joint) || !mesh.skeleton.boneInverses[joint]) {
-          valid = false;
-          break;
-        }
-        const radius = bound.copy(vertex).applyMatrix4(mesh.skeleton.boneInverses[joint]).length();
-        if (!Number.isFinite(radius)) {
-          valid = false;
-          break;
-        }
-        radii[joint] = Math.max(radii[joint], radius);
-        sum += weight;
+        if (sum > maxWeight) maxWeight = sum;
       }
-      if (Math.abs(sum - 1) > 1e-5) valid = false;
-      maxWeight = Math.max(maxWeight, sum);
+    } else {
+      const vertex = new THREE.Vector3(),
+        bound = new THREE.Vector3();
+      for (let i = 0; i < count; i++) {
+        vertex.fromBufferAttribute(position, i).applyMatrix4(mesh.bindMatrix);
+        let sum = 0;
+        for (let k = 0; k < 4; k++) {
+          const weight = weights.getComponent(i, k),
+            joint = indices.getComponent(i, k);
+          if (!Number.isFinite(weight) || weight < 0) {
+            valid = false;
+            break;
+          }
+          if (!weight) continue;
+          if (!Number.isInteger(joint) || !boneInverses[joint]) {
+            valid = false;
+            break;
+          }
+          const r2 = bound.copy(vertex).applyMatrix4(boneInverses[joint]).lengthSq();
+          if (!Number.isFinite(r2)) {
+            valid = false;
+            break;
+          }
+          if (r2 > radiiSq[joint]) radiiSq[joint] = r2;
+          sum += weight;
+        }
+        if (!valid) break;
+        if (Math.abs(sum - 1) > 1e-5) {
+          valid = false;
+          break;
+        }
+        if (sum > maxWeight) maxWeight = sum;
+      }
     }
     if (!valid) continue;
-    const radius =
-      Math.max(
-        ...radii.map((r, i) => {
-          if (r < 0) return 0;
-          const e = envelope(mesh.skeleton.bones[i]);
-          return e.translation + e.scale * r;
-        })
-      ) * maxWeight;
+    let maxRadius = 0;
+    for (let b = 0; b < boneCount; b++) {
+      const r2 = radiiSq[b];
+      if (r2 < 0) continue;
+      const e = envelope(mesh.skeleton.bones[b]);
+      const val = e.translation + e.scale * Math.sqrt(r2);
+      if (val > maxRadius) maxRadius = val;
+    }
+    const radius = maxRadius * maxWeight;
     const inverse = mesh.bindMatrixInverse;
     // sqrt(||A||1 * ||A||infinity) bounds the operator norm, including shear.
     const m = inverse.elements;
     const row = Math.max(
-      ...[0, 1, 2].map((i) => Math.abs(m[i]) + Math.abs(m[i + 4]) + Math.abs(m[i + 8]))
+      Math.abs(m[0]) + Math.abs(m[4]) + Math.abs(m[8]),
+      Math.abs(m[1]) + Math.abs(m[5]) + Math.abs(m[9]),
+      Math.abs(m[2]) + Math.abs(m[6]) + Math.abs(m[10])
     );
     const column = Math.max(
-      ...[0, 4, 8].map((i) => Math.abs(m[i]) + Math.abs(m[i + 1]) + Math.abs(m[i + 2]))
+      Math.abs(m[0]) + Math.abs(m[1]) + Math.abs(m[2]),
+      Math.abs(m[4]) + Math.abs(m[5]) + Math.abs(m[6]),
+      Math.abs(m[8]) + Math.abs(m[9]) + Math.abs(m[10])
     );
     const sphere = new THREE.Sphere(
       new THREE.Vector3().applyMatrix4(inverse),

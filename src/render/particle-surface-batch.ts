@@ -133,6 +133,9 @@ export class ParticleSurfaceBatcher {
   private readonly items: TransparentItem[] = [];
   private readonly poolUsage = new Map<string, number>();
   private frameSlot = 0;
+  private culledInFrame = false;
+  private lastUnculledCount = 0;
+  private lastSceneChildCount = -1;
 
   constructor(private readonly scene: THREE.Scene) {}
 
@@ -149,7 +152,10 @@ export class ParticleSurfaceBatcher {
     this.projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     this.frustum.setFromProjectionMatrix(this.projScreenMatrix, camera.coordinateSystem);
 
-    for (const child of this.scene.children) {
+    const children = this.scene.children;
+    let visibleUnculled = 0;
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
       if (this.batchMeshes.has(child)) continue;
       const mesh = child as THREE.Mesh;
       if (
@@ -174,8 +180,13 @@ export class ParticleSurfaceBatcher {
       if (!this.frustum.intersectsSphere(this.worldSphere)) {
         mesh.visible = false;
         this.hiddenMeshes.push(mesh);
+      } else {
+        visibleUnculled++;
       }
     }
+    this.culledInFrame = true;
+    this.lastUnculledCount = visibleUnculled;
+    this.lastSceneChildCount = children.length;
   }
 
   intersectsMesh(mesh: THREE.Mesh): boolean {
@@ -192,6 +203,13 @@ export class ParticleSurfaceBatcher {
   }
 
   prepareBatches(earlyDistortionActive: boolean): void {
+    const children = this.scene.children;
+    if (
+      this.culledInFrame &&
+      this.lastUnculledCount < 2 &&
+      children.length === this.lastSceneChildCount
+    )
+      return;
     const keyCounts = this.keyCounts;
     const candidateOrders = this.candidateOrders;
     const preclassified = this.preclassified;
@@ -199,7 +217,8 @@ export class ParticleSurfaceBatcher {
     candidateOrders.clear();
     preclassified.clear();
     let hasDuplicateBatchKey = false;
-    for (const child of this.scene.children) {
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
       if (this.batchMeshes.has(child)) continue;
       const mesh = child as THREE.Mesh;
       if (
@@ -345,6 +364,7 @@ export class ParticleSurfaceBatcher {
   }
 
   restore(): void {
+    this.culledInFrame = false;
     for (let i = 0; i < this.hiddenMeshes.length; i++) this.hiddenMeshes[i].visible = true;
     this.hiddenMeshes.length = 0;
     for (let i = 0; i < this.activeBatches.length; i++) {

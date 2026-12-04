@@ -234,52 +234,63 @@ export function advanceRiftObjectives(w: World): void {
     obj.dragon.soulTeam !== null &&
     w.tick > 0 &&
     w.tick % (TICK_RATE / 2) === 0;
-  for (let i = 0; i < w.units.length; i++) {
-    const u = w.units[i];
-    if (u.voidTouchBurn) {
-      if (!w.alive(u) || u.voidTouchBurn.endTick < w.tick) u.voidTouchBurn = undefined;
-      else if (w.tick >= u.voidTouchBurn.nextTick) {
-        const interval = u.voidTouchBurn.intervalTicks ?? TICK_RATE;
-        u.voidTouchBurn.nextTick += interval;
-        const owner = w.unit(u.voidTouchBurn.sourceId);
-        if (owner)
-          w.damage(owner, u, (u.voidTouchBurn.dps * interval) / TICK_RATE, 'true', 'objective');
+  const hasVoidOrElder =
+    obj.voidgrubs.stacks.blue > 0 ||
+    obj.voidgrubs.stacks.red > 0 ||
+    obj.dragon.soulTeam !== null;
+  if (hasVoidOrElder) {
+    for (let i = 0; i < w.units.length; i++) {
+      const u = w.units[i];
+      if (u.voidTouchBurn) {
+        if (!w.alive(u) || u.voidTouchBurn.endTick < w.tick) u.voidTouchBurn = undefined;
+        else if (w.tick >= u.voidTouchBurn.nextTick) {
+          const interval = u.voidTouchBurn.intervalTicks ?? TICK_RATE;
+          u.voidTouchBurn.nextTick += interval;
+          const owner = w.unit(u.voidTouchBurn.sourceId);
+          if (owner)
+            w.damage(owner, u, (u.voidTouchBurn.dps * interval) / TICK_RATE, 'true', 'objective');
+        }
       }
-    }
-    if (u.elderBurn) {
-      if (!w.alive(u) || u.elderBurn.endTick < w.tick) u.elderBurn = undefined;
-      else if (w.tick >= u.elderBurn.nextTick) {
-        u.elderBurn.nextTick += TICK_RATE;
-        const owner = w.unit(u.elderBurn.sourceId);
-        if (owner) w.damage(owner, u, u.elderBurn.dps, 'true', 'objective');
-      }
-    }
-
-    if (u.kind !== 'champion' || !w.alive(u)) continue;
-    const team = u.team;
-    if (checkWater) {
-      const waterStacks = team === 'blue' ? blueWater : redWater;
-      if (waterStacks > 0) {
-        const missing = Math.max(0, u.maxHp - u.hp);
-        if (missing > 0) {
-          w.healUnit(
-            u,
-            missing * DRAGON_SLAYER_BUFFS.waterMissingHpRegenPer5sFractionPerStack * waterStacks
-          );
+      if (u.elderBurn) {
+        if (!w.alive(u) || u.elderBurn.endTick < w.tick) u.elderBurn = undefined;
+        else if (w.tick >= u.elderBurn.nextTick) {
+          u.elderBurn.nextTick += TICK_RATE;
+          const owner = w.unit(u.elderBurn.sourceId);
+          if (owner) w.damage(owner, u, u.elderBurn.dps, 'true', 'objective');
         }
       }
     }
-    if (checkEarth && obj.dragon.soulTeam === team) {
-      const lastCombat = u.lastCombatTick ?? -Infinity;
-      const outOfCombat = w.tick - lastCombat >= DRAGON_SLAYER_BUFFS.mountainSoulOutOfCombatTicks;
-      const hasMountainShield = u.shields.some((s) => s.mountainSoul && s.endTick > w.tick);
-      if (outOfCombat && !hasMountainShield) {
-        u.shields.push({
-          sourceId: u.id,
-          amount: DRAGON_SLAYER_BUFFS.mountainSoulShieldBase + Math.round(u.maxHp * 0.08),
-          endTick: w.tick + 12 * TICK_RATE,
-          mountainSoul: true,
-        });
+  }
+  if (checkWater || checkEarth) {
+    const champs = w.activeChampions();
+    for (let i = 0; i < champs.length; i++) {
+      const u = champs[i];
+      if (!w.alive(u)) continue;
+      const team = u.team;
+      if (checkWater) {
+        const waterStacks = team === 'blue' ? blueWater : redWater;
+        if (waterStacks > 0) {
+          const missing = Math.max(0, u.maxHp - u.hp);
+          if (missing > 0) {
+            w.healUnit(
+              u,
+              missing * DRAGON_SLAYER_BUFFS.waterMissingHpRegenPer5sFractionPerStack * waterStacks
+            );
+          }
+        }
+      }
+      if (checkEarth && obj.dragon.soulTeam === team) {
+        const lastCombat = u.lastCombatTick ?? -Infinity;
+        const outOfCombat = w.tick - lastCombat >= DRAGON_SLAYER_BUFFS.mountainSoulOutOfCombatTicks;
+        const hasMountainShield = u.shields.some((s) => s.mountainSoul && s.endTick > w.tick);
+        if (outOfCombat && !hasMountainShield) {
+          u.shields.push({
+            sourceId: u.id,
+            amount: DRAGON_SLAYER_BUFFS.mountainSoulShieldBase + Math.round(u.maxHp * 0.08),
+            endTick: w.tick + 12 * TICK_RATE,
+            mountainSoul: true,
+          });
+        }
       }
     }
   }
@@ -459,13 +470,15 @@ export function onEpicObjectiveKilled(w: World, victim: Unit, killer: Unit | und
 }
 
 export function dragonOffenseMultiplier(w: World, team: Team): number {
-  const stacks = w.riftObjectives?.dragon.stacks[team].filter((e) => e === 'fire').length ?? 0;
-  return 1 + stacks * DRAGON_SLAYER_BUFFS.fireBonusOffenseFractionPerStack;
+  const stacks = w.riftObjectives?.dragon.stacks[team];
+  if (!stacks || stacks.length === 0) return 1;
+  return 1 + countDragonElement(stacks, 'fire') * DRAGON_SLAYER_BUFFS.fireBonusOffenseFractionPerStack;
 }
 
 export function dragonDefenseMultiplier(w: World, team: Team): number {
-  const stacks = w.riftObjectives?.dragon.stacks[team].filter((e) => e === 'earth').length ?? 0;
-  return 1 + stacks * DRAGON_SLAYER_BUFFS.earthBonusDefenseFractionPerStack;
+  const stacks = w.riftObjectives?.dragon.stacks[team];
+  if (!stacks || stacks.length === 0) return 1;
+  return 1 + countDragonElement(stacks, 'earth') * DRAGON_SLAYER_BUFFS.earthBonusDefenseFractionPerStack;
 }
 
 export function dragonSlowResist(w: World, team: Team): number {

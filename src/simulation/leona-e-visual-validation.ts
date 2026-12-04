@@ -19,10 +19,16 @@ type SavedWorld = {
 const near = (a: number, b: number) => Math.abs(a - b) <= 1e-6;
 const pointEqual = (a: { x: number; y: number }, b: { x: number; y: number }) =>
   near(a.x, b.x) && near(a.y, b.y);
+const pointNearXY = (a: { x: number; y: number }, x: number, y: number) =>
+  near(a.x, x) && near(a.y, y);
+const audienceEqual = (a: readonly string[], b: readonly string[]) => {
+  const len = a.length;
+  if (len !== b.length) return false;
+  for (let i = 0; i < len; i++) if (a[i] !== b[i]) return false;
+  return true;
+};
 const rootEqual = (a: ZenithPointFrame, b: ZenithPointFrame) =>
-  pointEqual(a, b) &&
-  a.facing === b.facing &&
-  JSON.stringify(a.audience) === JSON.stringify(b.audience);
+  pointEqual(a, b) && a.facing === b.facing && audienceEqual(a.audience, b.audience);
 const fail = () => {
   throw Error('Saved match contains invalid Zenith presentation.');
 };
@@ -36,24 +42,35 @@ function poseHistory(
   now: number
 ) {
   if (frames.length !== end - start + 1) return false;
-  for (const [i, f] of frames.entries())
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i];
     if (
       f.tick !== start + i ||
       !validPoseFrame(f, rig, detached === null || f.tick < detached) ||
       (i > 0 &&
         detached !== null &&
         f.tick > detached &&
-        (!samePose(f, frames[i - 1]) ||
-          JSON.stringify(f.audience) !== JSON.stringify(frames[i - 1].audience)))
+        (!samePose(f, frames[i - 1]) || !audienceEqual(f.audience, frames[i - 1].audience)))
     )
       return false;
+  }
   return (
     detached !== null ||
     end < now ||
-    (!!target && target.hp > 0 && samePose(frames.at(-1)!, capturePoseFrame(target, now)))
+    (!!target &&
+      target.hp > 0 &&
+      samePose(frames[frames.length - 1], capturePoseFrame(target, now)))
   );
 }
-export function validateZenithVisuals(owner: ChampionState, source: Unit, world: SavedWorld) {
+export function validateZenithVisuals(
+  owner: ChampionState,
+  source: Unit,
+  world: SavedWorld,
+  unitById?: Map<number, Unit>
+) {
+  const findUnit = unitById
+    ? (id: number) => unitById.get(id)
+    : (id: number) => world.units.find((u) => u.id === id);
   const flightTicks = Math.ceil(
       (LEONA_SPELLS.e.missile.castRange * 60) / LEONA_SPELLS.e.missile.speed
     ),
@@ -65,9 +82,20 @@ export function validateZenithVisuals(owner: ChampionState, source: Unit, world:
       d = r.dash,
       a = r.arrival,
       death = r.death,
-      live = world.projectiles.find((p) => p.id === f?.id),
+      live = f ? world.projectiles.find((p) => p.id === f.id) : undefined,
       release = r.startTick + policy.zenithWindupTicks,
       rootStart = Math.max(r.startTick, world.tick - timing.bounds.sourceWindow + 1);
+    let rootFramesInvalid = r.frames.length !== world.tick - rootStart + 1;
+    if (!rootFramesInvalid) {
+      for (let i = 0; i < r.frames.length; i++) {
+        const p = r.frames[i];
+        if (p.tick !== rootStart + i || (death && p.tick >= death.tick && !rootEqual(p, death.frame))) {
+          rootFramesInvalid = true;
+          break;
+        }
+      }
+    }
+    const lastRootFrame = r.frames[r.frames.length - 1];
     if (
       source.champion !== 'leona' ||
       r.rank > owner.spellRanks.e ||
@@ -84,14 +112,10 @@ export function validateZenithVisuals(owner: ChampionState, source: Unit, world:
       !near(Math.hypot(r.direction.x, r.direction.y), 1) ||
       !near(Math.sin(r.castFrame.facing), r.direction.x) ||
       !near(Math.cos(r.castFrame.facing), r.direction.y) ||
-      r.frames.length !== world.tick - rootStart + 1 ||
-      r.frames.some(
-        (p, i) =>
-          p.tick !== rootStart + i || (death && p.tick >= death.tick && !rootEqual(p, death.frame))
-      ) ||
+      rootFramesInvalid ||
       (!death &&
-        (!pointEqual(r.frames.at(-1)!, source) ||
-          r.frames.at(-1)!.facing !== source.facing ||
+        (!pointEqual(lastRootFrame, source) ||
+          lastRootFrame.facing !== source.facing ||
           source.hp <= 0))
     )
       fail();
@@ -130,7 +154,7 @@ export function validateZenithVisuals(owner: ChampionState, source: Unit, world:
       if (
         f.id >= world.nextId ||
         f.id === source.id ||
-        world.units.some((u) => u.id === f.id) ||
+        findUnit(f.id) !== undefined ||
         f.startTick !== release ||
         f.startTick > world.tick ||
         (f.stopTick === null) !== (f.endReason === null) ||
@@ -160,24 +184,36 @@ export function validateZenithVisuals(owner: ChampionState, source: Unit, world:
           : !!live)
       )
         fail();
-      for (const [i, p] of f.frames.entries()) {
+      for (let i = 0; i < f.frames.length; i++) {
+        const p = f.frames[i];
         const normalDistance = Math.min(range, (i + 1) * step),
           priorDistance = Math.min(range, i * step);
-        const validDistance = (distance: number) =>
-          pointEqual(p, {
-            x: f.origin.x + r.direction.x * distance,
-            y: f.origin.y + r.direction.y * distance,
-          }) && near(p.remaining, range - distance);
+        const normalValid =
+          pointNearXY(
+            p,
+            f.origin.x + r.direction.x * normalDistance,
+            f.origin.y + r.direction.y * normalDistance
+          ) && near(p.remaining, range - normalDistance);
         if (
           p.tick !== f.startTick + i ||
-          (!validDistance(normalDistance) &&
-            !(p.tick === f.stopTick && f.endReason === 'match-end' && validDistance(priorDistance)))
+          (!normalValid &&
+            !(
+              p.tick === f.stopTick &&
+              f.endReason === 'match-end' &&
+              pointNearXY(
+                p,
+                f.origin.x + r.direction.x * priorDistance,
+                f.origin.y + r.direction.y * priorDistance
+              ) &&
+              near(p.remaining, range - priorDistance)
+            ))
         )
           fail();
       }
       if (
         live &&
-        (!pointEqual(f.frames.at(-1)!, live) || !near(f.frames.at(-1)!.remaining, live.remaining))
+        (!pointEqual(f.frames[f.frames.length - 1], live) ||
+          !near(f.frames[f.frames.length - 1].remaining, live.remaining))
       )
         fail();
       const ids = new Set<number>();
@@ -185,7 +221,7 @@ export function validateZenithVisuals(owner: ChampionState, source: Unit, world:
       for (const c of f.contacts) {
         const index = c.tick - f.startTick,
           first = c.frames[0],
-          target = world.units.find((u) => u.id === c.targetId),
+          target = findUnit(c.targetId),
           frameEnd = Math.min(world.tick, c.tick + timing.bounds.contact - 1);
         if (
           index < 0 ||
@@ -193,7 +229,10 @@ export function validateZenithVisuals(owner: ChampionState, source: Unit, world:
           c.targetId >= world.nextId ||
           ids.has(c.targetId) ||
           c.targetTeam === source.team ||
-          ['ward', 'turret', 'inhibitor', 'nexus'].includes(c.targetKind) ||
+          c.targetKind === 'ward' ||
+          c.targetKind === 'turret' ||
+          c.targetKind === 'inhibitor' ||
+          c.targetKind === 'nexus' ||
           (last &&
             (c.tick < last.tick ||
               (c.tick === last.tick &&
@@ -217,23 +256,37 @@ export function validateZenithVisuals(owner: ChampionState, source: Unit, world:
         if (
           fraction === null ||
           !near(fraction, c.fraction) ||
-          !pointEqual(c.point, {
-            x: from.x + (to.x - from.x) * c.fraction,
-            y: from.y + (to.y - from.y) * c.fraction,
-          })
+          !pointNearXY(
+            c.point,
+            from.x + (to.x - from.x) * c.fraction,
+            from.y + (to.y - from.y) * c.fraction
+          )
         )
           fail();
         ids.add(c.targetId);
         last = c;
       }
-      const lastChampion =
-        f.contacts.filter((c) => c.targetKind === 'champion').at(-1)?.targetId ?? null;
-      if (
-        live &&
-        (JSON.stringify(live.zenith!.hits) !== JSON.stringify([...ids]) ||
-          live.zenith!.lastChampionId !== lastChampion)
-      )
-        fail();
+      let lastChampion: number | null = null;
+      for (let ci = f.contacts.length - 1; ci >= 0; ci--) {
+        if (f.contacts[ci].targetKind === 'champion') {
+          lastChampion = f.contacts[ci].targetId;
+          break;
+        }
+      }
+      if (live) {
+        const hits = live.zenith!.hits;
+        let hitsMatch = hits.length === ids.size;
+        if (hitsMatch) {
+          let idx = 0;
+          for (const id of ids) {
+            if (hits[idx++] !== id) {
+              hitsMatch = false;
+              break;
+            }
+          }
+        }
+        if (!hitsMatch || live.zenith!.lastChampionId !== lastChampion) fail();
+      }
       if (d) {
         if (
           f.endReason !== 'range' ||

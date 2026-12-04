@@ -397,6 +397,9 @@ function triggerViBlastShield(w: World, u: Unit, state: ChampionState): void {
   });
 }
 
+/** WeakSet of worlds where no unit currently carries Darius hemorrhage or W-refund marks. */
+const dariusMarksQuiet = new WeakSet<World>();
+
 export function applyDariusHemorrhage(
   w: World,
   darius: Unit,
@@ -412,6 +415,7 @@ export function applyDariusHemorrhage(
     target.kind === 'nexus'
   )
     return;
+  dariusMarksQuiet.delete(w);
   const mightActive = (dariusState.darius?.noxianMightUntil ?? 0) > w.tick;
   const prev =
     target.hemorrhage &&
@@ -545,6 +549,7 @@ export function onMilestone6BasicAttackLanded(
       extraPhysical += totalAd * (DARIUS_KIT.w.totalAdMultiplierByRank[rank - 1] - 1);
       w.applyExtraSlow(attacker, target, 'crippling-strike');
       // Check post-hit refund if target is low enough to die from this strike
+      dariusMarksQuiet.delete(w);
       target.dariusWRefundPending = { casterId: attacker.id, tick: w.tick, rank };
     }
   } else if (attacker.champion === 'vi') {
@@ -1137,34 +1142,50 @@ function findFriendlyChampionTarget(
 }
 
 export function advanceMilestone6Champions(w: World): void {
+  const hasM6 = w.hasMilestone6();
+  if (!hasM6 && !w.morganaPools?.length && !w.m6Missiles?.length) return;
   const tick = w.tick;
   const units = w.units;
-  // 1. Hemorrhage bleed & Darius W kill-refund cleanup
-  for (let i = 0; i < units.length; i++) {
-    const u = units[i];
-    if (u.dariusWRefundPending && u.dariusWRefundPending.tick < tick) {
-      u.dariusWRefundPending = undefined;
-    }
-    if (u.hemorrhage) {
-      if (u.hp <= 0 || w.winner || u.hemorrhage.endTick < tick) {
-        u.hemorrhage = undefined;
-      } else if (tick >= u.hemorrhage.nextTick) {
-        u.hemorrhage.nextTick += TICK_RATE;
-        const owner = w.unit(u.hemorrhage.sourceId);
-        const st = owner ? w.championStateOf(owner) : undefined;
-        if (owner && st) {
-          const per5 =
-            DARIUS_KIT.passive.bleedBasePer5s +
-            (st.level - 1) * DARIUS_KIT.passive.bleedPerLevelPer5s +
-            dariusBonusAd(w, owner, st) * DARIUS_KIT.passive.bleedBonusAdRatio;
-          const dps = (per5 / 5) * u.hemorrhage.stacks;
-          const mult = u.kind === 'monster' ? 2.5 : 1;
-          w.damage(owner, u, dps * mult, 'physical', 'ability');
+  // 1. Hemorrhage bleed & Darius W kill-refund cleanup (only scan all units when active)
+  if (w.hasDarius() && !dariusMarksQuiet.has(w)) {
+    let anyActive = false;
+    for (let i = 0; i < units.length; i++) {
+      const u = units[i];
+      if (u.dariusWRefundPending) {
+        if (u.dariusWRefundPending.tick < tick) {
+          u.dariusWRefundPending = undefined;
+        } else {
+          anyActive = true;
+        }
+      }
+      if (u.hemorrhage) {
+        if (u.hp <= 0 || w.winner || u.hemorrhage.endTick < tick) {
+          u.hemorrhage = undefined;
+        } else {
+          anyActive = true;
+          if (tick >= u.hemorrhage.nextTick) {
+            u.hemorrhage.nextTick += TICK_RATE;
+            const owner = w.unit(u.hemorrhage.sourceId);
+            const st = owner ? w.championStateOf(owner) : undefined;
+            if (owner && st) {
+              const per5 =
+                DARIUS_KIT.passive.bleedBasePer5s +
+                (st.level - 1) * DARIUS_KIT.passive.bleedPerLevelPer5s +
+                dariusBonusAd(w, owner, st) * DARIUS_KIT.passive.bleedBonusAdRatio;
+              const dps = (per5 / 5) * u.hemorrhage.stacks;
+              const mult = u.kind === 'monster' ? 2.5 : 1;
+              w.damage(owner, u, dps * mult, 'physical', 'ability');
+            }
+          }
         }
       }
     }
-
-    if (u.kind !== 'champion') continue;
+    if (!anyActive) dariusMarksQuiet.add(w);
+  }
+  const champs = w.activeChampions();
+  for (let i = 0; i < champs.length; i++) {
+    const u = champs[i];
+    if (!isMilestone6Champion(u.champion)) continue;
     const state = w.championStateOf(u);
     if (!state) continue;
 

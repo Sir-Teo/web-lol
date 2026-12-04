@@ -231,7 +231,7 @@ import {
   garenAttackExpiry,
   advanceGarenAttackPoses,
 } from './garen-aa-presentation';
-import { capturePoseFrame } from './pose-history';
+import { capturePoseFrame, clonePoseFrame } from './pose-history';
 import { captureBaronReleasePose } from './baron-release-pose';
 import { advancePerseveranceVisual, stopPerseveranceVisual } from './garen-passive-visuals';
 import { advanceLuxEHits, recordLuxEHit } from './lux-e-hits';
@@ -315,9 +315,28 @@ import {
 import type { JungleCampState } from './types';
 import type { BindingFlightStop } from './types';
 import { impactTargetRig } from '../content/impact-target';
-import { mobilePose } from '../render/mobile-pose';
+import { mobilePose, type MobilePose } from '../render/mobile-pose';
 import { mobileClipDurations } from '../content/mobile-clip-durations';
-import { advanceAnimationTimeline } from './animation-timeline';
+import {
+  ANIMATION_FADE_TICKS,
+  advanceAnimationTimeline,
+  advanceAnimationTimelineInPlace,
+} from './animation-timeline';
+
+const SCRATCH_MOBILE_POSE: MobilePose = {
+  kind: 'idle',
+  clip: 'idle1',
+  time: 0,
+  rate: 1,
+  loop: true,
+  unclampedTime: 0,
+  cut: false,
+  settled: false,
+};
+
+const ITEMS_BY_ID = new Map<string, (typeof ITEMS)[number]>(
+  ITEMS.map((item) => [item.id, item])
+);
 import { castAnimationDuration } from '../content/cast-animation';
 import { luxEmissionCount, luxEmissionBirthTick } from '../content/lux-emission';
 import { LUX_BASIC_TRAIL } from '../content/lux-basic-trail';
@@ -584,7 +603,15 @@ import {
 } from './milestone6-champions';
 import { requestFarsight } from './wards';
 import { experienceToNextLevel, growthAtLevel, statPrecision } from './progression';
-import { direction, distance, segmentDistance, Random, sweepCircle, type Vec2 } from './math';
+import {
+  direction,
+  distance,
+  segmentDistance,
+  Random,
+  sweepCircle,
+  sweepCircleXY,
+  type Vec2,
+} from './math';
 import { seenFrom, sightRadius, type VisionArea, type VisionSource } from './vision';
 import { isStructureKind, isLaneMinionKind } from './types';
 import type {
@@ -636,6 +663,7 @@ export class World {
   companions: OwnedCompanion[] = [];
   units: Unit[] = [];
   projectiles: Projectile[] = [];
+  private projectileScratch: Projectile[] = [];
   luxBeams: LuxBeam[] = [];
   luxAttackVisuals: LuxAttackVisual[] = [];
   grompAttackVisuals: GrompAttackVisual[] = [];
@@ -676,6 +704,15 @@ export class World {
     units: [Map<Unit, boolean>, Map<Unit, boolean>];
   };
   championState(id: number): ChampionState | undefined {
+    const pool = this.unitLookup;
+    if (
+      pool &&
+      id >= 0 &&
+      id < 65536 &&
+      pool.unitsRef === this.units &&
+      pool.size === this.units.length
+    )
+      return pool.champStateArr[id];
     const record = this.player?.id === id ? this.player : this.championRecords.get(id);
     if (!record) return undefined;
     const u = this.unit(id);
@@ -683,7 +720,17 @@ export class World {
   }
   championStateOf(u: Unit): ChampionState | undefined {
     if (u.kind !== 'champion') return undefined;
-    return this.player?.id === u.id ? this.player : this.championRecords.get(u.id);
+    const pool = this.unitLookup;
+    const id = u.id;
+    if (
+      pool &&
+      id >= 0 &&
+      id < 65536 &&
+      pool.unitsRef === this.units &&
+      pool.size === this.units.length
+    )
+      return pool.champStateArr[id];
+    return this.player?.id === id ? this.player : this.championRecords.get(id);
   }
   championUnits(): readonly Unit[] {
     return this.unitLookup ? this.unitLookup.champions : this.units;
@@ -701,6 +748,15 @@ export class World {
     if (champ === 'garen') return this.unitLookup.garenUnits;
     return this.unitLookup.champions;
   }
+  activeChampions(): readonly Extract<Unit, { team: Team }>[] {
+    return this.ensureUnitLookup().champions as readonly Extract<Unit, { team: Team }>[];
+  }
+  hasMilestone6(): boolean {
+    return this.ensureUnitLookup().hasM6;
+  }
+  hasDarius(): boolean {
+    return this.ensureUnitLookup().hasDarius;
+  }
   private activeChampionStates(): readonly ChampionState[] {
     if (this.unitLookup) return this.unitLookup.championStates;
     return this.units.filter((u) => u.kind === 'champion').map((u) => this.championState(u.id)!);
@@ -711,6 +767,11 @@ export class World {
     size: -1,
     lastUnits: [] as Unit[],
     byId: new Map<number, Unit>(),
+    byIdArr: [] as (Unit | undefined)[],
+    byIdUsed: [] as number[],
+    champStateArr: [] as (ChampionState | undefined)[],
+    champStateUsed: [] as number[],
+    orderById: new Int32Array(256),
     champions: [] as Unit[],
     championStates: [] as ChampionState[],
     blueChampions: [] as Unit[],
@@ -725,16 +786,27 @@ export class World {
     hasGaren: false,
     hasMasterYi: false,
     hasLeona: false,
+    hasAhri: false,
+    hasLux: false,
+    hasAshe: false,
     hasOriginal: false,
+    hasM6: false,
+    hasDarius: false,
     structMaskBlue: 0,
     structMaskRed: 0,
     structDirty: true,
   };
   private unitLookup: World['unitLookupPool'] | null = null;
-  private spatialBlue: Unit[][] | null = null;
-  private spatialRed: Unit[][] | null = null;
-  private spatialDirtyBlue: number[] = [];
-  private spatialDirtyRed: number[] = [];
+  private spatialHeadBlue = new Int32Array(1024).fill(-1);
+  private spatialHeadRed = new Int32Array(1024).fill(-1);
+  private spatialNextBlue = new Int32Array(256);
+  private spatialNextRed = new Int32Array(256);
+  private spatialMaskBlue = new Uint32Array(32);
+  private spatialMaskRed = new Uint32Array(32);
+  private spatialDirtyBlue = new Int32Array(1024);
+  private spatialDirtyRed = new Int32Array(1024);
+  private spatialDirtyBlueLen = 0;
+  private spatialDirtyRedLen = 0;
   private spatialValid = false;
   private spatialMaxSight = 1000;
   private spatialMaxRadius = 65;
@@ -770,45 +842,85 @@ export class World {
     const c = (v + 8192) >> 9;
     return c < 0 ? 0 : c > 31 ? 31 : c;
   }
+  private setUnitOrder(pool: World['unitLookupPool'], id: number, order: number): void {
+    if (id < 0) return;
+    if (id >= pool.orderById.length) {
+      let nextCap = pool.orderById.length;
+      while (nextCap <= id) nextCap <<= 1;
+      const grown = new Int32Array(nextCap);
+      grown.set(pool.orderById);
+      pool.orderById = grown;
+    }
+    pool.orderById[id] = order;
+  }
   private buildSpatialGrid(): void {
     if (!this.unitLookup) return;
-    if (!this.spatialBlue || !this.spatialRed) {
-      this.spatialBlue = Array.from({ length: 1024 }, () => []);
-      this.spatialRed = Array.from({ length: 1024 }, () => []);
-    } else {
-      for (let i = 0; i < this.spatialDirtyBlue.length; i++)
-        this.spatialBlue[this.spatialDirtyBlue[i]].length = 0;
-      for (let i = 0; i < this.spatialDirtyRed.length; i++)
-        this.spatialRed[this.spatialDirtyRed[i]].length = 0;
-      this.spatialDirtyBlue.length = 0;
-      this.spatialDirtyRed.length = 0;
-    }
+    const headBlue = this.spatialHeadBlue;
+    const headRed = this.spatialHeadRed;
+    const dirtyBlue = this.spatialDirtyBlue;
+    const dirtyRed = this.spatialDirtyRed;
+    for (let i = 0; i < this.spatialDirtyBlueLen; i++) headBlue[dirtyBlue[i]] = -1;
+    for (let i = 0; i < this.spatialDirtyRedLen; i++) headRed[dirtyRed[i]] = -1;
+    let dBlue = 0;
+    let dRed = 0;
+    const maskBlue = this.spatialMaskBlue;
+    const maskRed = this.spatialMaskRed;
+    maskBlue.fill(0);
+    maskRed.fill(0);
     let maxSight = 1000;
     let maxRadius = 65;
     const blue = this.unitLookup.blue;
-    for (let i = 0; i < blue.length; i++) {
+    const bLen = blue.length;
+    if (bLen > this.spatialNextBlue.length) {
+      let cap = this.spatialNextBlue.length;
+      while (cap < bLen) cap <<= 1;
+      this.spatialNextBlue = new Int32Array(cap);
+    }
+    const nextBlue = this.spatialNextBlue;
+    for (let i = 0; i < bLen; i++) {
       const u = blue[i];
       if (u.hp <= 0 || u.kind === 'champion') continue;
-      const cell = (this.spatialCoord(u.y) << 5) | this.spatialCoord(u.x);
-      const bucket = this.spatialBlue[cell];
-      if (bucket.length === 0) this.spatialDirtyBlue.push(cell);
-      bucket.push(u);
+      const cx = this.spatialCoord(u.x);
+      const cy = this.spatialCoord(u.y);
+      const cell = (cy << 5) | cx;
+      const prev = headBlue[cell];
+      if (prev === -1) {
+        dirtyBlue[dBlue++] = cell;
+        maskBlue[cy] |= 1 << cx;
+      }
+      nextBlue[i] = prev;
+      headBlue[cell] = i;
       if (u.radius > maxRadius) maxRadius = u.radius;
       const r = sightRadius(u);
       if (r > maxSight) maxSight = r;
     }
     const red = this.unitLookup.red;
-    for (let i = 0; i < red.length; i++) {
+    const rLen = red.length;
+    if (rLen > this.spatialNextRed.length) {
+      let cap = this.spatialNextRed.length;
+      while (cap < rLen) cap <<= 1;
+      this.spatialNextRed = new Int32Array(cap);
+    }
+    const nextRed = this.spatialNextRed;
+    for (let i = 0; i < rLen; i++) {
       const u = red[i];
       if (u.hp <= 0 || u.kind === 'champion') continue;
-      const cell = (this.spatialCoord(u.y) << 5) | this.spatialCoord(u.x);
-      const bucket = this.spatialRed[cell];
-      if (bucket.length === 0) this.spatialDirtyRed.push(cell);
-      bucket.push(u);
+      const cx = this.spatialCoord(u.x);
+      const cy = this.spatialCoord(u.y);
+      const cell = (cy << 5) | cx;
+      const prev = headRed[cell];
+      if (prev === -1) {
+        dirtyRed[dRed++] = cell;
+        maskRed[cy] |= 1 << cx;
+      }
+      nextRed[i] = prev;
+      headRed[cell] = i;
       if (u.radius > maxRadius) maxRadius = u.radius;
       const r = sightRadius(u);
       if (r > maxSight) maxSight = r;
     }
+    this.spatialDirtyBlueLen = dBlue;
+    this.spatialDirtyRedLen = dRed;
     this.spatialMaxSight = maxSight;
     this.spatialMaxRadius = maxRadius;
     this.spatialValid = true;
@@ -839,7 +951,15 @@ export class World {
     pool.unitsRef = this.units;
     pool.size = len;
     pool.lastUnits.length = len;
-    pool.byId.clear();
+    if (pool.byId.size > 0) pool.byId.clear();
+    const byIdArr = pool.byIdArr;
+    const byIdUsed = pool.byIdUsed;
+    for (let i = 0; i < byIdUsed.length; i++) byIdArr[byIdUsed[i]] = undefined;
+    byIdUsed.length = 0;
+    const champStateArr = pool.champStateArr;
+    const champStateUsed = pool.champStateUsed;
+    for (let i = 0; i < champStateUsed.length; i++) champStateArr[champStateUsed[i]] = undefined;
+    champStateUsed.length = 0;
     pool.champions.length = 0;
     pool.championStates.length = 0;
     pool.blueChampions.length = 0;
@@ -854,17 +974,33 @@ export class World {
     pool.hasGaren = false;
     pool.hasMasterYi = false;
     pool.hasLeona = false;
+    pool.hasAhri = false;
+    pool.hasLux = false;
+    pool.hasAshe = false;
     pool.hasOriginal = false;
+    pool.hasM6 = false;
+    pool.hasDarius = false;
     pool.structDirty = true;
     for (let i = 0; i < len; i++) {
       const u = this.units[i];
       pool.lastUnits[i] = u;
-      pool.byId.set(u.id, u);
+      const id = u.id;
+      if (id >= 0 && id < 65536) {
+        byIdArr[id] = u;
+        byIdUsed.push(id);
+      } else {
+        pool.byId.set(id, u);
+      }
+      this.setUnitOrder(pool, id, i);
       if (u.kind === 'champion') {
         pool.champions.push(u);
-        const st = this.player?.id === u.id ? this.player : this.championRecords.get(u.id);
+        const st = this.player?.id === id ? this.player : this.championRecords.get(id);
         if (st) {
           pool.championStates.push(st);
+          if (id >= 0 && id < 65536) {
+            champStateArr[id] = st;
+            champStateUsed.push(id);
+          }
           if (st.original) pool.hasOriginal = true;
         }
         if (u.team === 'blue') pool.blueChampions.push(u);
@@ -878,6 +1014,15 @@ export class World {
         } else if (u.champion === 'leona') {
           pool.hasLeona = true;
           pool.leonaUnits.push(u);
+        } else if (u.champion === 'ahri') {
+          pool.hasAhri = true;
+        } else if (u.champion === 'lux') {
+          pool.hasLux = true;
+        } else if (u.champion === 'ashe') {
+          pool.hasAshe = true;
+        } else if (isMilestone6Champion(u.champion)) {
+          pool.hasM6 = true;
+          if (u.champion === 'darius') pool.hasDarius = true;
         }
       } else if (u.kind === 'ward') {
         pool.wards.push(u);
@@ -897,14 +1042,26 @@ export class World {
       return;
     }
     const pool = this.unitLookup;
+    const order = this.units.length - 1;
     pool.size = this.units.length;
     pool.lastUnits.push(u);
-    pool.byId.set(u.id, u);
+    const id = u.id;
+    if (id >= 0 && id < 65536) {
+      pool.byIdArr[id] = u;
+      pool.byIdUsed.push(id);
+    } else {
+      pool.byId.set(id, u);
+    }
+    this.setUnitOrder(pool, id, order);
     if (u.kind === 'champion') {
       pool.champions.push(u);
-      const st = this.player?.id === u.id ? this.player : this.championRecords.get(u.id);
+      const st = this.player?.id === id ? this.player : this.championRecords.get(id);
       if (st) {
         pool.championStates.push(st);
+        if (id >= 0 && id < 65536) {
+          pool.champStateArr[id] = st;
+          pool.champStateUsed.push(id);
+        }
         if (st.original) pool.hasOriginal = true;
       }
       if (u.team === 'blue') pool.blueChampions.push(u);
@@ -918,6 +1075,15 @@ export class World {
       } else if (u.champion === 'leona') {
         pool.hasLeona = true;
         pool.leonaUnits.push(u);
+      } else if (u.champion === 'ahri') {
+        pool.hasAhri = true;
+      } else if (u.champion === 'lux') {
+        pool.hasLux = true;
+      } else if (u.champion === 'ashe') {
+        pool.hasAshe = true;
+      } else if (isMilestone6Champion(u.champion)) {
+        pool.hasM6 = true;
+        if (u.champion === 'darius') pool.hasDarius = true;
       }
     } else if (u.kind === 'ward') {
       pool.wards.push(u);
@@ -934,12 +1100,31 @@ export class World {
       u.kind !== 'champion' &&
       (u.team === 'blue' || u.team === 'red')
     ) {
-      const grid = u.team === 'blue' ? this.spatialBlue! : this.spatialRed!;
-      const dirty = u.team === 'blue' ? this.spatialDirtyBlue : this.spatialDirtyRed;
-      const cell = (this.spatialCoord(u.y) << 5) | this.spatialCoord(u.x);
-      const bucket = grid[cell];
-      if (bucket.length === 0) dirty.push(cell);
-      bucket.push(u);
+      const isBlue = u.team === 'blue';
+      const head = isBlue ? this.spatialHeadBlue : this.spatialHeadRed;
+      const dirty = isBlue ? this.spatialDirtyBlue : this.spatialDirtyRed;
+      const masks = isBlue ? this.spatialMaskBlue : this.spatialMaskRed;
+      const teamArr = isBlue ? pool.blue : pool.red;
+      const idx = teamArr.length - 1;
+      let next = isBlue ? this.spatialNextBlue : this.spatialNextRed;
+      if (idx >= next.length) {
+        const grown = new Int32Array(next.length << 1);
+        grown.set(next);
+        if (isBlue) this.spatialNextBlue = grown;
+        else this.spatialNextRed = grown;
+        next = grown;
+      }
+      const cx = this.spatialCoord(u.x);
+      const cy = this.spatialCoord(u.y);
+      const cell = (cy << 5) | cx;
+      const prev = head[cell];
+      if (prev === -1) {
+        if (isBlue) dirty[this.spatialDirtyBlueLen++] = cell;
+        else dirty[this.spatialDirtyRedLen++] = cell;
+        masks[cy] |= 1 << cx;
+      }
+      next[idx] = prev;
+      head[cell] = idx;
       if (u.radius > this.spatialMaxRadius) this.spatialMaxRadius = u.radius;
       const r = sightRadius(u);
       if (r > this.spatialMaxSight) this.spatialMaxSight = r;
@@ -1040,13 +1225,14 @@ export class World {
     return hero;
   }
   unit(id: number): Unit | undefined {
-    if (
-      this.unitLookup &&
-      this.unitLookup.unitsRef === this.units &&
-      this.unitLookup.size === this.units.length
-    )
-      return this.unitLookup.byId.get(id);
-    return this.units.find((u) => u.id === id);
+    const pool = this.unitLookup;
+    if (pool && pool.unitsRef === this.units && pool.size === this.units.length)
+      return id >= 0 && id < 65536 ? pool.byIdArr[id] : pool.byId.get(id);
+    for (let i = 0; i < this.units.length; i++) {
+      const u = this.units[i];
+      if (u.id === id) return u;
+    }
+    return undefined;
   }
   alive(unit: Unit): boolean {
     return unit.hp > 0;
@@ -1822,25 +2008,28 @@ export class World {
         this.update();
         this.spatialValid = false;
         this.observeJungleCamps();
-        advanceLuxEAudio(this);
-        advanceCharmAudio(this);
-        advanceEVisualHistory(this);
-        refreshEVisualAudience(this);
-        pruneEVisualHistory(this, AHRI_E_VISUAL_HISTORY_TICKS);
-        advanceOrbAudio(this);
-        advanceFoxFireAudio(this);
-        refreshWVisualAudience(this);
-        pruneWVisualHistory(this, AHRI_W_VISUAL_HISTORY_TICKS);
-        advanceSpiritRushAudio(this);
-        advanceRVisualHistory(this);
-        refreshRVisualAudience(this);
-        pruneRVisualHistory(this);
-        advancePassiveAudio(this);
-        advanceAhriAttackAudio(this);
-        advanceAhriLifecycleAudio(this);
-        advanceAhriRecallAudio(this);
-        advanceAhriQCastVisuals(this);
-        advanceQProjectileVisuals(this);
+        const pool = this.unitLookup;
+        if (!pool || pool.hasLux || this.luxEAudio.records.length) advanceLuxEAudio(this);
+        if (!pool || pool.hasAhri) {
+          advanceCharmAudio(this);
+          advanceEVisualHistory(this);
+          refreshEVisualAudience(this);
+          pruneEVisualHistory(this, AHRI_E_VISUAL_HISTORY_TICKS);
+          advanceOrbAudio(this);
+          advanceFoxFireAudio(this);
+          refreshWVisualAudience(this);
+          pruneWVisualHistory(this, AHRI_W_VISUAL_HISTORY_TICKS);
+          advanceSpiritRushAudio(this);
+          advanceRVisualHistory(this);
+          refreshRVisualAudience(this);
+          pruneRVisualHistory(this);
+          advancePassiveAudio(this);
+          advanceAhriAttackAudio(this);
+          advanceAhriLifecycleAudio(this);
+          advanceAhriRecallAudio(this);
+          advanceAhriQCastVisuals(this);
+          advanceQProjectileVisuals(this);
+        }
       }
     } finally {
       this.unitLookup = null;
@@ -1850,176 +2039,314 @@ export class World {
   private update(): void {
     const unseen = this.unseenBeforeHawkshot();
     this.tick++;
-    if (this.teamPlans) {
-      if (this.teamPlans.blue.assignments.length)
-        this.teamPlans.blue.assignments = this.teamPlans.blue.assignments.filter(
-          (g) => g.expiresTick > this.tick
-        );
-      if (this.teamPlans.red.assignments.length)
-        this.teamPlans.red.assignments = this.teamPlans.red.assignments.filter(
-          (g) => g.expiresTick > this.tick
-        );
+    const tick = this.tick;
+    this.updateExpireState(tick);
+    if (this.commands.length) this.updateCommands();
+    let waveInterval = this.battlefield.waves.intervalSeconds;
+    const intervalChanges = this.battlefield.waves.intervalChanges;
+    if (intervalChanges) {
+      for (let i = 0; i < intervalChanges.length; i++) {
+        const change = intervalChanges[i];
+        if (tick === Math.round(change.startSeconds * TICK_RATE)) {
+          // Preserve elapsed time toward the pending wave when its interval changes.
+          this.nextWaveTick = Math.max(
+            tick,
+            this.nextWaveTick + Math.round((change.intervalSeconds - waveInterval) * TICK_RATE)
+          );
+        }
+        if (this.time >= change.startSeconds) waveInterval = change.intervalSeconds;
+      }
     }
-    if (this.luxIlluminationVisuals.length)
-      this.luxIlluminationVisuals = this.luxIlluminationVisuals.filter(
-        (v) => this.tick < v.startTick + LUX_ILLUMINATION_HISTORY_TICKS
-      );
-    if (this.luxImpactVisuals.length)
-      this.luxImpactVisuals = this.luxImpactVisuals.filter(
-        (v) => this.tick < v.startTick + LUX_IMPACT_HISTORY_TICKS
-      );
-    if (this.luxAttackVisuals.length)
-      this.luxAttackVisuals = this.luxAttackVisuals.filter(
-        (v) => v.stopTick === null || this.tick < v.stopTick + LUX_ATTACK_VISUAL_TAIL_TICKS
-      );
-    if (this.grompAttackVisuals.length)
-      this.grompAttackVisuals = this.grompAttackVisuals.filter(
-        (v) => v.stopTick === null || this.tick < v.stopTick + GROMP_ATTACK_VISUAL_TAIL_TICKS
-      );
-    pruneBaronAttackVisuals(this);
-    if (this.luxBeams.length)
-      this.luxBeams = this.luxBeams.filter(
-        (beam) => this.tick < beam.startTick + LUX_R.presentationSeconds * TICK_RATE
-      );
-    for (let i = 0; i < this.units.length; i++) {
-      const unit = this.units[i];
+    if (tick >= this.nextWaveTick) {
+      this.spawnWave();
+      this.nextWaveTick += Math.round(waveInterval * TICK_RATE);
+    }
+    this.releaseWaveUnits();
+    this.advanceJungleCamps();
+    advanceRiverScuttlers(this);
+    this.advanceRiftBaron();
+    advanceRiftObjectives(this);
+    grantRiverSpeed(this);
+    this.advanceTeamPlans();
+    this.advanceCinderBurns();
+    advanceScorchclawBurns(this);
+    advanceRoleQuests(this);
+    advanceRunes(this);
+    advanceItemRuntime(this);
+    advanceMilestone6Champions(this);
+    if (!this.unitLookup || this.unitLookup.hasOriginal) {
+      const states = this.activeChampionStates();
+      for (let i = 0; i < states.length; i++) {
+        const state = states[i];
+        if (state.original) advanceOriginalChampion(this, this.unit(state.id)!, state);
+      }
+    }
+    this.buildSpatialGrid();
+    if (this.updateUnitsPhase()) return;
+    this.updatePostUnits(unseen);
+  }
+  private updateExpireState(tick: number): void {
+    if (this.teamPlans) {
+      const blueA = this.teamPlans.blue.assignments;
+      if (blueA.length) {
+        let w = 0;
+        for (let i = 0; i < blueA.length; i++)
+          if (blueA[i].expiresTick > tick) blueA[w++] = blueA[i];
+        blueA.length = w;
+      }
+      const redA = this.teamPlans.red.assignments;
+      if (redA.length) {
+        let w = 0;
+        for (let i = 0; i < redA.length; i++)
+          if (redA[i].expiresTick > tick) redA[w++] = redA[i];
+        redA.length = w;
+      }
+    }
+    if (this.luxIlluminationVisuals.length) {
+      const arr = this.luxIlluminationVisuals;
+      let w = 0;
+      for (let i = 0; i < arr.length; i++)
+        if (tick < arr[i].startTick + LUX_ILLUMINATION_HISTORY_TICKS) arr[w++] = arr[i];
+      arr.length = w;
+    }
+    if (this.luxImpactVisuals.length) {
+      const arr = this.luxImpactVisuals;
+      let w = 0;
+      for (let i = 0; i < arr.length; i++)
+        if (tick < arr[i].startTick + LUX_IMPACT_HISTORY_TICKS) arr[w++] = arr[i];
+      arr.length = w;
+    }
+    if (this.luxAttackVisuals.length) {
+      const arr = this.luxAttackVisuals;
+      let w = 0;
+      for (let i = 0; i < arr.length; i++) {
+        const v = arr[i];
+        if (v.stopTick === null || tick < v.stopTick + LUX_ATTACK_VISUAL_TAIL_TICKS) arr[w++] = v;
+      }
+      arr.length = w;
+    }
+    if (this.grompAttackVisuals.length) {
+      const arr = this.grompAttackVisuals;
+      let w = 0;
+      for (let i = 0; i < arr.length; i++) {
+        const v = arr[i];
+        if (v.stopTick === null || tick < v.stopTick + GROMP_ATTACK_VISUAL_TAIL_TICKS)
+          arr[w++] = v;
+      }
+      arr.length = w;
+    }
+    if (this.baronAttackVisuals.length) pruneBaronAttackVisuals(this);
+    if (this.luxBeams.length) {
+      const arr = this.luxBeams;
+      const dur = LUX_R.presentationSeconds * TICK_RATE;
+      let w = 0;
+      for (let i = 0; i < arr.length; i++) if (tick < arr[i].startTick + dur) arr[w++] = arr[i];
+      arr.length = w;
+    }
+    const units = this.units;
+    for (let i = 0; i < units.length; i++) {
+      const unit = units[i];
       if (unit.slows.length) {
         let w = 0;
         for (let j = 0; j < unit.slows.length; j++)
-          if (unit.slows[j].endTick > this.tick) unit.slows[w++] = unit.slows[j];
+          if (unit.slows[j].endTick > tick) unit.slows[w++] = unit.slows[j];
         unit.slows.length = w;
       }
       if (unit.shields.length) {
         let w = 0;
         for (let j = 0; j < unit.shields.length; j++)
-          if (unit.shields[j].endTick > this.tick) unit.shields[w++] = unit.shields[j];
+          if (unit.shields[j].endTick > tick) unit.shields[w++] = unit.shields[j];
         unit.shields.length = w;
       }
       if (unit.illumination.length) {
         let w = 0;
         for (let j = 0; j < unit.illumination.length; j++)
-          if (unit.illumination[j].endTick > this.tick)
-            unit.illumination[w++] = unit.illumination[j];
+          if (unit.illumination[j].endTick > tick) unit.illumination[w++] = unit.illumination[j];
         unit.illumination.length = w;
       }
       if (
         unit.sunlight &&
-        (unit.sunlight.endTick <= this.tick || !this.championState(unit.sunlight.sourceId))
+        (unit.sunlight.endTick <= tick || !this.championState(unit.sunlight.sourceId))
       )
         unit.sunlight = null;
       if (unit.garenEShreds.length) {
         let w = 0;
         for (let j = 0; j < unit.garenEShreds.length; j++)
-          if (unit.garenEShreds[j].endTick > this.tick)
-            unit.garenEShreds[w++] = unit.garenEShreds[j];
+          if (unit.garenEShreds[j].endTick > tick) unit.garenEShreds[w++] = unit.garenEShreds[j];
         unit.garenEShreds.length = w;
       }
     }
-    for (const state of this.activeChampionStates()) {
-      if (state.alphaStrike) settleAlphaStrike(this, state, this.unit(state.id)!);
-      if (state.meditate) settleMeditate(this, state, this.unit(state.id)!);
-      if (state.doubleStrike) expireDoubleStrike(state.doubleStrike, this.tick);
-      if (state.wujuStyle && this.tick >= state.wujuStyle.endTick) {
-        stopWujuStyleAudio(state, this.unit(state.id)!, this, 'expired');
-        state.wujuStyle = null;
-      }
-      if (state.wujuStyleAudio.length)
-        state.wujuStyleAudio = state.wujuStyleAudio.filter(
-          (r) => this.tick < wujuStyleAudioExpiry(r)
-        );
-      if (state.highlander && this.tick >= state.highlander.endTick) {
-        stopHighlanderAudio(state, this.unit(state.id)!, this, 'expired');
-        state.highlander = null;
-      }
-      if (state.highlanderAudio.length)
-        state.highlanderAudio = state.highlanderAudio.filter(
-          (r) => this.tick < highlanderAudioExpiry(r)
-        );
-      if (state.meditateAudio.length)
-        state.meditateAudio = state.meditateAudio.filter(
-          (record) => this.tick < meditateAudioExpiry(record)
-        );
-      if (state.meditateBuffVisuals.length)
-        state.meditateBuffVisuals = state.meditateBuffVisuals.filter(
-          (record) => this.tick < meditateBuffExpiry(record)
-        );
-      if (state.meditateCastVisuals.length)
-        state.meditateCastVisuals = state.meditateCastVisuals.filter(
-          (r) => this.tick < r.startTick + MEDITATE_CAST_HISTORY_TICKS
-        );
-      if (state.swordGlowVisuals.length)
-        state.swordGlowVisuals = state.swordGlowVisuals.filter(
-          (r) => this.tick < swordGlowExpiry(state, r)
-        );
-      if (state.meditateDamageVisuals.length)
-        state.meditateDamageVisuals = state.meditateDamageVisuals.filter(
-          (r) => this.tick < r.tick + MEDITATE_DAMAGE_HISTORY_TICKS
-        );
-      if (state.highlanderKillVisuals.length)
-        state.highlanderKillVisuals = state.highlanderKillVisuals.filter(
-          (r) => this.tick < r.tick + HIGHLANDER_KILL_HISTORY_TICKS
-        );
-      if (state.highlanderCastVisuals.length)
-        state.highlanderCastVisuals = state.highlanderCastVisuals.filter(
-          (r) => this.tick < r.startTick + HIGHLANDER_CAST_HISTORY_TICKS
-        );
-      if (state.alphaEndVisuals.length)
-        state.alphaEndVisuals = state.alphaEndVisuals.filter(
-          (r) => this.tick < r.startTick + ALPHA_END_HISTORY_TICKS
-        );
-      if (state.alphaCastVisuals.length)
-        state.alphaCastVisuals = state.alphaCastVisuals.filter(
-          (r) => this.tick < r.startTick + ALPHA_CAST_HISTORY_TICKS
-        );
-      if (state.alphaContactVisuals.length)
-        state.alphaContactVisuals = state.alphaContactVisuals.filter(
-          (r) => this.tick < r.tick + ALPHA_CONTACT_HISTORY_TICKS
-        );
-      if (state.alphaAudio.length)
-        state.alphaAudio = state.alphaAudio.filter((r) => this.tick < alphaAudioExpiry(r));
-      if (state.leonaQ && this.tick >= state.leonaQ.endTick) {
-        finishDaybreakVisual(state, this.tick, 'expired');
-        state.leonaQ = null;
-      }
-      if (state.masterYiAAAudio.length)
-        state.masterYiAAAudio = state.masterYiAAAudio.filter(
-          (r) => this.tick < masterYiAttackExpiry(r)
-        );
-      if (state.garenAAVisuals.length)
-        state.garenAAVisuals = state.garenAAVisuals.filter((r) => this.tick < garenAttackExpiry(r));
-      for (const r of state.garenQVisuals)
-        for (const a of r.attacks)
-          if (a.stopTick === null && this.tick >= a.endTick) {
-            a.stopTick = a.endTick;
-            a.endReason = 'complete';
+    const states = this.activeChampionStates();
+    for (let si = 0; si < states.length; si++) {
+      const state = states[si];
+      const u = this.unit(state.id);
+      const champ = u?.champion;
+      if (champ === 'masteryi') {
+        if (state.alphaStrike) settleAlphaStrike(this, state, u!);
+        if (state.meditate) settleMeditate(this, state, u!);
+        if (state.doubleStrike) expireDoubleStrike(state.doubleStrike, tick);
+        if (state.wujuStyle && tick >= state.wujuStyle.endTick) {
+          stopWujuStyleAudio(state, u!, this, 'expired');
+          state.wujuStyle = null;
+        }
+        if (state.wujuStyleAudio.length) {
+          let w = 0;
+          for (let j = 0; j < state.wujuStyleAudio.length; j++)
+            if (tick < wujuStyleAudioExpiry(state.wujuStyleAudio[j]))
+              state.wujuStyleAudio[w++] = state.wujuStyleAudio[j];
+          state.wujuStyleAudio.length = w;
+        }
+        if (state.highlander && tick >= state.highlander.endTick) {
+          stopHighlanderAudio(state, u!, this, 'expired');
+          state.highlander = null;
+        }
+        if (state.highlanderAudio.length) {
+          let w = 0;
+          for (let j = 0; j < state.highlanderAudio.length; j++)
+            if (tick < highlanderAudioExpiry(state.highlanderAudio[j]))
+              state.highlanderAudio[w++] = state.highlanderAudio[j];
+          state.highlanderAudio.length = w;
+        }
+        if (state.meditateAudio.length) {
+          let w = 0;
+          for (let j = 0; j < state.meditateAudio.length; j++)
+            if (tick < meditateAudioExpiry(state.meditateAudio[j]))
+              state.meditateAudio[w++] = state.meditateAudio[j];
+          state.meditateAudio.length = w;
+        }
+        if (state.meditateBuffVisuals.length) {
+          let w = 0;
+          for (let j = 0; j < state.meditateBuffVisuals.length; j++)
+            if (tick < meditateBuffExpiry(state.meditateBuffVisuals[j]))
+              state.meditateBuffVisuals[w++] = state.meditateBuffVisuals[j];
+          state.meditateBuffVisuals.length = w;
+        }
+        if (state.meditateCastVisuals.length) {
+          let w = 0;
+          for (let j = 0; j < state.meditateCastVisuals.length; j++)
+            if (tick < state.meditateCastVisuals[j].startTick + MEDITATE_CAST_HISTORY_TICKS)
+              state.meditateCastVisuals[w++] = state.meditateCastVisuals[j];
+          state.meditateCastVisuals.length = w;
+        }
+        if (state.swordGlowVisuals.length) {
+          let w = 0;
+          for (let j = 0; j < state.swordGlowVisuals.length; j++)
+            if (tick < swordGlowExpiry(state, state.swordGlowVisuals[j]))
+              state.swordGlowVisuals[w++] = state.swordGlowVisuals[j];
+          state.swordGlowVisuals.length = w;
+        }
+        if (state.meditateDamageVisuals.length) {
+          let w = 0;
+          for (let j = 0; j < state.meditateDamageVisuals.length; j++)
+            if (tick < state.meditateDamageVisuals[j].tick + MEDITATE_DAMAGE_HISTORY_TICKS)
+              state.meditateDamageVisuals[w++] = state.meditateDamageVisuals[j];
+          state.meditateDamageVisuals.length = w;
+        }
+        if (state.highlanderKillVisuals.length) {
+          let w = 0;
+          for (let j = 0; j < state.highlanderKillVisuals.length; j++)
+            if (tick < state.highlanderKillVisuals[j].tick + HIGHLANDER_KILL_HISTORY_TICKS)
+              state.highlanderKillVisuals[w++] = state.highlanderKillVisuals[j];
+          state.highlanderKillVisuals.length = w;
+        }
+        if (state.highlanderCastVisuals.length) {
+          let w = 0;
+          for (let j = 0; j < state.highlanderCastVisuals.length; j++)
+            if (tick < state.highlanderCastVisuals[j].startTick + HIGHLANDER_CAST_HISTORY_TICKS)
+              state.highlanderCastVisuals[w++] = state.highlanderCastVisuals[j];
+          state.highlanderCastVisuals.length = w;
+        }
+        if (state.alphaEndVisuals.length) {
+          let w = 0;
+          for (let j = 0; j < state.alphaEndVisuals.length; j++)
+            if (tick < state.alphaEndVisuals[j].startTick + ALPHA_END_HISTORY_TICKS)
+              state.alphaEndVisuals[w++] = state.alphaEndVisuals[j];
+          state.alphaEndVisuals.length = w;
+        }
+        if (state.alphaCastVisuals.length) {
+          let w = 0;
+          for (let j = 0; j < state.alphaCastVisuals.length; j++)
+            if (tick < state.alphaCastVisuals[j].startTick + ALPHA_CAST_HISTORY_TICKS)
+              state.alphaCastVisuals[w++] = state.alphaCastVisuals[j];
+          state.alphaCastVisuals.length = w;
+        }
+        if (state.alphaContactVisuals.length) {
+          let w = 0;
+          for (let j = 0; j < state.alphaContactVisuals.length; j++)
+            if (tick < state.alphaContactVisuals[j].tick + ALPHA_CONTACT_HISTORY_TICKS)
+              state.alphaContactVisuals[w++] = state.alphaContactVisuals[j];
+          state.alphaContactVisuals.length = w;
+        }
+        if (state.alphaAudio.length) {
+          let w = 0;
+          for (let j = 0; j < state.alphaAudio.length; j++)
+            if (tick < alphaAudioExpiry(state.alphaAudio[j]))
+              state.alphaAudio[w++] = state.alphaAudio[j];
+          state.alphaAudio.length = w;
+        }
+        if (state.masterYiAAAudio.length) {
+          let w = 0;
+          for (let j = 0; j < state.masterYiAAAudio.length; j++)
+            if (tick < masterYiAttackExpiry(state.masterYiAAAudio[j]))
+              state.masterYiAAAudio[w++] = state.masterYiAAAudio[j];
+          state.masterYiAAAudio.length = w;
+        }
+      } else if (champ === 'leona') {
+        if (state.leonaQ && tick >= state.leonaQ.endTick) {
+          finishDaybreakVisual(state, tick, 'expired');
+          state.leonaQ = null;
+        }
+      } else if (champ === 'garen') {
+        if (state.garenAAVisuals.length) {
+          let w = 0;
+          for (let j = 0; j < state.garenAAVisuals.length; j++)
+            if (tick < garenAttackExpiry(state.garenAAVisuals[j]))
+              state.garenAAVisuals[w++] = state.garenAAVisuals[j];
+          state.garenAAVisuals.length = w;
+        }
+        if (state.garenQVisuals.length) {
+          let w = 0;
+          for (let j = 0; j < state.garenQVisuals.length; j++) {
+            const r = state.garenQVisuals[j];
+            for (let k = 0; k < r.attacks.length; k++) {
+              const a = r.attacks[k];
+              if (a.stopTick === null && tick >= a.endTick) {
+                a.stopTick = a.endTick;
+                a.endReason = 'complete';
+              }
+            }
+            if (r.stopTick === null || tick < r.stopTick + GAREN_Q_AUDIO_TAIL_TICKS)
+              state.garenQVisuals[w++] = r;
           }
-      if (state.garenQVisuals.length)
-        state.garenQVisuals = state.garenQVisuals.filter(
-          (r) => r.stopTick === null || this.tick < r.stopTick + GAREN_Q_AUDIO_TAIL_TICKS
-        );
-      if (
-        state.garenEVisual &&
-        state.garenEVisual.stopTick !== null &&
-        this.tick >= state.garenEVisual.stopTick + GAREN_E_PRESENTATION_TAIL_TICKS
-      )
-        state.garenEVisual = null;
-      const justice = state.garenRVisual;
-      if (justice) {
-        const ended = justice.releaseTick ?? justice.stopTick;
-        if (ended !== null && this.tick >= ended + GAREN_R_PRESENTATION_TAIL_TICKS)
-          state.garenRVisual = null;
+          state.garenQVisuals.length = w;
+        }
+        if (
+          state.garenEVisual &&
+          state.garenEVisual.stopTick !== null &&
+          tick >= state.garenEVisual.stopTick + GAREN_E_PRESENTATION_TAIL_TICKS
+        )
+          state.garenEVisual = null;
+        const justice = state.garenRVisual;
+        if (justice) {
+          const ended = justice.releaseTick ?? justice.stopTick;
+          if (ended !== null && tick >= ended + GAREN_R_PRESENTATION_TAIL_TICKS)
+            state.garenRVisual = null;
+        }
+        const courage = state.garenWVisual;
+        if (courage?.stopTick != null && tick >= courage.stopTick + GAREN_W_AUDIO_TAIL_TICKS)
+          state.garenWVisual = null;
+        if (state.garenWDeflects.length) {
+          let w = 0;
+          for (let j = 0; j < state.garenWDeflects.length; j++)
+            if (tick < state.garenWDeflects[j].tick + GAREN_W_DEFLECT_TAIL_TICKS)
+              state.garenWDeflects[w++] = state.garenWDeflects[j];
+          state.garenWDeflects.length = w;
+        }
       }
-      const courage = state.garenWVisual;
-      if (courage?.stopTick != null && this.tick >= courage.stopTick + GAREN_W_AUDIO_TAIL_TICKS)
-        state.garenWVisual = null;
-      if (state.garenWDeflects.length)
-        state.garenWDeflects = state.garenWDeflects.filter(
-          (reaction) => this.tick < reaction.tick + GAREN_W_DEFLECT_TAIL_TICKS
-        );
-      if (state.skillPoints === 0 || !this.unit(state.id)?.ai) continue;
+      if (state.skillPoints === 0 || !u?.ai) continue;
       while (state.skillPoints > 0) {
-        const allocated = Object.values(state.spellRanks).reduce((sum, rank) => sum + rank, 0);
-        const champ = this.unit(state.id)?.champion;
+        const allocated =
+          state.spellRanks.q + state.spellRanks.w + state.spellRanks.e + state.spellRanks.r;
         const recommendation = isOriginalChampion(champ)
           ? { early: ORIGINAL_SLOTS.slice(0, 3), priority: ['r', 'q', 'w', 'e'] as const }
           : isMilestone6Champion(champ)
@@ -2036,60 +2363,97 @@ export class World {
                       ? LEONA_BOT_POLICY
                       : ASHE_SKILL_RECOMMENDATION;
         const early = recommendation.early[allocated];
-        const choices = early ? [early, ...recommendation.priority] : recommendation.priority;
-        const ability = choices.find((key) => this.spellLearningError(key, state.id) === null);
+        let ability: 'q' | 'w' | 'e' | 'r' | undefined;
+        if (early && this.spellLearningError(early, state.id) === null) {
+          ability = early;
+        } else {
+          const prio = recommendation.priority;
+          for (let pi = 0; pi < prio.length; pi++) {
+            const key = prio[pi];
+            if (this.spellLearningError(key, state.id) === null) {
+              ability = key;
+              break;
+            }
+          }
+        }
         if (!ability) break;
         this.learnSpell(ability, state.id);
       }
     }
     // Serial recharge continues through death. Resolve before commands so a
     // newly restored charge can be used on its deadline tick.
-    for (const state of this.activeChampionStates()) {
-      advanceBlueBuff(state, this.unit(state.id)!, this.tick);
-      if (state.redBuff && this.tick >= state.redBuff.endTick) state.redBuff = null;
-      rechargeChampion(state, this.tick);
-      expireGarenQ(state, this.tick);
-      if (state.leonaW) this.advanceLeonaEclipse(state);
-      if (state.leonaR) this.advanceLeonaSolarFlare(state);
-      if (state.garenW && this.tick >= state.garenW.defenseUntil)
-        this.finishGarenW(state, 'expired');
-      if (
-        state.garenRReveal &&
-        (this.tick >= state.garenRReveal.endTick || !this.unit(state.garenRReveal.targetId))
-      ) {
-        if (state.pendingCast?.targetId === state.garenRReveal.targetId) {
-          this.cancelGarenRVisual(state);
-          state.pendingCast = null;
-          state.castAnimation = null;
+    for (let si = 0; si < states.length; si++) {
+      const state = states[si];
+      const u = this.unit(state.id)!;
+      advanceBlueBuff(state, u, tick);
+      if (state.redBuff && tick >= state.redBuff.endTick) state.redBuff = null;
+      rechargeChampion(state, tick);
+      if (u.champion === 'garen') {
+        expireGarenQ(state, tick);
+        if (state.garenW && tick >= state.garenW.defenseUntil)
+          this.finishGarenW(state, 'expired');
+        if (
+          state.garenRReveal &&
+          (tick >= state.garenRReveal.endTick || !this.unit(state.garenRReveal.targetId))
+        ) {
+          if (state.pendingCast?.targetId === state.garenRReveal.targetId) {
+            this.cancelGarenRVisual(state);
+            state.pendingCast = null;
+            state.castAnimation = null;
+          }
+          state.garenRReveal = null;
         }
-        state.garenRReveal = null;
+      } else if (u.champion === 'leona') {
+        if (state.leonaW) this.advanceLeonaEclipse(state);
+        if (state.leonaR) this.advanceLeonaSolarFlare(state);
       }
     }
-    if (this.visionAreas.length)
-      this.visionAreas = this.visionAreas.filter((area) => area.endTick > this.tick);
-    if (this.bindingStops.length)
-      this.bindingStops = this.bindingStops.filter(
-        (flight) => this.tick < flight.stopTick + LUX_BINDING_STOP_HISTORY_TICKS
-      );
-    if (this.scoutVisuals.length)
-      this.scoutVisuals = this.scoutVisuals.filter((effect) => effect.endTick > this.tick);
-    for (let i = 0; i < this.units.length; i++) {
-      const unit = this.units[i];
+    if (this.visionAreas.length) {
+      const arr = this.visionAreas;
+      let w = 0;
+      for (let i = 0; i < arr.length; i++) if (arr[i].endTick > tick) arr[w++] = arr[i];
+      arr.length = w;
+    }
+    if (this.bindingStops.length) {
+      const arr = this.bindingStops;
+      let w = 0;
+      for (let i = 0; i < arr.length; i++)
+        if (tick < arr[i].stopTick + LUX_BINDING_STOP_HISTORY_TICKS) arr[w++] = arr[i];
+      arr.length = w;
+    }
+    if (this.scoutVisuals.length) {
+      const arr = this.scoutVisuals;
+      let w = 0;
+      for (let i = 0; i < arr.length; i++) if (arr[i].endTick > tick) arr[w++] = arr[i];
+      arr.length = w;
+    }
+    for (let i = 0; i < units.length; i++) {
+      const unit = units[i];
       unit.previous.x = unit.x;
       unit.previous.y = unit.y;
     }
-    for (const zone of this.singularities)
-      if (zone.arrivalTick !== null && zone.detonatedTick === null && zone.endTick! > this.tick)
-        this.slowSingularity(zone);
+    if (this.singularities.length) {
+      for (let i = 0; i < this.singularities.length; i++) {
+        const zone = this.singularities[i];
+        if (zone.arrivalTick !== null && zone.detonatedTick === null && zone.endTick! > tick)
+          this.slowSingularity(zone);
+      }
+    }
     advanceWards(this);
     // Expiry precedes input acceptance; a finished Charm never leaves a move order behind.
-    for (const u of this.units)
-      if (u.charm && this.tick >= u.charm.endTick) {
-        endEVisualBuffForTarget(this, u, 'expired');
-        u.charm = null;
-        this.setOrder(u, { type: 'idle' });
+    if (!this.unitLookup || this.unitLookup.hasAhri) {
+      for (let i = 0; i < units.length; i++) {
+        const u = units[i];
+        if (u.charm && tick >= u.charm.endTick) {
+          endEVisualBuffForTarget(this, u, 'expired');
+          u.charm = null;
+          this.setOrder(u, { type: 'idle' });
+        }
       }
-    expireSpiritRushes(this);
+      expireSpiritRushes(this);
+    }
+  }
+  private updateCommands(): void {
     const commands = this.commands.splice(0);
     for (const command of commands) {
       const u = this.unit(command.unit);
@@ -2174,75 +2538,76 @@ export class World {
         }
       }
     }
-    let waveInterval = this.battlefield.waves.intervalSeconds;
-    for (const change of this.battlefield.waves.intervalChanges ?? []) {
-      if (this.tick === Math.round(change.startSeconds * TICK_RATE)) {
-        // Preserve elapsed time toward the pending wave when its interval changes.
-        this.nextWaveTick = Math.max(
-          this.tick,
-          this.nextWaveTick + Math.round((change.intervalSeconds - waveInterval) * TICK_RATE)
-        );
-      }
-      if (this.time >= change.startSeconds) waveInterval = change.intervalSeconds;
-    }
-    if (this.tick >= this.nextWaveTick) {
-      this.spawnWave();
-      this.nextWaveTick += Math.round(waveInterval * TICK_RATE);
-    }
-    this.releaseWaveUnits();
-    this.advanceJungleCamps();
-    advanceRiverScuttlers(this);
-    this.advanceRiftBaron();
-    advanceRiftObjectives(this);
-    grantRiverSpeed(this);
-    this.advanceTeamPlans();
-    this.advanceCinderBurns();
-    advanceScorchclawBurns(this);
-    advanceRoleQuests(this);
-    advanceRunes(this);
-    advanceItemRuntime(this);
-    advanceMilestone6Champions(this);
-    if (!this.unitLookup || this.unitLookup.hasOriginal)
-      for (const state of this.activeChampionStates())
-        if (state.original) advanceOriginalChampion(this, this.unit(state.id)!, state);
-    this.buildSpatialGrid();
+  }
+  private updateUnitsPhase(): boolean {
+    const tick = this.tick;
+    const hasAhri = !this.unitLookup || this.unitLookup.hasAhri;
     for (let ui = 0; ui < this.units.length; ui++) {
       const u = this.units[ui];
       if (u.hp <= 0) {
-        if (u.respawnTick !== null && this.tick >= u.respawnTick) this.respawn(u);
+        if (u.respawnTick !== null && tick >= u.respawnTick) this.respawn(u);
         continue;
       }
       if (u.kind === 'ward') continue;
-      if (u.champion === 'masteryi') this.advanceDoubleStrike(u);
-      if (this.winner) {
-        this.advanceAttackVisuals();
-        this.advanceAnimationClocks();
-        this.advanceImpactVisuals();
-        return;
+      if (u.kind !== 'champion') {
+        if (u.structure?.regenPerSecond)
+          u.hp = Math.min(u.maxHp, u.hp + u.structure.regenPerSecond * DT);
+        if (u.kind === 'monster' && this.advanceMonster(u)) continue;
+        const thinkNow = u.ai && tick >= u.nextThink;
+        if (thinkNow) u.nextThink = tick + this.botThinkTicks();
+        if (u.stunUntil > tick) {
+          u.attackCycle = null;
+          if (u.releaseTick !== null) {
+            u.releaseTick = null;
+            u.nextAttackTick = tick;
+          }
+          continue;
+        }
+        if (u.charm) {
+          if (u.releaseTick !== null) this.advanceUnit(u, true);
+          if (this.winner) return true;
+          if (u.releaseTick === null) this.advanceCharm(u);
+          continue;
+        }
+        if (thinkNow) this.think(u);
+        this.advanceUnit(u);
+        if (this.winner) {
+          this.advanceAttackVisuals();
+          this.advanceAnimationClocks();
+          this.advanceImpactVisuals();
+          return true;
+        }
+        continue;
       }
-      if (u.champion === 'masteryi' && advanceAlphaStrike(this, u)) continue;
-      if (u.champion === 'masteryi') this.planMasterYiMeditateSafety(u);
-      if (u.champion === 'masteryi' && advanceMeditate(this, u)) continue;
-      if (u.structure?.regenPerSecond)
-        u.hp = Math.min(u.maxHp, u.hp + u.structure.regenPerSecond * DT);
-      if (u.kind === 'monster' && this.advanceMonster(u)) continue;
-      const thinkNow = u.ai && this.tick >= u.nextThink;
+      if (u.champion === 'masteryi') {
+        this.advanceDoubleStrike(u);
+        if (this.winner) {
+          this.advanceAttackVisuals();
+          this.advanceAnimationClocks();
+          this.advanceImpactVisuals();
+          return true;
+        }
+        if (advanceAlphaStrike(this, u)) continue;
+        this.planMasterYiMeditateSafety(u);
+        if (advanceMeditate(this, u)) continue;
+      }
+      const thinkNow = u.ai && tick >= u.nextThink;
       if (thinkNow) {
         this.planDefensiveHeal(u);
         if (!u.charm) {
-          this.planGarenW(u);
-          this.planLeonaW(u);
+          if (u.champion === 'garen') this.planGarenW(u);
+          else if (u.champion === 'leona') this.planLeonaW(u);
         }
-        u.nextThink = this.tick + this.botThinkTicks();
+        u.nextThink = tick + this.botThinkTicks();
       }
-      const state = u.kind === 'champion' ? this.championStateOf(u) : undefined;
+      const state = this.championStateOf(u);
       if (state?.original?.casts.some((cast) => cast.phase === 'windup')) continue;
-      if (activeSpiritDash(this, u.id)) {
+      if (hasAhri && activeSpiritDash(this, u.id)) {
         advanceSpiritDash(this, u);
         continue;
       }
       if (state?.leonaEWindup) {
-        if (this.tick >= state.leonaEWindup.releaseTick) this.releaseZenith(u, state.leonaEWindup);
+        if (tick >= state.leonaEWindup.releaseTick) this.releaseZenith(u, state.leonaEWindup);
         continue;
       }
       if (state?.leonaDash) {
@@ -2252,14 +2617,14 @@ export class World {
           this.advanceAttackVisuals();
           this.advanceAnimationClocks();
           this.advanceImpactVisuals();
-          return;
+          return true;
         }
         continue;
       }
       if (state?.leonaR && !state.leonaR.released) continue;
       if (state?.pendingCast) {
         const cast = state.pendingCast;
-        if (this.tick < cast.releaseTick) continue;
+        if (tick < cast.releaseTick) continue;
         state.pendingCast = null;
         if (u.champion === 'garen' && cast.ability === 'r') {
           const target = this.unit(cast.targetId!);
@@ -2270,11 +2635,11 @@ export class World {
             this.alive(target)
           ) {
             if (state.garenRVisual) {
-              state.garenRVisual.releaseTick = this.tick;
+              state.garenRVisual.releaseTick = tick;
               state.garenRVisual.point = { x: target.x, y: target.y };
             }
             this.damage(u, target, garenRDamage(cast.rank, target.hp, target.maxHp), 'true');
-            if (state.garenRVisual) state.garenRVisual.killed = target.deadAt === this.tick;
+            if (state.garenRVisual) state.garenRVisual.killed = target.deadAt === tick;
           } else this.cancelGarenRVisual(state);
         } else if (u.champion === 'lux' && cast.ability === 'r')
           this.releaseFinalSpark(u, cast.origin!, cast.point, cast.damage);
@@ -2290,7 +2655,7 @@ export class World {
         else if (cast.ability === 'e') this.releaseHawkshot(u, cast.point);
         else this.releaseArrowSpell(u, cast.ability, cast.point, cast.damage, cast.rank);
       }
-      if (u.stunUntil > this.tick) {
+      if (u.stunUntil > tick) {
         // An already committed Decisive Strike completes while disabled. This
         // does not permit starting another attack or moving during the stun.
         if (
@@ -2304,24 +2669,23 @@ export class World {
             this.advanceAttackVisuals();
             this.advanceAnimationClocks();
             this.advanceImpactVisuals();
-            return;
+            return true;
           }
           continue;
         }
-        const state = this.championState(u.id);
         if (state) state.castAnimation = null;
         this.finishAttackPresentation(u, 'action');
         u.attackCycle = null;
         if (u.releaseTick !== null) {
           u.releaseTick = null;
-          u.nextAttackTick = this.tick;
+          u.nextAttackTick = tick;
         }
         continue;
       }
       if (u.charm) {
         // Existing uncancellable empowered attacks finish; Charm cannot start another.
         if (u.releaseTick !== null) this.advanceUnit(u, true);
-        if (this.winner) return;
+        if (this.winner) return true;
         if (u.releaseTick === null) this.advanceCharm(u);
         continue;
       }
@@ -2331,17 +2695,24 @@ export class World {
         this.advanceAttackVisuals();
         this.advanceAnimationClocks();
         this.advanceImpactVisuals();
-        return;
+        return true;
       }
     }
-    this.creditHawkshotReveals(unseen);
-    this.advanceGarenSpins();
+    return false;
+  }
+  private updatePostUnits(unseen: Map<Team, Set<number>> | null): void {
+    const tick = this.tick;
+    const pool = this.unitLookup;
+    if (unseen) this.creditHawkshotReveals(unseen);
+    if (!pool || pool.hasGaren) this.advanceGarenSpins();
     this.advanceProjectiles(unseen);
-    advanceAhriOrbs(this);
-    advanceFoxFires(this);
-    advanceSpiritBolts(this);
-    this.advanceSingularities();
-    advanceEssences(this);
+    if (!pool || pool.hasAhri) {
+      advanceAhriOrbs(this);
+      advanceFoxFires(this);
+      advanceSpiritBolts(this);
+    }
+    if (this.singularities.length) this.advanceSingularities();
+    if (this.ahriEssences.length) advanceEssences(this);
     advanceOracles(this);
     advanceOracleVisuals(this);
     if (this.winner) {
@@ -2349,7 +2720,9 @@ export class World {
       this.advanceImpactVisuals();
       return;
     }
-    const champList = this.unitLookup ? this.unitLookup.champions : this.units;
+    const champList = pool ? pool.champions : this.units;
+    const ambientGoldActive = tick > AMBIENT_GOLD.startSeconds * TICK_RATE;
+    const ambientGoldDelta = (AMBIENT_GOLD.amount / AMBIENT_GOLD.intervalSeconds) * DT;
     for (let i = 0; i < champList.length; i++) {
       const unit = champList[i];
       if (unit.kind !== 'champion') continue;
@@ -2379,13 +2752,14 @@ export class World {
           };
       }
     }
-    const structList = this.unitLookup ? this.unitLookup.structures : this.units;
+    const structList = pool ? pool.structures : this.units;
     for (let i = 0; i < structList.length; i++) {
       const unit = structList[i];
       if (!unit.structureKnowledge) continue;
-      const alive = this.alive(unit);
+      const alive = unit.hp > 0;
       const expectedDeath = alive ? null : unit.deadAt;
-      for (const team of ['blue', 'red'] as const) {
+      for (let ti = 0; ti < 2; ti++) {
+        const team = ti === 0 ? 'blue' : 'red';
         const needsKnowledge = unit.structureKnowledge[team] !== expectedDeath;
         const needsIdle =
           !!unit.structureIdle &&
@@ -2398,32 +2772,37 @@ export class World {
           unit.structureIdle.observedStartTicks[team] = unit.structureIdle.startTick;
       }
     }
-    for (const state of this.activeChampionStates()) {
-      if (state.recallEnd === null || this.tick < state.recallEnd) continue;
+    const states = this.activeChampionStates();
+    for (let i = 0; i < states.length; i++) {
+      const state = states[i];
+      if (state.recallEnd === null || tick < state.recallEnd) continue;
       const h = this.unit(state.id)!;
       if (h.kind !== 'champion') continue;
       const home = this.battlefield.spawns[h.team];
       h.x = home.x;
       h.y = home.y;
-      h.previous = { ...home };
+      h.previous = { x: home.x, y: home.y };
       h.hp = h.maxHp;
       h.mana = h.maxMana;
       this.clearRecall(state, 'complete');
       this.emit('heal', h, { value: h.maxHp, unit: h.id, team: h.team });
     }
-    for (const state of this.activeChampionStates())
-      advanceRedBuff(state, this.unit(state.id)!, this.tick);
+    for (let i = 0; i < states.length; i++) {
+      const state = states[i];
+      const h = this.unit(state.id)!;
+      advanceRedBuff(state, h, tick);
+    }
     for (let i = 0; i < champList.length; i++) {
       const h = champList[i];
-      if (h.kind !== 'champion' || !this.alive(h)) continue;
-      const owner = this.championState(h.id)!;
+      if (h.kind !== 'champion' || h.hp <= 0) continue;
+      const owner = this.championStateOf(h)!;
       const enlighten = owner.enlighten;
-      if (enlighten && this.tick > enlighten.startTick) {
+      if (enlighten && tick > enlighten.startTick) {
         h.mana = Math.min(
           h.maxMana,
           h.mana + enlighten.totalMana / (LOST_CHAPTER.durationSeconds * TICK_RATE)
         );
-        if (this.tick >= enlighten.endTick) owner.enlighten = null;
+        if (tick >= enlighten.endTick) owner.enlighten = null;
       }
       const fountain = distance(h, this.battlefield.spawns[h.team]) < 220;
       const growth = growthAtLevel(owner.level);
@@ -2441,55 +2820,49 @@ export class World {
           (fountain ? h.maxMana * 0.12 : profile.manaRegen + profile.manaRegenGrowth * growth) * DT
       );
     }
-    if (!this.unitLookup || this.unitLookup.hasGaren)
+    if (!pool || pool.hasGaren) {
       for (let i = 0; i < champList.length; i++) {
         const unit = champList[i];
         if (unit.champion === 'garen')
-          advancePerseveranceVisual(this.championState(unit.id)!, unit, this.tick);
+          advancePerseveranceVisual(this.championStateOf(unit)!, unit, tick);
       }
+    }
     // Continuous fractional accrual is our cadence policy; see docs/ECONOMY.md.
-    if (this.tick > AMBIENT_GOLD.startSeconds * TICK_RATE)
-      for (const state of this.activeChampionStates())
-        state.gold = statPrecision(
-          state.gold + (AMBIENT_GOLD.amount / AMBIENT_GOLD.intervalSeconds) * DT
-        );
-    for (const state of this.activeChampionStates()) expireChampionFocus(state, this.tick);
-    advanceOwnedCompanions(this);
+    for (let i = 0; i < states.length; i++) {
+      const state = states[i];
+      if (ambientGoldActive) state.gold = statPrecision(state.gold + ambientGoldDelta);
+      expireChampionFocus(state, tick);
+    }
+    if (this.companions.length) advanceOwnedCompanions(this);
     this.advanceAnimationClocks();
     this.advanceImpactVisuals();
-    if (this.events.length && this.tick - this.events[0].tick >= 150) {
+    if (this.events.length && tick - this.events[0].tick >= 150) {
       let drop = 0;
-      const cutoff = this.tick - 150;
+      const cutoff = tick - 150;
       while (drop < this.events.length && this.events[drop].tick <= cutoff) drop++;
       if (drop > 0) this.events.splice(0, drop);
     }
-    let pruneUnits = false;
-    for (let i = 0; i < this.units.length; i++) {
-      const u = this.units[i];
+    let write = 0;
+    const units = this.units;
+    for (let i = 0; i < units.length; i++) {
+      const u = units[i];
       if (
-        !isStructureKind(u.kind) &&
-        u.deadAt !== null &&
-        u.respawnTick === null &&
-        this.tick - u.deadAt >= (u.corpseLifetimeTicks ?? 4 * TICK_RATE)
+        isStructureKind(u.kind) ||
+        u.deadAt === null ||
+        u.respawnTick !== null ||
+        tick - u.deadAt < (u.corpseLifetimeTicks ?? 4 * TICK_RATE)
       ) {
-        pruneUnits = true;
-        break;
+        units[write++] = u;
       }
     }
-    if (pruneUnits) {
-      this.units = this.units.filter(
-        (u) =>
-          isStructureKind(u.kind) ||
-          u.deadAt === null ||
-          u.respawnTick !== null ||
-          this.tick - u.deadAt < (u.corpseLifetimeTicks ?? 4 * TICK_RATE)
-      );
+    if (write !== units.length) {
+      units.length = write;
       if (this.unitLookup) {
         this.unitLookup = null;
         this.ensureUnitLookup();
       }
     }
-    if (this.tick % 120 === 0)
+    if (tick % 120 === 0)
       for (const key of Object.keys(this.volleyHits)) {
         if (!this.projectiles.some((p) => p.volleyId === Number(key)))
           delete this.volleyHits[Number(key)];
@@ -2679,40 +3052,50 @@ export class World {
       py = point.y,
       sight = this.battlefield.lineOfSight;
     if (this.spatialValid && this.unitLookup) {
-      const champs =
-        team === 'blue' ? this.unitLookup.blueChampions : this.unitLookup.redChampions;
+      const isBlue = team === 'blue';
+      const champs = isBlue ? this.unitLookup.blueChampions : this.unitLookup.redChampions;
       for (let i = 0; i < champs.length; i++) {
         const u = champs[i];
         if (u.hp <= 0) continue;
-        const r = 1300;
         const dx = u.x - px;
-        if (dx > r || dx < -r) continue;
+        if (dx > 1300 || dx < -1300) continue;
         const dy = u.y - py;
-        if (dy > r || dy < -r) continue;
-        if (dx * dx + dy * dy > r * r * 1.000001) continue;
-        if (Math.hypot(dx, dy) <= r && sight(u, point)) return true;
+        if (dy > 1300 || dy < -1300) continue;
+        const sq = dx * dx + dy * dy;
+        if (sq > 1690001.69) continue;
+        if ((sq < 1689998.31 || Math.hypot(dx, dy) <= 1300) && sight(u, point)) return true;
       }
-      const grid = team === 'blue' ? this.spatialBlue! : this.spatialRed!;
+      const head = isBlue ? this.spatialHeadBlue : this.spatialHeadRed;
+      const next = isBlue ? this.spatialNextBlue : this.spatialNextRed;
+      const teamUnits = isBlue ? this.unitLookup.blue : this.unitLookup.red;
+      const rowMasks = isBlue ? this.spatialMaskBlue : this.spatialMaskRed;
       const pad = this.spatialMaxSight + 64;
       const cx0 = this.spatialCoord(px - pad);
       const cx1 = this.spatialCoord(px + pad);
       const cy0 = this.spatialCoord(py - pad);
       const cy1 = this.spatialCoord(py + pad);
+      const colMask = ((cx1 === 31 ? -1 : (1 << (cx1 + 1)) - 1) & ~((1 << cx0) - 1)) >>> 0;
       for (let cy = cy0; cy <= cy1; cy++) {
+        let bits = rowMasks[cy] & colMask;
+        if (bits === 0) continue;
         const row = cy << 5;
-        for (let cx = cx0; cx <= cx1; cx++) {
-          const bucket = grid[row | cx];
-          for (let i = 0; i < bucket.length; i++) {
-            const u = bucket[i];
+        while (bits !== 0) {
+          const lsb = bits & -bits;
+          const cx = 31 - Math.clz32(lsb);
+          bits ^= lsb;
+          for (let idx = head[row | cx]; idx !== -1; idx = next[idx]) {
+            const u = teamUnits[idx];
             if (u.hp <= 0) continue;
             const r = u.kind === 'ward' ? sightRadius(u) : 1000;
             const dx = u.x - px;
             if (dx > r || dx < -r) continue;
             const dy = u.y - py;
             if (dy > r || dy < -r) continue;
-            if (dx * dx + dy * dy > r * r * 1.000001) continue;
+            const sq = dx * dx + dy * dy;
+            const r2 = r * r;
+            if (sq > r2 * 1.000001) continue;
             if (u.kind === 'ward' && wardDisabled(this, u)) continue;
-            if (Math.hypot(dx, dy) <= r && sight(u, point)) return true;
+            if ((sq < r2 * 0.999999 || Math.hypot(dx, dy) <= r) && sight(u, point)) return true;
           }
         }
       }
@@ -2730,14 +3113,17 @@ export class World {
         if (dx > r || dx < -r) continue;
         const dy = u.y - py;
         if (dy > r || dy < -r) continue;
-        if (dx * dx + dy * dy > r * r * 1.000001) continue;
+        const sq = dx * dx + dy * dy;
+        const r2 = r * r;
+        if (sq > r2 * 1.000001) continue;
         if (u.kind === 'ward' && wardDisabled(this, u)) continue;
-        if (Math.hypot(dx, dy) <= r && sight(u, point)) return true;
+        if ((sq < r2 * 0.999999 || Math.hypot(dx, dy) <= r) && sight(u, point)) return true;
       }
     }
     const shrines = this.scuttlers?.shrines;
     if (shrines) {
       const r = SCUTTLER_POLICY.shrineSightRadius;
+      const r2 = r * r;
       for (let i = 0; i < shrines.length; i++) {
         const shrine = shrines[i];
         if (shrine.team !== team || shrine.endTick <= this.tick) continue;
@@ -2746,8 +3132,9 @@ export class World {
         if (dx > r || dx < -r) continue;
         const dy = sp.y - py;
         if (dy > r || dy < -r) continue;
-        if (dx * dx + dy * dy > r * r * 1.000001) continue;
-        if (Math.hypot(dx, dy) <= r && sight(sp, point)) return true;
+        const sq = dx * dx + dy * dy;
+        if (sq > r2 * 1.000001) continue;
+        if ((sq < r2 * 0.999999 || Math.hypot(dx, dy) <= r) && sight(sp, point)) return true;
       }
     }
     for (let i = 0; i < this.visionAreas.length; i++) {
@@ -2759,27 +3146,38 @@ export class World {
       if (dx > r || dx < -r) continue;
       const dy = a.y - py;
       if (dy > r || dy < -r) continue;
-      if (dx * dx + dy * dy > r * r * 1.000001) continue;
-      if (Math.hypot(dx, dy) <= r && (a.unobstructed || sight(a, point))) return true;
+      const sq = dx * dx + dy * dy;
+      const r2 = r * r;
+      if (sq > r2 * 1.000001) continue;
+      if ((sq < r2 * 0.999999 || Math.hypot(dx, dy) <= r) && (a.unobstructed || sight(a, point)))
+        return true;
     }
-    for (let i = 0; i < this.projectiles.length; i++) {
-      const p = this.projectiles[i];
-      if (p.team !== team) continue;
-      if (p.type === 'ultimate') {
-        const r = ASHE_R.sightRadius;
-        const dx = p.x - px;
-        if (dx <= r && dx >= -r) {
-          const dy = p.y - py;
-          if (dy <= r && dy >= -r && dx * dx + dy * dy <= r * r * 1.000001)
-            if (Math.hypot(dx, dy) <= r && sight(p, point)) return true;
-        }
-      } else if (p.type === 'hawkshot') {
-        const r = 650;
-        const dx = p.x - px;
-        if (dx <= r && dx >= -r) {
-          const dy = p.y - py;
-          if (dy <= r && dy >= -r && dx * dx + dy * dy <= r * r * 1.000001)
-            if (Math.hypot(dx, dy) <= r) return true;
+    if (this.projectiles.length > 0 && (!this.unitLookup || this.unitLookup.hasAshe)) {
+      for (let i = 0; i < this.projectiles.length; i++) {
+        const p = this.projectiles[i];
+        if (p.team !== team) continue;
+        if (p.type === 'ultimate') {
+          const r = ASHE_R.sightRadius;
+          const dx = p.x - px;
+          if (dx <= r && dx >= -r) {
+            const dy = p.y - py;
+            if (dy <= r && dy >= -r) {
+              const sq = dx * dx + dy * dy;
+              const r2 = r * r;
+              if (sq <= r2 * 1.000001 && (sq < r2 * 0.999999 || Math.hypot(dx, dy) <= r) && sight(p, point))
+                return true;
+            }
+          }
+        } else if (p.type === 'hawkshot') {
+          const r = 650;
+          const dx = p.x - px;
+          if (dx <= r && dx >= -r) {
+            const dy = p.y - py;
+            if (dy <= r && dy >= -r) {
+              const sq = dx * dx + dy * dy;
+              if (sq <= 422500.4225 && (sq < 422499.5775 || Math.hypot(dx, dy) <= r)) return true;
+            }
+          }
         }
       }
     }
@@ -2932,16 +3330,16 @@ export class World {
       const r = sightRadius(u);
       const dx = u.x - target.x;
       const dy = u.y - target.y;
-      if (
-        dx <= r &&
-        dx >= -r &&
-        dy <= r &&
-        dy >= -r &&
-        dx * dx + dy * dy <= r * r * 1.000001 &&
-        Math.hypot(dx, dy) <= r &&
-        this.battlefield.lineOfSight(u, target)
-      )
-        return true;
+      if (dx <= r && dx >= -r && dy <= r && dy >= -r) {
+        const sq = dx * dx + dy * dy;
+        const r2 = r * r;
+        if (
+          sq <= r2 * 1.000001 &&
+          (sq < r2 * 0.999999 || Math.hypot(dx, dy) <= r) &&
+          this.battlefield.lineOfSight(u, target)
+        )
+          return true;
+      }
     }
     return this.visible(target, u.team);
   }
@@ -2964,8 +3362,54 @@ export class World {
       !allowMonsters &&
       (u.team === 'blue' || u.team === 'red')
     ) {
-      const enemyChamps =
-        u.team === 'blue' ? this.unitLookup.redChampions : this.unitLookup.blueChampions;
+      let bestOrder = 0x7fffffff;
+      const pool = this.unitLookup;
+      const orderById = pool.orderById;
+      const orderLen = orderById.length;
+      const enemyBlue = u.team !== 'blue';
+      const head = enemyBlue ? this.spatialHeadBlue : this.spatialHeadRed;
+      const next = enemyBlue ? this.spatialNextBlue : this.spatialNextRed;
+      const enemyUnits = enemyBlue ? pool.blue : pool.red;
+      const rowMasks = enemyBlue ? this.spatialMaskBlue : this.spatialMaskRed;
+      const maxRadiusPad = this.spatialMaxRadius + 64;
+      const ucx = this.spatialCoord(ux);
+      const ucy = this.spatialCoord(uy);
+      // Visit u's own cell first so nearby lane targets immediately tighten bestDistance
+      // (and for non-champions, skip distant enemy champions entirely via the +300 score penalty).
+      if ((rowMasks[ucy] & (1 << ucx)) !== 0) {
+        for (let idx = head[(ucy << 5) | ucx]; idx !== -1; idx = next[idx]) {
+          const target = enemyUnits[idx];
+          if (target.hp <= 0 || target.kind === 'dummy' || (!isChampion && target.kind === 'ward'))
+            continue;
+          const limit = range + target.radius;
+          const dx = target.x - ux;
+          if (dx >= limit || dx <= -limit) continue;
+          const dy = target.y - uy;
+          if (dy >= limit || dy <= -limit) continue;
+          const sq = dx * dx + dy * dy;
+          if (sq > limit * limit * 1.000001) continue;
+          if (bestDistance < Infinity) {
+            const bLim = bestDistance + target.radius;
+            if (bLim < 0 || (bLim === 0 && sq > 0) || sq > bLim * bLim * 1.000001) continue;
+          }
+          const d = Math.hypot(dx, dy) - target.radius;
+          if (d < range && d <= bestDistance) {
+            const id = target.id;
+            const ord = id >= 0 && id < orderLen ? orderById[id] : this.units.indexOf(target);
+            if (
+              (d < bestDistance || (best !== undefined && ord < bestOrder)) &&
+              this.validTarget(u, target) &&
+              (!accept || accept(target))
+            ) {
+              bestDistance = d;
+              best = target;
+              bestOrder = ord;
+            }
+          }
+        }
+      }
+      const enemyChamps = enemyBlue ? pool.blueChampions : pool.redChampions;
+      const champPenalty = isChampion ? 0 : 300;
       for (let i = 0; i < enemyChamps.length; i++) {
         const target = enemyChamps[i];
         if (target.hp <= 0) continue;
@@ -2974,34 +3418,49 @@ export class World {
         if (dx >= limit || dx <= -limit) continue;
         const dy = target.y - uy;
         if (dy >= limit || dy <= -limit) continue;
-        if (dx * dx + dy * dy > limit * limit * 1.000001) continue;
+        const sq = dx * dx + dy * dy;
+        if (sq > limit * limit * 1.000001) continue;
+        if (bestDistance < Infinity) {
+          const bLim = bestDistance - champPenalty + target.radius;
+          if (bLim < 0 || (bLim === 0 && sq > 0) || sq > bLim * bLim * 1.000001) continue;
+        }
         const d = Math.hypot(dx, dy) - target.radius;
-        const score = d + (isChampion ? 0 : 300);
-        if (
-          d < range &&
-          score <= bestDistance &&
-          (score < bestDistance ||
-            (best !== undefined && this.units.indexOf(target) < this.units.indexOf(best))) &&
-          this.validTarget(u, target) &&
-          (!accept || accept(target))
-        ) {
-          bestDistance = score;
-          best = target;
+        const score = d + champPenalty;
+        if (d < range && score <= bestDistance) {
+          const id = target.id;
+          const ord = id >= 0 && id < orderLen ? orderById[id] : this.units.indexOf(target);
+          if (
+            (score < bestDistance || (best !== undefined && ord < bestOrder)) &&
+            this.validTarget(u, target) &&
+            (!accept || accept(target))
+          ) {
+            bestDistance = score;
+            best = target;
+            bestOrder = ord;
+          }
         }
       }
-      const grid = u.team === 'blue' ? this.spatialRed! : this.spatialBlue!;
-      const pad = range + this.spatialMaxRadius + 64;
-      const cx0 = this.spatialCoord(ux - pad);
-      const cx1 = this.spatialCoord(ux + pad);
-      const cy0 = this.spatialCoord(uy - pad);
-      const cy1 = this.spatialCoord(uy + pad);
+      let effectiveRange = bestDistance < range ? (bestDistance > 0 ? bestDistance : 0) : range;
+      let pad = effectiveRange + maxRadiusPad;
+      let cx0 = this.spatialCoord(ux - pad);
+      let cx1 = this.spatialCoord(ux + pad);
+      let cy0 = this.spatialCoord(uy - pad);
+      let cy1 = this.spatialCoord(uy + pad);
+      let colMask = ((cx1 === 31 ? -1 : (1 << (cx1 + 1)) - 1) & ~((1 << cx0) - 1)) >>> 0;
+      const ucxBit = 1 << ucx;
       for (let cy = cy0; cy <= cy1; cy++) {
+        let bits = rowMasks[cy] & colMask;
+        if (cy === ucy) bits &= ~ucxBit;
+        if (bits === 0) continue;
         const row = cy << 5;
-        for (let cx = cx0; cx <= cx1; cx++) {
-          const bucket = grid[row | cx];
-          for (let i = 0; i < bucket.length; i++) {
-            const target = bucket[i];
-            if (target.hp <= 0 || target.kind === 'dummy' || (!isChampion && target.kind === 'ward')) continue;
+        while (bits !== 0) {
+          const lsb = bits & -bits;
+          const cx = 31 - Math.clz32(lsb);
+          bits ^= lsb;
+          for (let idx = head[row | cx]; idx !== -1; idx = next[idx]) {
+            const target = enemyUnits[idx];
+            if (target.hp <= 0 || target.kind === 'dummy' || (!isChampion && target.kind === 'ward'))
+              continue;
             const limit = range + target.radius;
             const dx = target.x - ux;
             if (dx >= limit || dx <= -limit) continue;
@@ -3011,19 +3470,31 @@ export class World {
             if (sq > limit * limit * 1.000001) continue;
             if (bestDistance < Infinity) {
               const bLim = bestDistance + target.radius;
-              if (bLim > 0 && sq > bLim * bLim * 1.000001) continue;
+              if (bLim < 0 || (bLim === 0 && sq > 0) || sq > bLim * bLim * 1.000001) continue;
             }
             const d = Math.hypot(dx, dy) - target.radius;
-            if (
-              d < range &&
-              d <= bestDistance &&
-              (d < bestDistance ||
-                (best !== undefined && this.units.indexOf(target) < this.units.indexOf(best))) &&
-              this.validTarget(u, target) &&
-              (!accept || accept(target))
-            ) {
-              bestDistance = d;
-              best = target;
+            if (d < range && d <= bestDistance) {
+              const id = target.id;
+              const ord = id >= 0 && id < orderLen ? orderById[id] : this.units.indexOf(target);
+              if (
+                (d < bestDistance || (best !== undefined && ord < bestOrder)) &&
+                this.validTarget(u, target) &&
+                (!accept || accept(target))
+              ) {
+                bestDistance = d;
+                best = target;
+                bestOrder = ord;
+                const nextEff = bestDistance > 0 ? bestDistance : 0;
+                if (nextEff < effectiveRange) {
+                  effectiveRange = nextEff;
+                  pad = effectiveRange + maxRadiusPad;
+                  cx0 = this.spatialCoord(ux - pad);
+                  cx1 = this.spatialCoord(ux + pad);
+                  cy1 = this.spatialCoord(uy + pad);
+                  colMask = ((cx1 === 31 ? -1 : (1 << (cx1 + 1)) - 1) & ~((1 << cx0) - 1)) >>> 0;
+                  bits &= colMask;
+                }
+              }
             }
           }
         }
@@ -3471,21 +3942,40 @@ export class World {
       this.garenQBonusDamage(u, garenQRank);
     let best: Unit | undefined;
     let bestDistance = Infinity;
-    for (const target of this.units) {
-      if (!isLaneMinionKind(target.kind) || !this.validTarget(u, target)) continue;
-      const d = distance(u, target) - target.radius;
+    const enemies =
+      this.unitLookup && (u.team === 'blue' || u.team === 'red')
+        ? u.team === 'blue'
+          ? this.unitLookup.red
+          : this.unitLookup.blue
+        : this.units;
+    const ux = u.x,
+      uy = u.y,
+      uRange = u.range,
+      isLux = u.champion === 'lux';
+    for (let i = 0; i < enemies.length; i++) {
+      const target = enemies[i];
+      if (!isLaneMinionKind(target.kind) || target.team === u.team || target.hp <= 0) continue;
+      const limit = uRange + target.radius;
+      const dx = target.x - ux;
+      if (dx > limit || dx < -limit) continue;
+      const dy = target.y - uy;
+      if (dy > limit || dy < -limit) continue;
+      if (dx * dx + dy * dy > limit * limit * 1.000001) continue;
+      const d = Math.hypot(dx, dy) - target.radius;
+      if (d > uRange) continue;
+      if (!this.validTarget(u, target)) continue;
       let damage = damageAfterResistance(raw, target.armor);
+      if (isLux && target.illumination.length > 0) {
+        const delay = this.estimatedAttackDelay(u, target);
+        for (let m = 0; m < target.illumination.length; m++) {
+          const mark = target.illumination[m];
+          if (mark.sourceId === u.id && mark.endTick > this.tick + delay) {
+            damage += damageAfterResistance(this.illuminationDamage(u), target.magicResist);
+            break;
+          }
+        }
+      }
       if (
-        u.champion === 'lux' &&
-        target.illumination.some(
-          (mark) =>
-            mark.sourceId === u.id &&
-            mark.endTick > this.tick + this.estimatedAttackDelay(u, target)
-        )
-      )
-        damage += damageAfterResistance(this.illuminationDamage(u), target.magicResist);
-      if (
-        d > u.range ||
         target.hp + this.shieldAmount(target) > damage ||
         !this.safeAttackPosition(u, target) ||
         this.incomingAttacksClaimMinion(u, target)
@@ -3684,39 +4174,39 @@ export class World {
     if (aim) this.enqueue({ type: 'cast', unit: u.id, ability: 'e', point: { ...aim } });
   }
   private nextBotPurchase(u: Unit) {
-    const state = this.championState(u.id)!;
+    const state = this.championStateOf(u)!;
     if (this.battlefield.publicRift && state.role) {
       if (state.role === 'jungle' && !ownedCompanion(this, u.id)) {
-        return ITEMS.find((item) => item.id === 'mosstomper');
+        return ITEMS_BY_ID.get('mosstomper');
       }
       const route = ROLE_BOT_BUILDS[state.role];
-      for (const targetId of route) {
+      for (let ri = 0; ri < route.length; ri++) {
+        const targetId = route[ri];
         if (state.inventory.includes(targetId)) continue;
-        // Skip boots if another boots item is already owned
-        if (
-          checkUniqueGroupConflict(
-            state.inventory,
-            this.purchasePlan(targetId, u.id)?.consumed ?? [],
-            targetId
-          )
-        )
-          continue;
         const plan = this.purchasePlan(targetId, u.id);
+        // Skip boots if another boots item is already owned
+        if (checkUniqueGroupConflict(state.inventory, plan?.consumed ?? [], targetId)) continue;
         if (!plan) continue;
         if (state.gold >= plan.cost && !this.purchaseError(targetId, u.id)) {
-          return ITEMS.find((item) => item.id === targetId);
+          return ITEMS_BY_ID.get(targetId);
         }
-        const components = ITEM_RECIPES[targetId] ?? [];
-        const missing = components
-          .filter((comp) => !state.inventory.includes(comp))
-          .map((comp) => ITEMS.find((item) => item.id === comp)!)
-          .filter(Boolean)
-          .sort((a, b) => b.price - a.price);
-        const affordable = missing.find(
-          (item) => item.price <= state.gold && !this.purchaseError(item.id, u.id)
-        );
-        if (affordable) return affordable;
-        return missing.at(-1) ?? ITEMS.find((item) => item.id === targetId);
+        const components = ITEM_RECIPES[targetId];
+        if (components && components.length > 0) {
+          const missing: (typeof ITEMS)[number][] = [];
+          for (let ci = 0; ci < components.length; ci++) {
+            const comp = components[ci];
+            if (state.inventory.includes(comp)) continue;
+            const item = ITEMS_BY_ID.get(comp);
+            if (item) missing.push(item);
+          }
+          if (missing.length > 1) missing.sort((a, b) => b.price - a.price);
+          for (let mi = 0; mi < missing.length; mi++) {
+            const item = missing[mi];
+            if (item.price <= state.gold && !this.purchaseError(item.id, u.id)) return item;
+          }
+          if (missing.length > 0) return missing[missing.length - 1];
+        }
+        return ITEMS_BY_ID.get(targetId);
       }
       return undefined;
     }
@@ -3726,7 +4216,7 @@ export class World {
         : !state.inventory.includes('boots')
           ? 'boots'
           : null;
-      if (id) return ITEMS.find((item) => item.id === id);
+      if (id) return ITEMS_BY_ID.get(id);
     }
     if (u.champion === 'leona') {
       const upgrades: Readonly<Record<string, string>> = LEONA_BOT_POLICY.upgrades;
@@ -3736,7 +4226,7 @@ export class World {
             !state.inventory.includes(item) &&
             !(upgrades[item] && state.inventory.includes(upgrades[item]))
         ) ?? Object.values(upgrades).find((item) => !state.inventory.includes(item));
-      return ITEMS.find((item) => item.id === id);
+      return id ? ITEMS_BY_ID.get(id) : undefined;
     }
     if (u.champion === 'lux' || u.champion === 'ahri') {
       const policy = u.champion === 'ahri' ? AHRI_BOT_POLICY : LUX_BOT_POLICY;
@@ -3760,7 +4250,7 @@ export class World {
             : 'rod';
       }
       if (!id && !state.inventory.includes('wand')) id = 'wand';
-      return ITEMS.find((item) => item.id === id);
+      return id ? ITEMS_BY_ID.get(id) : undefined;
     }
     let id = (state.role === 'jungle' ? ['boots'] : ['blade', 'boots']).find(
       (id) => !state.inventory.includes(id)
@@ -3773,7 +4263,7 @@ export class World {
         // missing component when none is affordable also informs recall planning.
         const missing = ITEM_RECIPES['infinity-edge']
           .filter((component) => !state.inventory.includes(component))
-          .map((component) => ITEMS.find((item) => item.id === component)!)
+          .map((component) => ITEMS_BY_ID.get(component)!)
           .sort((a, b) => b.price - a.price);
         id =
           missing.find((item) => item.price <= state.gold)?.id ??
@@ -3781,7 +4271,7 @@ export class World {
           'infinity-edge';
       }
     }
-    return ITEMS.find((item) => item.id === id);
+    return id ? ITEMS_BY_ID.get(id) : undefined;
   }
 
   private masterYiSustainThreatened(u: Unit): boolean {
@@ -4461,27 +4951,115 @@ export class World {
     return delay === null || this.tick < death + delay;
   }
   private knownTeamTowers(team: Team) {
-    return this.units.filter(
-      (t) =>
+    const structs = this.unitLookup ? this.unitLookup.structures : this.units;
+    const out: Unit[] = [];
+    for (let i = 0; i < structs.length; i++) {
+      const t = structs[i];
+      if (
         t.kind === 'turret' &&
         t.team !== team &&
         (t.structureKnowledge
           ? !this.knownStructureDestroyedForPlans(t, team)
-          : this.visible(t, team) && this.alive(t))
-    );
+          : this.visible(t, team) && t.hp > 0)
+      )
+        out.push(t);
+    }
+    return out;
   }
   private advanceTeamPlans(): void {
     if (!this.teamPlans) return;
-    for (const team of ['blue', 'red'] as const) {
+    if (
+      this.tick < this.teamPlans.blue.nextThinkTick &&
+      this.tick < this.teamPlans.red.nextThinkTick
+    )
+      return;
+    if (!this.spatialValid) this.buildSpatialGrid();
+    const pool = this.unitLookup;
+    const units = this.units;
+    const structs = pool ? pool.structures : units;
+    const lanes = this.battlefield.lanes;
+    for (let ti = 0; ti < 2; ti++) {
+      const team: Team = ti === 0 ? 'blue' : 'red';
       const plan = this.teamPlans[team];
       if (this.tick < plan.nextThinkTick) continue;
-      const seen = this.units.filter((u) => u.team !== team && this.visible(u, team));
-      const baron = this.riftBaron
-        ? seen.find((u) => u.monster?.species === 'baron' && this.alive(u))
-        : undefined;
-      const enemies = seen
-        .filter((u) => u.kind === 'champion' && this.alive(u))
-        .map((u) => ({
+      let baron: Unit | undefined;
+      const enemies: TeamObservation['enemies'][number][] = [];
+      const enemyMinions: TeamObservation['enemyMinions'][number][] = [];
+      const enemyStructures: SeenStructure[] = [];
+      const epicMonsters: NonNullable<TeamObservation['epicMonsters']>[number][] = [];
+      const scuttlers: TeamObservation['scuttlers'][number][] = [];
+      const gone = new Set<number>();
+      const checkBaron = !!this.riftBaron;
+      const checkObjectives = !!this.riftObjectives;
+      for (let i = 0; i < units.length; i++) {
+        const u = units[i];
+        if (u.team === team || !this.visible(u, team)) continue;
+        if (u.hp <= 0) {
+          gone.add(u.id);
+          continue;
+        }
+        if (u.kind === 'champion') {
+          enemies.push({
+            id: u.id,
+            x: u.x,
+            y: u.y,
+            hp: u.hp,
+            maxHp: u.maxHp,
+            damage: u.damage,
+            attackPeriod: u.attackPeriod,
+          });
+        } else if (isLaneMinionKind(u.kind)) {
+          enemyMinions.push({ x: u.x, y: u.y });
+        } else if (u.structure) {
+          enemyStructures.push({
+            id: u.id,
+            x: u.x,
+            y: u.y,
+            kind: u.kind as SeenStructure['kind'],
+            hp: u.hp,
+            maxHp: u.maxHp,
+            range: u.range,
+            attackable: this.targetable(u),
+          });
+        } else if (u.kind === 'monster') {
+          const sp = u.monster.species;
+          if (checkBaron && !baron && sp === 'baron') baron = u;
+          if (sp === 'scuttler') {
+            scuttlers.push({
+              id: u.id,
+              x: u.x,
+              y: u.y,
+              hp: u.hp,
+              maxHp: u.maxHp,
+              attackable: this.targetable(u),
+            });
+          } else if (
+            checkObjectives &&
+            (sp === 'elder-dragon' ||
+              sp.startsWith('dragon-') ||
+              sp === 'riftherald' ||
+              sp === 'voidgrub')
+          ) {
+            epicMonsters.push({
+              id: u.id,
+              x: u.x,
+              y: u.y,
+              attackable: this.targetable(u) && u.monster.phase !== 'returning',
+              minLevel: sp === 'elder-dragon' ? 11 : sp === 'riftherald' ? 7 : 5,
+              minAllies: sp === 'elder-dragon' ? 3 : 2,
+              priority: sp === 'elder-dragon' ? 210 : sp.startsWith('dragon-') ? 165 : 155,
+            });
+          }
+        }
+      }
+      const teamChamps = pool ? (team === 'blue' ? pool.blueChampions : pool.redChampions) : units;
+      const actors: TeamObservation['actors'][number][] = [];
+      for (let i = 0; i < teamChamps.length; i++) {
+        const u = teamChamps[i];
+        if (u.kind !== 'champion' || u.team !== team || u.hp <= 0) continue;
+        const s = this.championStateOf(u)!;
+        const target = u.order.type === 'attack' ? this.unit(u.order.target) : undefined;
+        actors.push({
           id: u.id,
           x: u.x,
           y: u.y,
@@ -4489,72 +5067,93 @@ export class World {
           maxHp: u.maxHp,
           damage: u.damage,
           attackPeriod: u.attackPeriod,
-        }));
-      const structure = (u: Unit): SeenStructure => ({
-        id: u.id,
-        x: u.x,
-        y: u.y,
-        kind: u.kind as SeenStructure['kind'],
-        hp: u.hp,
-        maxHp: u.maxHp,
-        range: u.range,
-        attackable: this.targetable(u),
-      });
+          role: s.role,
+          controlled: u.ai,
+          available: !u.aiRetreating && s.recallEnd === null,
+          level: s.level,
+          ...(this.handOfBaronEndTick(u) !== null ? { handOfBaron: true } : {}),
+          ...(baron
+            ? {
+                smiteReady: this.readySmiteSlot(u) !== null,
+                assistingBaron: target === baron,
+              }
+            : {}),
+          companionComplete: companionStage(ownedCompanion(this, u.id)?.fed ?? 0) === 2,
+          clearing:
+            !!target &&
+            target.kind === 'monster' &&
+            target.monster.species !== 'scuttler' &&
+            target.monster.species !== 'baron' &&
+            target.hp > 0 &&
+            this.visible(target, team),
+        });
+      }
+      const teamUnits = pool ? (team === 'blue' ? pool.blue : pool.red) : units;
+      const minions: TeamObservation['minions'][number][] = [];
+      const ownStructures: SeenStructure[] = [];
+      for (let i = 0; i < teamUnits.length; i++) {
+        const u = teamUnits[i];
+        if (u.team !== team || u.hp <= 0) continue;
+        if (isLaneMinionKind(u.kind)) {
+          const lane = u.lane === null ? null : lanes[u.lane]?.name;
+          minions.push({
+            x: u.x,
+            y: u.y,
+            lane: lane === 'top' || lane === 'mid' || lane === 'bot' ? lane : null,
+          });
+        } else if (u.structure) {
+          ownStructures.push({
+            id: u.id,
+            x: u.x,
+            y: u.y,
+            kind: u.kind as SeenStructure['kind'],
+            hp: u.hp,
+            maxHp: u.maxHp,
+            range: u.range,
+            attackable: this.targetable(u),
+          });
+        }
+      }
+      const knownStructures: TeamObservation['knownStructures'][number][] = [];
+      const towers: TeamObservation['towers'][number][] = [];
+      for (let i = 0; i < structs.length; i++) {
+        const u = structs[i];
+        if (u.team === team) continue;
+        if (u.structure) {
+          const knownDestroyed = this.knownStructureDestroyedForPlans(u, team);
+          knownStructures.push({
+            id: u.id,
+            x: u.x,
+            y: u.y,
+            kind: u.kind as SeenStructure['kind'],
+            role: u.structure.role,
+            lane: u.structure.lane,
+            knownDestroyed,
+          });
+          if (
+            u.kind === 'turret' &&
+            (u.structureKnowledge ? !knownDestroyed : u.hp > 0 && this.visible(u, team))
+          ) {
+            towers.push({ x: u.x, y: u.y, range: u.range });
+          }
+        } else if (
+          u.kind === 'turret' &&
+          (u.structureKnowledge
+            ? !this.knownStructureDestroyedForPlans(u, team)
+            : u.hp > 0 && this.visible(u, team))
+        ) {
+          towers.push({ x: u.x, y: u.y, range: u.range });
+        }
+      }
       const observation: TeamObservation = {
         tick: this.tick,
         home: this.battlefield.spawns[team],
-        actors: this.units
-          .filter((u) => u.kind === 'champion' && u.team === team && this.alive(u))
-          .map((u) => {
-            const s = this.championState(u.id)!,
-              target = u.order.type === 'attack' ? this.unit(u.order.target) : undefined;
-            return {
-              id: u.id,
-              x: u.x,
-              y: u.y,
-              hp: u.hp,
-              maxHp: u.maxHp,
-              damage: u.damage,
-              attackPeriod: u.attackPeriod,
-              role: s.role,
-              controlled: u.ai,
-              available: !u.aiRetreating && s.recallEnd === null,
-              level: s.level,
-              ...(this.handOfBaronEndTick(u) !== null ? { handOfBaron: true } : {}),
-              ...(baron
-                ? {
-                    smiteReady: this.readySmiteSlot(u) !== null,
-                    assistingBaron: target === baron,
-                  }
-                : {}),
-              companionComplete: companionStage(ownedCompanion(this, u.id)?.fed ?? 0) === 2,
-              clearing:
-                !!target &&
-                target.kind === 'monster' &&
-                target.monster.species !== 'scuttler' &&
-                target.monster.species !== 'baron' &&
-                this.visible(target, team) &&
-                this.alive(target),
-            };
-          }),
-        minions: this.units
-          .filter((u) => u.team === team && isLaneMinionKind(u.kind) && this.alive(u))
-          .map((u) => {
-            const lane = u.lane === null ? null : this.battlefield.lanes[u.lane]?.name;
-            return {
-              x: u.x,
-              y: u.y,
-              lane: lane === 'top' || lane === 'mid' || lane === 'bot' ? lane : null,
-            };
-          }),
+        actors,
+        minions,
         enemies,
-        enemyMinions: seen
-          .filter((u) => isLaneMinionKind(u.kind) && this.alive(u))
-          .map((u) => ({ x: u.x, y: u.y })),
-        ownStructures: this.units
-          .filter((u) => u.team === team && !!u.structure && this.alive(u))
-          .map(structure),
-        enemyStructures: seen.filter((u) => !!u.structure && this.alive(u)).map(structure),
+        enemyMinions,
+        ownStructures,
+        enemyStructures,
         baron: baron
           ? {
               id: baron.id,
@@ -4563,63 +5162,11 @@ export class World {
               attackable: this.targetable(baron) && baron.monster?.phase !== 'returning',
             }
           : undefined,
-        ...(this.riftObjectives
-          ? {
-              epicMonsters: seen
-                .filter(
-                  (u): u is Unit & { kind: 'monster'; monster: NonNullable<Unit['monster']> } =>
-                    u.kind === 'monster' &&
-                    !!u.monster &&
-                    this.alive(u) &&
-                    (u.monster.species === 'elder-dragon' ||
-                      u.monster.species.startsWith('dragon-') ||
-                      u.monster.species === 'riftherald' ||
-                      u.monster.species === 'voidgrub')
-                )
-                .map((u) => ({
-                  id: u.id,
-                  x: u.x,
-                  y: u.y,
-                  attackable: this.targetable(u) && u.monster.phase !== 'returning',
-                  minLevel:
-                    u.monster.species === 'elder-dragon'
-                      ? 11
-                      : u.monster.species === 'riftherald'
-                        ? 7
-                        : 5,
-                  minAllies: u.monster.species === 'elder-dragon' ? 3 : 2,
-                  priority:
-                    u.monster.species === 'elder-dragon'
-                      ? 210
-                      : u.monster.species.startsWith('dragon-')
-                        ? 165
-                        : 155,
-                })),
-            }
-          : {}),
-        knownStructures: this.units
-          .filter((u) => u.team !== team && !!u.structure)
-          .map((u) => ({
-            id: u.id,
-            x: u.x,
-            y: u.y,
-            kind: u.kind as SeenStructure['kind'],
-            role: u.structure!.role,
-            lane: u.structure!.lane,
-            knownDestroyed: this.knownStructureDestroyedForPlans(u, team),
-          })),
-        scuttlers: seen
-          .filter((u) => u.kind === 'monster' && u.monster.species === 'scuttler' && this.alive(u))
-          .map((u) => ({
-            id: u.id,
-            x: u.x,
-            y: u.y,
-            hp: u.hp,
-            maxHp: u.maxHp,
-            attackable: this.targetable(u),
-          })),
-        towers: this.knownTeamTowers(team).map((t) => ({ x: t.x, y: t.y, range: t.range })),
-        gone: new Set(seen.filter((u) => !this.alive(u)).map((u) => u.id)),
+        ...(checkObjectives ? { epicMonsters } : {}),
+        knownStructures,
+        scuttlers,
+        towers,
+        gone,
       };
       plan.assignments = planTeam(plan.assignments, observation);
       if (this.riftBaron)
@@ -5048,14 +5595,9 @@ export class World {
     const observedEnemies: Unit[] = [];
     for (let i = 0; i < champList.length; i++) {
       const other = champList[i];
-      if (
-        other.id !== u.id &&
-        other.kind === 'champion' &&
-        other.hp > 0 &&
-        this.visible(other, u.team)
-      ) {
+      if (other.id !== u.id && other.kind === 'champion' && other.hp > 0) {
         if (other.team === u.team) observedAllies.push(other);
-        else observedEnemies.push(other);
+        else if (this.visible(other, u.team)) observedEnemies.push(other);
       }
     }
     const disengage = botDisengagePoint(
@@ -5121,14 +5663,20 @@ export class World {
     if (this.planBaronWard(u) || this.planRoleWard(u)) return;
     if (planOriginalAbility(this, u, state, (point) => this.botAimPoint(u, point))) return;
     if (isMilestone6Champion(u.champion)) {
-      const visibleEnemies = this.units.filter(
-        (foe) =>
-          foe.team !== u.team &&
-          foe.kind !== 'ward' &&
-          this.targetable(foe) &&
-          this.visible(foe, u.team) &&
-          distance(u, foe) <= 1350
-      );
+      const visibleEnemies: Unit[] = [];
+      const ux = u.x,
+        uy = u.y;
+      for (let i = 0; i < this.units.length; i++) {
+        const foe = this.units[i];
+        if (foe.hp <= 0 || foe.team === u.team || foe.kind === 'ward') continue;
+        const dx = foe.x - ux;
+        if (dx > 1350 || dx < -1350) continue;
+        const dy = foe.y - uy;
+        if (dy > 1350 || dy < -1350) continue;
+        if (dx * dx + dy * dy > 1350 * 1350 * 1.000001) continue;
+        if (this.targetable(foe) && this.visible(foe, u.team) && Math.hypot(dx, dy) <= 1350)
+          visibleEnemies.push(foe);
+      }
       if (
         runMilestone6BotTactics(this, u, state, visibleEnemies, u.aiRetreating, (pt) =>
           this.botAimPoint(u, pt)
@@ -5136,14 +5684,22 @@ export class World {
       )
         return;
     }
-    if (this.planLeonaE(u)) return;
-    if (this.planLeonaR(u)) return;
-    if (this.planLeonaSupportedE(u)) return;
-    if (this.planCrystalArrow(u, 'finish')) return;
-    if (this.planGarenR(u)) return;
-    if (this.planGarenE(u)) return;
-    if (this.planMasterYiCombat(u)) return;
-    if (this.planAhriCombat(u, false) || this.planLuxCombat(u, false)) return;
+    if (u.champion === 'leona') {
+      if (this.planLeonaE(u)) return;
+      if (this.planLeonaR(u)) return;
+      if (this.planLeonaSupportedE(u)) return;
+    } else if (u.champion === 'ashe') {
+      if (this.planCrystalArrow(u, 'finish')) return;
+    } else if (u.champion === 'garen') {
+      if (this.planGarenR(u)) return;
+      if (this.planGarenE(u)) return;
+    } else if (u.champion === 'masteryi') {
+      if (this.planMasterYiCombat(u)) return;
+    } else if (u.champion === 'ahri') {
+      if (this.planAhriCombat(u, false)) return;
+    } else if (u.champion === 'lux') {
+      if (this.planLuxCombat(u, false)) return;
+    }
     if (
       (goal?.kind === 'baron' ||
         goal?.kind === 'baron-rally' ||
@@ -5543,24 +6099,35 @@ export class World {
     u: Unit,
     reason: NonNullable<ChampionState['garenQVisuals'][number]['attacks'][number]['endReason']>
   ) {
-    cancelAhriAttackAudio(this, u);
-    const state = this.championState(u.id);
-    if (state) cancelGarenAttack(state, u, this.tick, reason);
-    if (state) cancelMasterYiAttack(state, u, this.tick);
-    if (state) finishLeonaAttack(state, u, this.tick, reason);
-    const attack = this.garenQAttack(u);
-    if (attack && attack.stopTick === null) {
-      attack.stopTick = Math.min(this.tick, attack.endTick);
-      attack.endReason = this.tick >= attack.endTick ? 'complete' : reason;
+    const champ = u.champion;
+    if (champ !== 'ahri' && champ !== 'garen' && champ !== 'masteryi' && champ !== 'leona') return;
+    if (champ === 'ahri') {
+      cancelAhriAttackAudio(this, u);
+      return;
+    }
+    const state = this.championStateOf(u);
+    if (!state) return;
+    if (champ === 'garen') {
+      cancelGarenAttack(state, u, this.tick, reason);
+      const attack = this.garenQAttack(u);
+      if (attack && attack.stopTick === null) {
+        attack.stopTick = Math.min(this.tick, attack.endTick);
+        attack.endReason = this.tick >= attack.endTick ? 'complete' : reason;
+      }
+    } else if (champ === 'masteryi') {
+      cancelMasterYiAttack(state, u, this.tick);
+    } else {
+      finishLeonaAttack(state, u, this.tick, reason);
     }
   }
   private advanceUnit(u: Unit, attackOnly = false): void {
     if (u.kind === 'monster' && u.monster.species === 'scuttler') return;
-    const state = this.championStateOf(u);
+    const isChamp = u.kind === 'champion';
+    const state = isChamp ? this.championStateOf(u) : undefined;
     let target = u.attackTarget === null ? undefined : this.unit(u.attackTarget);
     if (u.releaseTick !== null) {
       if (!this.validTarget(u, target)) {
-        this.finishAttackPresentation(u, 'target-lost');
+        if (isChamp) this.finishAttackPresentation(u, 'target-lost');
         u.attackCycle = null;
         u.releaseTick = null;
         u.nextAttackTick = this.tick;
@@ -5579,30 +6146,34 @@ export class World {
               team: target.team,
               endTick: this.tick + 120,
             });
-          this.emit('attack', u, {
-            unit: u.id,
-            team: u.team,
-            ...(u.attackCycle?.garenQRank !== undefined
-              ? { champion: 'garen' as const, garenQStartTick: u.attackCycle.startTick }
-              : u.champion === 'garen'
-                ? { champion: 'garen' as const, garenAAStartTick: u.attackCycle!.startTick }
-                : u.attackCycle?.leonaQRank !== undefined
-                  ? {
-                      champion: 'leona' as const,
-                      leonaQStartTick: u.attackCycle.leonaQStartTick,
-                      leonaQAttackStartTick: u.attackCycle.startTick,
-                    }
-                  : u.champion === 'leona'
-                    ? { champion: 'leona' as const, leonaAAStartTick: u.attackCycle!.startTick }
-                    : u.champion === 'ahri'
-                      ? { champion: 'ahri' as const, ahriAAStartTick: u.attackCycle!.startTick }
-                      : u.champion === 'masteryi'
-                        ? {
-                            champion: 'masteryi' as const,
-                            masterYiAAStartTick: u.attackCycle!.startTick,
-                          }
-                        : {}),
-          });
+          if (!isChamp) {
+            this.emit('attack', u, { unit: u.id, team: u.team });
+          } else {
+            this.emit('attack', u, {
+              unit: u.id,
+              team: u.team,
+              ...(u.attackCycle?.garenQRank !== undefined
+                ? { champion: 'garen' as const, garenQStartTick: u.attackCycle.startTick }
+                : u.champion === 'garen'
+                  ? { champion: 'garen' as const, garenAAStartTick: u.attackCycle!.startTick }
+                  : u.attackCycle?.leonaQRank !== undefined
+                    ? {
+                        champion: 'leona' as const,
+                        leonaQStartTick: u.attackCycle.leonaQStartTick,
+                        leonaQAttackStartTick: u.attackCycle.startTick,
+                      }
+                    : u.champion === 'leona'
+                      ? { champion: 'leona' as const, leonaAAStartTick: u.attackCycle!.startTick }
+                      : u.champion === 'ahri'
+                        ? { champion: 'ahri' as const, ahriAAStartTick: u.attackCycle!.startTick }
+                        : u.champion === 'masteryi'
+                          ? {
+                              champion: 'masteryi' as const,
+                              masterYiAAStartTick: u.attackCycle!.startTick,
+                            }
+                          : {}),
+            });
+          }
           if (
             u.champion === 'ashe' &&
             state &&
@@ -5617,82 +6188,89 @@ export class World {
           const attackDamage =
             u.damage *
             (isStructureKind(target.kind) ? 1 : this.basicAttackDamageMultiplier(u, critical));
-          const payloads = empowered
-            ? asheFocusFlurry(state.spellRanks.q, attackDamage)
-            : [{ damage: attackDamage, appliesOnHit: true }];
           if (!u.missileSpeed) {
-            const daybreakRank = u.champion === 'leona' ? u.attackCycle?.leonaQRank : undefined;
-            if (
-              daybreakRank !== undefined &&
-              state &&
-              state.leonaQ?.startTick === u.attackCycle?.leonaQStartTick
-            )
-              state.leonaQ = null;
-            if (daybreakRank !== undefined && state) contactDaybreakVisual(this, u, target, state);
-            const qRank = u.attackCycle?.garenQRank;
-            // Initial Q adapter: only the ordinary attack portion rolls critical
-            // damage; Q's native special critical multiplier remains unmapped.
-            const qBonus = this.garenQBonusDamage(u, qRank);
-            const history = this.garenQAttack(u);
-            if (history)
-              history.impact = {
-                tick: this.tick,
-                point: { x: target.x, y: target.y },
-                facing: u.facing,
-              };
-            if (qRank !== undefined && state?.garenQ) {
-              state.garenQ.consumed = true;
-              expireGarenQ(state, this.tick);
-            }
-            if (u.champion === 'masteryi' && state)
-              contactMasterYiAttack(state, u, target, this.tick, this);
-            if (u.champion === 'garen' && qRank === undefined && state)
-              contactGarenAttack(state, u, target, this.tick, this);
-            if (u.champion === 'leona' && daybreakRank === undefined && state)
-              contactLeonaAttack(this, u, state, target);
-            this.hitBasicAttack(u, target, payloads.reduce((sum, p) => sum + p.damage, 0) + qBonus);
-            if (u.champion === 'masteryi' && state?.doubleStrike && !this.winner) {
-              const ready = countDoubleStrikeContact(state.doubleStrike, this.tick, true);
-              if (ready && this.validTarget(u, target)) {
-                const speed = this.attackSpeedMultiplier(u, target);
-                const windup = Math.max(1, Math.round(u.windupTicks / speed));
-                const critical =
-                  !isStructureKind(target.kind) &&
-                  this.criticalChance(u) > 0 &&
-                  this.random.next() < this.criticalChance(u);
-                const releaseTick = this.tick + windup;
-                state.doubleStrike.strike = {
-                  startTick: this.tick,
-                  releaseTick,
-                  endTick: Math.max(releaseTick + 1, u.nextAttackTick),
-                  poseStopTick: null,
-                  targetId: target.id,
-                  damage:
-                    u.damage *
-                    MASTER_YI_PASSIVE.damageCoefficient *
-                    (isStructureKind(target.kind)
-                      ? 1
-                      : this.basicAttackDamageMultiplier(u, critical)),
-                  critical,
-                  result: 'pending',
+            const baseTotalDamage = empowered
+              ? asheFocusFlurry(state.spellRanks.q, attackDamage).reduce((s, p) => s + p.damage, 0)
+              : attackDamage;
+            if (!isChamp) {
+              this.hitBasicAttack(u, target, baseTotalDamage);
+            } else {
+              const daybreakRank = u.champion === 'leona' ? u.attackCycle?.leonaQRank : undefined;
+              if (
+                daybreakRank !== undefined &&
+                state &&
+                state.leonaQ?.startTick === u.attackCycle?.leonaQStartTick
+              )
+                state.leonaQ = null;
+              if (daybreakRank !== undefined && state) contactDaybreakVisual(this, u, target, state);
+              const qRank = u.attackCycle?.garenQRank;
+              // Initial Q adapter: only the ordinary attack portion rolls critical
+              // damage; Q's native special critical multiplier remains unmapped.
+              const qBonus = qRank !== undefined ? this.garenQBonusDamage(u, qRank) : 0;
+              const history = u.champion === 'garen' ? this.garenQAttack(u) : undefined;
+              if (history)
+                history.impact = {
+                  tick: this.tick,
+                  point: { x: target.x, y: target.y },
+                  facing: u.facing,
                 };
-                capturePassiveTrail(this, u, target);
+              if (qRank !== undefined && state?.garenQ) {
+                state.garenQ.consumed = true;
+                expireGarenQ(state, this.tick);
+              }
+              if (u.champion === 'masteryi' && state)
+                contactMasterYiAttack(state, u, target, this.tick, this);
+              if (u.champion === 'garen' && qRank === undefined && state)
+                contactGarenAttack(state, u, target, this.tick, this);
+              if (u.champion === 'leona' && daybreakRank === undefined && state)
+                contactLeonaAttack(this, u, state, target);
+              this.hitBasicAttack(u, target, baseTotalDamage + qBonus);
+              if (u.champion === 'masteryi' && state?.doubleStrike && !this.winner) {
+                const ready = countDoubleStrikeContact(state.doubleStrike, this.tick, true);
+                if (ready && this.validTarget(u, target)) {
+                  const speed = this.attackSpeedMultiplier(u, target);
+                  const windup = Math.max(1, Math.round(u.windupTicks / speed));
+                  const critical =
+                    !isStructureKind(target.kind) &&
+                    this.criticalChance(u) > 0 &&
+                    this.random.next() < this.criticalChance(u);
+                  const releaseTick = this.tick + windup;
+                  state.doubleStrike.strike = {
+                    startTick: this.tick,
+                    releaseTick,
+                    endTick: Math.max(releaseTick + 1, u.nextAttackTick),
+                    poseStopTick: null,
+                    targetId: target.id,
+                    damage:
+                      u.damage *
+                      MASTER_YI_PASSIVE.damageCoefficient *
+                      (isStructureKind(target.kind)
+                        ? 1
+                        : this.basicAttackDamageMultiplier(u, critical)),
+                    critical,
+                    result: 'pending',
+                  };
+                  capturePassiveTrail(this, u, target);
+                }
+              }
+              if (daybreakRank !== undefined) {
+                const daybreak = leonaDaybreakValues(daybreakRank, this.abilityPower(u));
+                this.damage(u, target, daybreak.bonusMagicDamage, 'magic');
+                this.applySunlight(u, target);
+                this.applyStun(target, Math.round(daybreak.stunSeconds * TICK_RATE));
+                u.nextAttackTick = this.tick;
+              }
+              if (qRank !== undefined) {
+                const duration = Math.round(GAREN_Q.silenceSeconds * TICK_RATE);
+                if (this.applySilence(target, duration) && history)
+                  history.silenceEndTick = this.tick + this.controlDurationTicks(target, duration);
               }
             }
-            if (daybreakRank !== undefined) {
-              const daybreak = leonaDaybreakValues(daybreakRank, this.abilityPower(u));
-              this.damage(u, target, daybreak.bonusMagicDamage, 'magic');
-              this.applySunlight(u, target);
-              this.applyStun(target, Math.round(daybreak.stunSeconds * TICK_RATE));
-              u.nextAttackTick = this.tick;
-            }
-            if (qRank !== undefined) {
-              const duration = Math.round(GAREN_Q.silenceSeconds * TICK_RATE);
-              if (this.applySilence(target, duration) && history)
-                history.silenceEndTick = this.tick + this.controlDurationTicks(target, duration);
-            }
-          } else
-            for (const [index, payload] of payloads.entries()) {
+          } else {
+            const payloads = empowered ? asheFocusFlurry(state.spellRanks.q, attackDamage) : null;
+            const count = payloads ? payloads.length : 1;
+            for (let index = 0; index < count; index++) {
+              const dmg = payloads ? payloads[index].damage : attackDamage;
               const projectile: Projectile = {
                 id: this.nextId++,
                 x: u.x,
@@ -5708,19 +6286,19 @@ export class World {
                 ...(empowered ? { flurryShot: index } : {}),
                 target: target.id,
                 direction: direction(u, target),
-                damage: payload.damage,
+                damage: dmg,
                 speed: u.missileSpeed,
                 radius: 8,
                 remaining: 4000,
                 volleyId: null,
               };
               (index === 0 ? this.projectiles : this.pendingAttackProjectiles).push(projectile);
-              launchAhriAttackAudio(this, u, projectile);
+              if (u.champion === 'ahri') launchAhriAttackAudio(this, u, projectile);
               if (u.kind === 'monster' && u.monster.species === 'baron')
                 startBaronAttackVisual(this, u, target, projectile, baronReleasePose!);
               if (u.kind === 'monster' && u.monster.species === 'gromp')
                 this.grompAttackVisuals.push({
-                  origin: { ...projectile.origin! },
+                  origin: { x: projectile.origin!.x, y: projectile.origin!.y },
                   id: projectile.id,
                   sourceId: u.id,
                   team: 'neutral',
@@ -5754,6 +6332,7 @@ export class World {
                   ],
                 });
             }
+          }
         }
         return;
       }
@@ -5793,76 +6372,88 @@ export class World {
         if (state?.garenE) return;
         if (this.tick >= u.nextAttackTick) {
           const speed = this.attackSpeedMultiplier(u, target);
-          const state = this.championState(u.id);
-          const garenQRank =
-            u.champion === 'garen' &&
-            state?.garenQ &&
-            !state.garenQ.consumed &&
-            this.tick < state.garenQ.attackUntil
-              ? state.garenQ.rank
-              : undefined;
-          const qTiming = garenQRank !== undefined ? garenQAttackTimingAtLevel(state!.level) : null;
-          const leonaQ =
-            u.champion === 'leona' && state?.leonaQ && this.tick < state.leonaQ.endTick
-              ? state.leonaQ
-              : null;
-          u.attackTarget = target.id;
-          u.releaseTick =
-            this.tick +
-            (leonaQ
-              ? LEONA_COMBAT_POLICY.daybreakWindupTicks
-              : (qTiming?.windupTicks ?? Math.round(u.windupTicks / speed)));
-          u.nextAttackTick = leonaQ
-            ? u.releaseTick
-            : this.tick + (qTiming?.periodTicks ?? Math.round(u.attackPeriod / speed));
-          if (state) state.castAnimation = null;
-          u.attackCycle = {
-            startTick: this.tick,
-            endTick: leonaQ ? this.tick + LEONA_COMBAT_POLICY.daybreakCycleTicks : u.nextAttackTick,
-            empowered: state !== undefined && this.tick < state.qUntil,
-            ...(garenQRank !== undefined ? { garenQRank, garenQReleaseTick: u.releaseTick } : {}),
-            ...(u.kind === 'champion' &&
-            !isStructureKind(target.kind) &&
-            this.criticalChance(u) > 0 &&
-            this.random.next() < this.criticalChance(u)
-              ? { critical: true as const }
-              : {}),
-          };
-          beginAhriAttackAudio(this, u, target);
-          if (u.champion === 'leona' && !leonaQ && !u.attackCycle.critical && state?.leonaW)
-            u.attackCycle.leonaEclipse = true;
-          if (leonaQ) {
-            u.attackCycle.leonaQRank = leonaQ.rank;
-            u.attackCycle.leonaQStartTick = leonaQ.startTick;
-            u.attackCycle.leonaQReleaseTick = u.releaseTick;
-            captureDaybreakAttack(state!, leonaQ.startTick, this.tick);
-          }
-          if (u.champion === 'leona' && !leonaQ && state) beginLeonaAttack(this, u, state, target);
-          if (u.champion === 'masteryi' && state) {
-            beginMasterYiAttack(state, u, target, this.tick, this);
-            advancePrimaryTrailRoots(this);
-          }
-          if (u.champion === 'garen' && garenQRank === undefined && state)
-            beginGarenAttack(state, u, target, this.tick, this);
-          const history = state?.garenQVisuals.at(-1);
-          if (
-            qTiming &&
-            history?.stopTick === null &&
-            history.startTick === state?.garenQ?.startTick
-          )
-            history.attacks.push({
+          if (!isChamp) {
+            u.attackTarget = target.id;
+            u.releaseTick = this.tick + Math.round(u.windupTicks / speed);
+            u.nextAttackTick = this.tick + Math.round(u.attackPeriod / speed);
+            u.attackCycle = {
               startTick: this.tick,
-              releaseTick: u.releaseTick,
               endTick: u.nextAttackTick,
-              targetId: target.id,
-              origin: { x: u.x, y: u.y },
-              facing: u.facing,
-              stopTick: null,
-              endReason: null,
-              impact: null,
-              landing: null,
-              silenceEndTick: null,
-            });
+              empowered: false,
+            };
+          } else {
+            const garenQRank =
+              u.champion === 'garen' &&
+              state?.garenQ &&
+              !state.garenQ.consumed &&
+              this.tick < state.garenQ.attackUntil
+                ? state.garenQ.rank
+                : undefined;
+            const qTiming =
+              garenQRank !== undefined ? garenQAttackTimingAtLevel(state!.level) : null;
+            const leonaQ =
+              u.champion === 'leona' && state?.leonaQ && this.tick < state.leonaQ.endTick
+                ? state.leonaQ
+                : null;
+            u.attackTarget = target.id;
+            u.releaseTick =
+              this.tick +
+              (leonaQ
+                ? LEONA_COMBAT_POLICY.daybreakWindupTicks
+                : (qTiming?.windupTicks ?? Math.round(u.windupTicks / speed)));
+            u.nextAttackTick = leonaQ
+              ? u.releaseTick
+              : this.tick + (qTiming?.periodTicks ?? Math.round(u.attackPeriod / speed));
+            if (state) state.castAnimation = null;
+            u.attackCycle = {
+              startTick: this.tick,
+              endTick: leonaQ
+                ? this.tick + LEONA_COMBAT_POLICY.daybreakCycleTicks
+                : u.nextAttackTick,
+              empowered: state !== undefined && this.tick < state.qUntil,
+              ...(garenQRank !== undefined ? { garenQRank, garenQReleaseTick: u.releaseTick } : {}),
+              ...(!isStructureKind(target.kind) &&
+              this.criticalChance(u) > 0 &&
+              this.random.next() < this.criticalChance(u)
+                ? { critical: true as const }
+                : {}),
+            };
+            if (u.champion === 'ahri') beginAhriAttackAudio(this, u, target);
+            if (u.champion === 'leona' && !leonaQ && !u.attackCycle.critical && state?.leonaW)
+              u.attackCycle.leonaEclipse = true;
+            if (leonaQ) {
+              u.attackCycle.leonaQRank = leonaQ.rank;
+              u.attackCycle.leonaQStartTick = leonaQ.startTick;
+              u.attackCycle.leonaQReleaseTick = u.releaseTick;
+              captureDaybreakAttack(state!, leonaQ.startTick, this.tick);
+            }
+            if (u.champion === 'leona' && !leonaQ && state) beginLeonaAttack(this, u, state, target);
+            if (u.champion === 'masteryi' && state) {
+              beginMasterYiAttack(state, u, target, this.tick, this);
+              advancePrimaryTrailRoots(this);
+            }
+            if (u.champion === 'garen' && garenQRank === undefined && state)
+              beginGarenAttack(state, u, target, this.tick, this);
+            const history = u.champion === 'garen' ? state?.garenQVisuals.at(-1) : undefined;
+            if (
+              qTiming &&
+              history?.stopTick === null &&
+              history.startTick === state?.garenQ?.startTick
+            )
+              history.attacks.push({
+                startTick: this.tick,
+                releaseTick: u.releaseTick,
+                endTick: u.nextAttackTick,
+                targetId: target.id,
+                origin: { x: u.x, y: u.y },
+                facing: u.facing,
+                stopTick: null,
+                endReason: null,
+                impact: null,
+                landing: null,
+                silenceEndTick: null,
+              });
+          }
         }
         return;
       }
@@ -6027,36 +6618,47 @@ export class World {
   }
   private move(u: Unit, point: Vec2): void {
     if (!u.speed || u.rootUntil > this.tick) return;
-    if (
-      (!u.pathTarget || distance(u.pathTarget, point) > 90 || !u.path.length) &&
-      this.tick >= u.nextPathTick
-    ) {
-      u.path = this.battlefield.findPath(
-        u,
-        point,
-        u.kind === 'monster' ? MONSTERS[u.monster.species].pathfindingRadius : u.radius,
-        u.team === 'neutral' ? undefined : u.team
-      );
-      u.pathDestination = u.path.at(-1) ?? { x: u.x, y: u.y };
-      u.nextPathTick = this.tick + 12;
-      u.pathTarget = { x: point.x, y: point.y };
+    if (this.tick >= u.nextPathTick) {
+      let repath = !u.pathTarget || !u.path.length;
+      if (!repath) {
+        const pdx = u.pathTarget!.x - point.x;
+        const pdy = u.pathTarget!.y - point.y;
+        const psq = pdx * pdx + pdy * pdy;
+        repath = psq > 8100.0081 || (psq >= 8099.9919 && Math.hypot(pdx, pdy) > 90);
+      }
+      if (repath) {
+        u.path = this.battlefield.findPath(
+          u,
+          point,
+          u.kind === 'monster' ? MONSTERS[u.monster.species].pathfindingRadius : u.radius,
+          u.team === 'neutral' ? undefined : u.team
+        );
+        u.pathDestination = u.path.at(-1) ?? { x: u.x, y: u.y };
+        u.nextPathTick = this.tick + 12;
+        u.pathTarget = { x: point.x, y: point.y };
+      }
     }
+    if (!u.path.length) return;
     let remaining = this.movementSpeed(u) * DT;
+    const isChamp = u.kind === 'champion';
+    const state = isChamp ? this.championStateOf(u) : undefined;
     while (u.path.length && remaining > 0) {
-      const waypoint = u.path[0],
-        d = distance(u, waypoint);
+      const waypoint = u.path[0];
+      const dx = waypoint.x - u.x;
+      const dy = waypoint.y - u.y;
+      const d = Math.hypot(dx, dy);
       if (d === 0) {
         u.path.shift();
         continue;
       }
-      const dir = direction(u, waypoint),
-        amount = Math.min(d, remaining);
-      const state = this.championStateOf(u);
+      const dirX = d > 0.0001 ? dx / d : 0;
+      const dirY = d > 0.0001 ? dy / d : 0;
+      const amount = d < remaining ? d : remaining;
       if (state) state.castAnimation = null;
-      this.finishAttackPresentation(u, 'action');
-      u.x += dir.x * amount;
-      u.y += dir.y * amount;
-      u.facing = Math.atan2(dir.x, dir.y);
+      if (isChamp) this.finishAttackPresentation(u, 'action');
+      u.x += dirX * amount;
+      u.y += dirY * amount;
+      u.facing = Math.atan2(dirX, dirY);
       remaining -= amount;
       if (amount === d) {
         u.x = waypoint.x;
@@ -6067,8 +6669,25 @@ export class World {
   }
   movementSpeed(u: Unit): number {
     if (u.kind !== 'champion') {
-      const haste = u.summonerHealSpeedUntil > this.tick ? 1 + SUMMONER_HEAL.speedBonus : 1;
-      return u.speed * dragonBonusMoveSpeedMultiplier(this, u) * this.slowFactor(u) * haste;
+      const tick = this.tick;
+      const obj = this.riftObjectives;
+      const hasDragon =
+        obj !== null &&
+        u.team !== 'neutral' &&
+        (obj.dragon.stacks[u.team].length > 0 || obj.dragon.soulTeam === u.team);
+      const slowed =
+        u.slowUntil > tick ||
+        (u.charm !== null && u.charm.endTick > tick) ||
+        (u.criticalSlow !== null && tick < u.criticalSlow.endTick) ||
+        u.slows.length > 0;
+      if (!hasDragon && !slowed && u.summonerHealSpeedUntil <= tick) return u.speed;
+      const haste = u.summonerHealSpeedUntil > tick ? 1 + SUMMONER_HEAL.speedBonus : 1;
+      return (
+        u.speed *
+        (hasDragon ? dragonBonusMoveSpeedMultiplier(this, u) : 1) *
+        (slowed ? this.slowFactor(u) : 1) *
+        haste
+      );
     }
     const owner = this.championStateOf(u);
     const q = owner?.garenQ;
@@ -6797,19 +7416,15 @@ export class World {
   private advanceAnimationClocks(): void {
     const tick = this.tick;
     const units = this.units;
+    const unitStats = this.battlefield.unitStats;
+    const obj = this.riftObjectives;
+    const blueDragon =
+      obj !== null && (obj.dragon.stacks.blue.length > 0 || obj.dragon.soulTeam === 'blue');
+    const redDragon =
+      obj !== null && (obj.dragon.stacks.red.length > 0 || obj.dragon.soulTeam === 'red');
     for (let i = 0; i < units.length; i++) {
       const unit = units[i];
       if (isStructureKind(unit.kind) || unit.kind === 'ward') continue;
-      if (unit.champion === 'garen') {
-        const attack = this.garenQAttack(unit);
-        if (
-          attack &&
-          attack.landing === null &&
-          tick === garenQLandingTick(attack) &&
-          (attack.stopTick === null || tick < attack.stopTick)
-        )
-          attack.landing = { tick, point: { x: unit.x, y: unit.y }, facing: unit.facing };
-      }
       const mobileAlive = unit.hp > 0;
       let moving = false;
       if (mobileAlive) {
@@ -6820,13 +7435,254 @@ export class World {
           moving = sq > 0.000100001 || (sq >= 0.000099999 && Math.hypot(dx, dy) > 0.01);
         }
       }
+      // Exact IEEE-754 fast path for non-champion corpses (lane minions & non-scuttler monsters).
+      if (
+        !mobileAlive &&
+        unit.deadAt !== null &&
+        !unit.champion &&
+        !(unit.kind === 'monster' && unit.monster.species === 'scuttler')
+      ) {
+        unit.runClock = null;
+        unit.idleClock = null;
+        const durations = mobileClipDurations(unit);
+        if (durations) {
+          const tl = unit.animationTimeline;
+          const length = durations.death;
+          if (
+            tl !== null &&
+            tl.primary.clip === 'death' &&
+            tl.primary.kind !== 'spawn' &&
+            Number.isFinite(length) &&
+            length >= 0
+          ) {
+            tl.tick = tick;
+            if (tl.transition !== null && tick - 1 >= tl.transition.startTick + ANIMATION_FADE_TICKS)
+              tl.transition = null;
+            const time = Math.max(0, (tick - unit.deadAt) / TICK_RATE);
+            const clamped = time > 0 ? time : 0;
+            const p = tl.primary;
+            p.kind = 'death';
+            p.clip = 'death';
+            p.time = clamped < length ? clamped : length;
+            p.rate = 1;
+            p.loop = false;
+            p.unclampedTime = clamped;
+            p.cut = false;
+            p.settled = time >= 0.08;
+          } else {
+            mobilePose(unit, undefined, tick, 1, durations, 0, false, SCRATCH_MOBILE_POSE);
+            unit.animationTimeline = advanceAnimationTimelineInPlace(
+              tl,
+              SCRATCH_MOBILE_POSE,
+              tick,
+              durations
+            );
+          }
+        }
+        continue;
+      }
+      // Exact IEEE-754 fast path for alive lane minions (run, idle1, and standard attack1).
+      if (mobileAlive && unit.deadAt === null && isLaneMinionKind(unit.kind)) {
+        const cycle = unit.attackCycle;
+        const attacking = cycle !== null && tick < cycle.endTick;
+        if (moving || !attacking) {
+          let clock: { startTick: number; previous: number; current: number };
+          if (moving) {
+            const nominal =
+              (unit.team !== 'neutral' ? unitStats?.[unit.kind]?.[unit.team]?.speed : undefined) ??
+              325;
+            const teamDragon =
+              unit.team === 'blue' ? blueDragon : unit.team === 'red' ? redDragon : false;
+            const moveSpeed =
+              !teamDragon &&
+              unit.slowUntil <= tick &&
+              unit.charm === null &&
+              unit.criticalSlow === null &&
+              unit.slows.length === 0 &&
+              unit.summonerHealSpeedUntil <= tick
+                ? unit.speed
+                : this.movementSpeed(unit);
+            clock = unit.runClock ?? { startTick: tick, previous: 0, current: 0 };
+            clock.previous = clock.current;
+            clock.current += DT * (nominal > 0 ? moveSpeed / nominal : 1);
+            unit.runClock = clock;
+            unit.idleClock = null;
+          } else {
+            unit.runClock = null;
+            clock = unit.idleClock ?? { startTick: tick, previous: 0, current: 0 };
+            clock.previous = clock.current;
+            clock.current += DT;
+            unit.idleClock = clock;
+          }
+          const durations = mobileClipDurations(unit);
+          if (durations) {
+            const clip = moving ? 'run' : 'idle1';
+            const tl = unit.animationTimeline;
+            const length = durations[clip];
+            if (tl !== null && tl.primary.clip === clip && Number.isFinite(length) && length >= 0) {
+              tl.tick = tick;
+              if (
+                tl.transition !== null &&
+                tick - 1 >= tl.transition.startTick + ANIMATION_FADE_TICKS
+              )
+                tl.transition = null;
+              const seconds = clock.previous + (clock.current - clock.previous) * 1;
+              const p = tl.primary;
+              p.kind = moving ? 'run' : 'idle';
+              p.clip = clip;
+              p.time = length > 0 ? seconds % length : 0;
+              p.rate = moving ? (clock.current - clock.previous) * TICK_RATE : 1;
+              p.loop = true;
+              p.unclampedTime = seconds;
+              p.cut = false;
+              p.settled = (tick - clock.startTick + 1) / TICK_RATE >= 0.08;
+            } else {
+              mobilePose(unit, undefined, tick, 1, durations, 0, moving, SCRATCH_MOBILE_POSE);
+              unit.animationTimeline = advanceAnimationTimelineInPlace(
+                tl,
+                SCRATCH_MOBILE_POSE,
+                tick,
+                durations
+              );
+            }
+          }
+          continue;
+        } else if (
+          !cycle.empowered &&
+          !cycle.critical &&
+          cycle.garenQRank === undefined &&
+          cycle.garenQReleaseTick === undefined
+        ) {
+          unit.runClock = null;
+          unit.idleClock = null;
+          const durations = mobileClipDurations(unit);
+          if (durations) {
+            const tl = unit.animationTimeline;
+            const length = durations.attack1;
+            if (
+              tl !== null &&
+              tl.primary.clip === 'attack1' &&
+              Number.isFinite(length) &&
+              length >= 0
+            ) {
+              tl.tick = tick;
+              if (
+                tl.transition !== null &&
+                tick - 1 >= tl.transition.startTick + ANIMATION_FADE_TICKS
+              )
+                tl.transition = null;
+              const rate = length / ((cycle.endTick - cycle.startTick) / TICK_RATE);
+              const age = Math.max(0, (tick - cycle.startTick) / TICK_RATE);
+              const time = age * rate;
+              const clamped = time > 0 ? time : 0;
+              const p = tl.primary;
+              p.kind = 'attack';
+              p.clip = 'attack1';
+              p.time = clamped < length ? clamped : length;
+              p.rate = rate;
+              p.loop = false;
+              p.unclampedTime = clamped;
+              p.cut = false;
+              p.settled = age >= 0.08;
+            } else {
+              mobilePose(unit, undefined, tick, 1, durations, 0, false, SCRATCH_MOBILE_POSE);
+              unit.animationTimeline = advanceAnimationTimelineInPlace(
+                tl,
+                SCRATCH_MOBILE_POSE,
+                tick,
+                durations
+              );
+            }
+          }
+          continue;
+        }
+      }
+      // Exact IEEE-754 fast path for steady-clip alive non-scuttler non-spawning monsters (idle1 / run).
+      if (
+        mobileAlive &&
+        unit.deadAt === null &&
+        unit.kind === 'monster' &&
+        unit.monster.species !== 'scuttler' &&
+        !unit.monster.spawn &&
+        (moving || unit.attackCycle === null || tick >= unit.attackCycle.endTick)
+      ) {
+        let clock: { startTick: number; previous: number; current: number };
+        if (moving) {
+          const nominal = MONSTERS[unit.monster.species].stats.speed;
+          const moveSpeed =
+            unit.slowUntil <= tick &&
+            unit.charm === null &&
+            unit.criticalSlow === null &&
+            unit.slows.length === 0 &&
+            unit.summonerHealSpeedUntil <= tick
+              ? unit.speed
+              : this.movementSpeed(unit);
+          clock = unit.runClock ?? { startTick: tick, previous: 0, current: 0 };
+          clock.previous = clock.current;
+          clock.current += DT * (nominal > 0 ? moveSpeed / nominal : 1);
+          unit.runClock = clock;
+          unit.idleClock = null;
+        } else {
+          unit.runClock = null;
+          clock = unit.idleClock ?? { startTick: tick, previous: 0, current: 0 };
+          clock.previous = clock.current;
+          clock.current += DT;
+          unit.idleClock = clock;
+        }
+        const durations = mobileClipDurations(unit);
+        if (durations) {
+          const clip = moving ? 'run' : 'idle1';
+          const tl = unit.animationTimeline;
+          const length = durations[clip];
+          if (
+            tl !== null &&
+            tl.primary.clip === clip &&
+            tl.primary.kind !== 'spawn' &&
+            Number.isFinite(length) &&
+            length >= 0
+          ) {
+            tl.tick = tick;
+            if (tl.transition !== null && tick - 1 >= tl.transition.startTick + ANIMATION_FADE_TICKS)
+              tl.transition = null;
+            const seconds = clock.previous + (clock.current - clock.previous) * 1;
+            const p = tl.primary;
+            p.kind = moving ? 'run' : 'idle';
+            p.clip = clip;
+            p.time = length > 0 ? seconds % length : 0;
+            p.rate = moving ? (clock.current - clock.previous) * TICK_RATE : 1;
+            p.loop = true;
+            p.unclampedTime = seconds;
+            p.cut = false;
+            p.settled = (tick - clock.startTick + 1) / TICK_RATE >= 0.08;
+          } else {
+            mobilePose(unit, undefined, tick, 1, durations, 0, moving, SCRATCH_MOBILE_POSE);
+            unit.animationTimeline = advanceAnimationTimelineInPlace(
+              tl,
+              SCRATCH_MOBILE_POSE,
+              tick,
+              durations
+            );
+          }
+        }
+        continue;
+      }
+      if (unit.champion === 'garen') {
+        const attack = this.garenQAttack(unit);
+        if (
+          attack &&
+          attack.landing === null &&
+          tick === garenQLandingTick(attack) &&
+          (attack.stopTick === null || tick < attack.stopTick)
+        )
+          attack.landing = { tick, point: { x: unit.x, y: unit.y }, facing: unit.facing };
+      }
       if (moving) {
         const nominal =
           (unit.champion === 'leona'
             ? LEONA_NOMINAL_SPEED
             : unit.kind === 'monster'
               ? MONSTERS[unit.monster.species].stats.speed
-              : this.battlefield.unitStats?.[unit.kind]?.[unit.team]?.speed) ?? 325;
+              : unitStats?.[unit.kind]?.[unit.team]?.speed) ?? 325;
         const clock = unit.runClock ?? { startTick: tick, previous: 0, current: 0 };
         clock.previous = clock.current;
         clock.current += DT * (nominal > 0 ? this.movementSpeed(unit) / nominal : 1);
@@ -6862,13 +7718,15 @@ export class World {
         unit.idleClock = clock;
       } else unit.idleClock = null;
       const durations = mobileClipDurations(unit);
-      if (durations)
-        unit.animationTimeline = advanceAnimationTimeline(
+      if (durations) {
+        mobilePose(unit, state, tick, 1, durations, 0, moving, SCRATCH_MOBILE_POSE);
+        unit.animationTimeline = advanceAnimationTimelineInPlace(
           unit.animationTimeline,
-          mobilePose(unit, state, tick, 1, durations, 0, moving),
+          SCRATCH_MOBILE_POSE,
           tick,
           durations
         );
+      }
       if (unit.champion === 'masteryi') resolvePassiveTrailMarkers(this, unit);
     }
   }
@@ -6896,45 +7754,68 @@ export class World {
     advanceAlphaContacts(this);
   }
   private advanceImpactVisuals(): void {
-    advanceBaronAttackContacts(this);
-    this.advanceMasterYiImpactVisuals();
-    advanceSolarVisuals(this);
-    advanceZenithVisuals(this);
-    advanceEclipseVisuals(this);
-    advanceDaybreakVisuals(this);
-    advanceSunlightVisuals(this);
-    advanceGarenAttackPoses(this);
-    advanceLeonaAttacks(this);
-    advanceLeonaDeaths(this);
-    advanceLuxEHits(this);
-    if (this.luxImpactVisuals.length || this.luxIlluminationVisuals.length)
-      for (const visual of [...this.luxImpactVisuals, ...this.luxIlluminationVisuals]) {
-      const target = this.unit(visual.targetId);
-      const previous = visual.frames.at(-1)!;
-      const attached = visual.detachedTick === null && target;
-      const frame = attached
-        ? this.captureImpactFrame(target)
-        : { ...structuredClone(previous), tick: this.tick };
-      if (visual.detachedTick === null && (!target || !this.alive(target)))
-        visual.detachedTick = this.tick;
-      // Contact is discovered before damage; finalize even the first frame after
-      // animation clocks and recall placement have reached this tick's endpoint.
-      if (previous.tick === this.tick) visual.frames[visual.frames.length - 1] = frame;
-      else visual.frames.push(frame);
+    if (this.baronAttackVisuals.length) advanceBaronAttackContacts(this);
+    const pool = this.unitLookup;
+    if (!pool || pool.hasMasterYi) this.advanceMasterYiImpactVisuals();
+    if (!pool || pool.hasLeona) {
+      advanceSolarVisuals(this);
+      advanceZenithVisuals(this);
+      advanceEclipseVisuals(this);
+      advanceDaybreakVisuals(this);
+      advanceLeonaAttacks(this);
+      advanceLeonaDeaths(this);
+    }
+    if (this.sunlightVisuals.length) advanceSunlightVisuals(this);
+    if (!pool || pool.hasGaren) advanceGarenAttackPoses(this);
+    if (this.singularities.length) advanceLuxEHits(this);
+    if (this.luxImpactVisuals.length) {
+      for (let i = 0; i < this.luxImpactVisuals.length; i++) {
+        const visual = this.luxImpactVisuals[i];
+        const target = this.unit(visual.targetId);
+        const previous = visual.frames.at(-1)!;
+        const attached = visual.detachedTick === null && target;
+        const frame = attached
+          ? this.captureImpactFrame(target)
+          : clonePoseFrame(previous, this.tick);
+        if (visual.detachedTick === null && (!target || !this.alive(target)))
+          visual.detachedTick = this.tick;
+        if (previous.tick === this.tick) visual.frames[visual.frames.length - 1] = frame;
+        else visual.frames.push(frame);
+      }
+    }
+    if (this.luxIlluminationVisuals.length) {
+      for (let i = 0; i < this.luxIlluminationVisuals.length; i++) {
+        const visual = this.luxIlluminationVisuals[i];
+        const target = this.unit(visual.targetId);
+        const previous = visual.frames.at(-1)!;
+        const attached = visual.detachedTick === null && target;
+        const frame = attached
+          ? this.captureImpactFrame(target)
+          : clonePoseFrame(previous, this.tick);
+        if (visual.detachedTick === null && (!target || !this.alive(target)))
+          visual.detachedTick = this.tick;
+        // Contact is discovered before damage; finalize even the first frame after
+        // animation clocks and recall placement have reached this tick's endpoint.
+        if (previous.tick === this.tick) visual.frames[visual.frames.length - 1] = frame;
+        else visual.frames.push(frame);
+      }
     }
   }
   private advanceProjectiles(unseen: Map<Team, Set<number>> | null): void {
     if (this.pendingAttackProjectiles.length) {
-      const pending: Projectile[] = [];
-      for (const p of this.pendingAttackProjectiles) {
+      let write = 0;
+      const pending = this.pendingAttackProjectiles;
+      for (let i = 0; i < pending.length; i++) {
+        const p = pending[i];
         const target = p.target === null ? undefined : this.unit(p.target);
-        if (!target || !this.alive(target)) continue;
+        if (!target || target.hp <= 0) continue;
         if (p.launchTick! <= this.tick) this.projectiles.push(p);
-        else pending.push(p);
+        else pending[write++] = p;
       }
-      this.pendingAttackProjectiles = pending;
+      pending.length = write;
     }
-    const survivors: Projectile[] = [];
+    const survivors = this.projectileScratch;
+    survivors.length = 0;
     let visualIds: Set<number> | null = null;
     if (
       this.luxAttackVisuals.length ||
@@ -6960,6 +7841,7 @@ export class World {
     const visualFrames = visualIds
       ? new Map<number, { tick: number; x: number; y: number; facing: number }>()
       : null;
+    const hasAhriAudio = this.ahriAttackAudio.length > 0;
     for (let pi = 0; pi < this.projectiles.length; pi++) {
       const p = this.projectiles[pi];
       p.previous.x = p.x;
@@ -6979,10 +7861,17 @@ export class World {
       const target = p.target === null ? undefined : this.unit(p.target);
       if (p.target !== null) {
         if (!target || !this.targetable(target)) {
-          finishAhriAttackAudio(this, p, p, 'lost-target');
+          if (hasAhriAudio) finishAhriAttackAudio(this, p, p, 'lost-target');
           continue;
         }
-        p.direction = direction(p, target);
+        const d = Math.hypot(p.x - target.x, p.y - target.y);
+        if (d > 0.0001) {
+          p.direction.x = (target.x - p.x) / d;
+          p.direction.y = (target.y - p.y) / d;
+        } else {
+          p.direction.x = 0;
+          p.direction.y = 0;
+        }
       }
       let stepDistance = p.speed * DT;
       if (p.type === 'ultimate') {
@@ -6995,16 +7884,18 @@ export class World {
         p.speed = Math.min(ASHE_R.maximumSpeed, p.speed + ASHE_R.acceleration * DT);
       }
       const travel = Math.min(stepDistance, p.remaining);
-      const end = { x: p.x + p.direction.x * travel, y: p.y + p.direction.y * travel };
+      const endX = p.x + p.direction.x * travel;
+      const endY = p.y + p.direction.y * travel;
       if (visualIds?.has(p.id))
         visualFrames!.set(p.id, {
           tick: this.tick,
-          ...end,
+          x: endX,
+          y: endY,
           facing: Math.atan2(p.direction.x, p.direction.y),
         });
       if (p.type === 'hawkshot') {
-        p.x = end.x;
-        p.y = end.y;
+        p.x = endX;
+        p.y = endY;
         p.remaining = Math.max(0, p.remaining - travel);
         if (p.remaining > 1e-8) survivors.push(p);
         else {
@@ -7051,10 +7942,10 @@ export class World {
         continue;
       }
       if (p.type === 'zenith') {
-        const minX = p.x < end.x ? p.x : end.x,
-          maxX = p.x > end.x ? p.x : end.x;
-        const minY = p.y < end.y ? p.y : end.y,
-          maxY = p.y > end.y ? p.y : end.y;
+        const minX = p.x < endX ? p.x : endX,
+          maxX = p.x > endX ? p.x : endX;
+        const minY = p.y < endY ? p.y : endY,
+          maxY = p.y > endY ? p.y : endY;
         const hits: { unit: Unit; t: number }[] = [];
         for (let i = 0; i < this.units.length; i++) {
           const unit = this.units[i];
@@ -7070,12 +7961,13 @@ export class World {
           if (unit.x < minX - r || unit.x > maxX + r || unit.y < minY - r || unit.y > maxY + r)
             continue;
           if (p.zenith!.hits.includes(unit.id) || !this.targetable(unit)) continue;
-          const t = sweepCircle(p, end, unit, r);
+          const t = sweepCircleXY(p.x, p.y, endX, endY, unit.x, unit.y, r);
           if (t !== null) hits.push({ unit, t });
         }
         if (hits.length > 1) hits.sort((a, b) => a.t - b.t || a.unit.id - b.unit.id);
+        const endPt = hits.length ? { x: endX, y: endY } : null;
         for (const { unit, t } of hits) {
-          if (source) contactZenithVisual(this, source, p, unit, t, end);
+          if (source) contactZenithVisual(this, source, p, unit, t, endPt!);
           p.zenith!.hits.push(unit.id);
           if (unit.kind === 'champion') p.zenith!.lastChampionId = unit.id;
           if (source) {
@@ -7083,8 +7975,8 @@ export class World {
             this.applySunlight(source, unit);
           }
         }
-        p.x = end.x;
-        p.y = end.y;
+        p.x = endX;
+        p.y = endY;
         p.remaining = Math.max(0, p.remaining - travel);
         if (source) captureZenithFlightFrame(this, source, p);
         if (p.remaining > 1e-8) survivors.push(p);
@@ -7096,10 +7988,10 @@ export class World {
         continue;
       }
       if (p.type === 'charm') {
-        const minX = p.x < end.x ? p.x : end.x,
-          maxX = p.x > end.x ? p.x : end.x;
-        const minY = p.y < end.y ? p.y : end.y,
-          maxY = p.y > end.y ? p.y : end.y;
+        const minX = p.x < endX ? p.x : endX,
+          maxX = p.x > endX ? p.x : endX;
+        const minY = p.y < endY ? p.y : endY,
+          maxY = p.y > endY ? p.y : endY;
         let hitUnit: Unit | undefined;
         let hitT = Infinity;
         for (let i = 0; i < this.units.length; i++) {
@@ -7115,14 +8007,14 @@ export class World {
           const r = p.radius + u.radius;
           if (u.x < minX - r || u.x > maxX + r || u.y < minY - r || u.y > maxY + r) continue;
           if (!this.targetable(u)) continue;
-          const t = sweepCircle(p, end, u, r);
+          const t = sweepCircleXY(p.x, p.y, endX, endY, u.x, u.y, r);
           if (t !== null && (t < hitT || (t === hitT && hitUnit && u.id < hitUnit.id))) {
             hitUnit = u;
             hitT = t;
           }
         }
         if (hitUnit) {
-          const contact = { x: p.x + (end.x - p.x) * hitT, y: p.y + (end.y - p.y) * hitT };
+          const contact = { x: p.x + (endX - p.x) * hitT, y: p.y + (endY - p.y) * hitT };
           endEVisualFlight(this, p, contact, 'hit', hitUnit);
           stopCharmAudio(this, p, contact, hitUnit.id);
           if (source) {
@@ -7131,8 +8023,8 @@ export class World {
             if (applied) attachEVisualBuff(this, p, hitUnit);
           }
         } else {
-          p.x = end.x;
-          p.y = end.y;
+          p.x = endX;
+          p.y = endY;
           p.remaining = Math.max(0, p.remaining - travel);
           sampleEVisualFlight(this, p);
           if (p.remaining > 1e-8) survivors.push(p);
@@ -7144,10 +8036,10 @@ export class World {
         continue;
       }
       if (p.type === 'binding') {
-        const minX = p.x < end.x ? p.x : end.x,
-          maxX = p.x > end.x ? p.x : end.x;
-        const minY = p.y < end.y ? p.y : end.y,
-          maxY = p.y > end.y ? p.y : end.y;
+        const minX = p.x < endX ? p.x : endX,
+          maxX = p.x > endX ? p.x : endX;
+        const minY = p.y < endY ? p.y : endY,
+          maxY = p.y > endY ? p.y : endY;
         const hits: { unit: Unit; t: number }[] = [];
         for (let i = 0; i < this.units.length; i++) {
           const u = this.units[i];
@@ -7161,11 +8053,12 @@ export class World {
           const r = p.radius + u.radius;
           if (u.x < minX - r || u.x > maxX + r || u.y < minY - r || u.y > maxY + r) continue;
           if (p.bindingHits!.includes(u.id) || !this.targetable(u)) continue;
-          const t = sweepCircle(p, end, u, r);
+          const t = sweepCircleXY(p.x, p.y, endX, endY, u.x, u.y, r);
           if (t !== null) hits.push({ unit: u, t });
         }
         if (hits.length > 1) hits.sort((a, b) => a.t - b.t || a.unit.id - b.unit.id);
-        let stopPoint = end;
+        let stopX = endX,
+          stopY = endY;
         for (const { unit, t } of hits) {
           p.bindingHits!.push(unit.id);
           if (source) {
@@ -7175,12 +8068,13 @@ export class World {
             this.applyIllumination(source, unit);
           }
           if (p.bindingHits!.length === LUX_BINDING.maximumTargets) {
-            stopPoint = { x: p.x + (end.x - p.x) * t, y: p.y + (end.y - p.y) * t };
+            stopX = p.x + (endX - p.x) * t;
+            stopY = p.y + (endY - p.y) * t;
             break;
           }
         }
-        p.x = end.x;
-        p.y = end.y;
+        p.x = endX;
+        p.y = endY;
         p.remaining = Math.max(0, p.remaining - travel);
         if (p.bindingHits!.length < LUX_BINDING.maximumTargets && p.remaining > 1e-8)
           survivors.push(p);
@@ -7190,7 +8084,7 @@ export class World {
             sourceId: p.source,
             team: p.team,
             origin: { ...p.origin! },
-            point: { ...stopPoint },
+            point: { x: stopX, y: stopY },
             launchTick: p.launchTick!,
             stopTick: this.tick,
             variant: p.bindingAudioVariant!,
@@ -7207,17 +8101,17 @@ export class World {
           (p.type !== 'ultimate' || target.kind === 'champion' || target.kind === 'dummy') &&
           (p.type === 'attack' || (!isStructureKind(target.kind) && target.kind !== 'ward'))
         ) {
-          const t = sweepCircle(p, end, target, p.radius + target.radius);
+          const t = sweepCircleXY(p.x, p.y, endX, endY, target.x, target.y, p.radius + target.radius);
           if (t !== null) {
             contact = target;
             first = t;
           }
         }
       } else {
-        const minX = p.x < end.x ? p.x : end.x,
-          maxX = p.x > end.x ? p.x : end.x;
-        const minY = p.y < end.y ? p.y : end.y,
-          maxY = p.y > end.y ? p.y : end.y;
+        const minX = p.x < endX ? p.x : endX,
+          maxX = p.x > endX ? p.x : endX;
+        const minY = p.y < endY ? p.y : endY,
+          maxY = p.y > endY ? p.y : endY;
         for (let i = 0; i < this.units.length; i++) {
           const u = this.units[i];
           if (u.hp <= 0 || u.team === p.team) continue;
@@ -7226,7 +8120,7 @@ export class World {
           const r = p.radius + u.radius;
           if (u.x < minX - r || u.x > maxX + r || u.y < minY - r || u.y > maxY + r) continue;
           if (!this.targetable(u)) continue;
-          const t = sweepCircle(p, end, u, r);
+          const t = sweepCircleXY(p.x, p.y, endX, endY, u.x, u.y, r);
           if (t !== null && t < first) {
             contact = u;
             first = t;
@@ -7234,18 +8128,18 @@ export class World {
         }
       }
       if (contact) {
-        if (source)
+        if (hasAhriAudio && source)
           finishAhriAttackAudio(
             this,
             p,
-            { x: p.x + (end.x - p.x) * first, y: p.y + (end.y - p.y) * first },
+            { x: p.x + (endX - p.x) * first, y: p.y + (endY - p.y) * first },
             'hit'
           );
         if (visualIds?.has(p.id))
           visualFrames!.set(p.id, {
             tick: this.tick,
-            x: p.x + (end.x - p.x) * first,
-            y: p.y + (end.y - p.y) * first,
+            x: p.x + (endX - p.x) * first,
+            y: p.y + (endY - p.y) * first,
             facing: Math.atan2(p.direction.x, p.direction.y),
           });
         if (source && (p.volleyId === null || !this.volleyHits[p.volleyId]?.includes(contact.id))) {
@@ -7267,10 +8161,14 @@ export class World {
               frames: [this.captureImpactFrame(contact)],
             });
           }
-          const level = this.championState(source.id)?.level ?? 1;
+          const isAshe = source.champion === 'ashe';
+          const level =
+            isAshe || p.type === 'ultimate' ? (this.championStateOf(source)?.level ?? 1) : 1;
           const slow =
-            ASHE_PASSIVE.slowAtLevel1 +
-            ((ASHE_PASSIVE.slowAtLevel18 - ASHE_PASSIVE.slowAtLevel1) * (level - 1)) / 17;
+            isAshe || p.type === 'ultimate'
+              ? ASHE_PASSIVE.slowAtLevel1 +
+                ((ASHE_PASSIVE.slowAtLevel18 - ASHE_PASSIVE.slowAtLevel1) * (level - 1)) / 17
+              : 0;
           if (p.volleyId !== null) (this.volleyHits[p.volleyId] ??= []).push(contact.id);
           if (p.type === 'attack' && (p.flurryShot ?? 0) === 0)
             this.hitBasicAttack(source, contact, p.damage);
@@ -7284,11 +8182,11 @@ export class World {
               'area'
             );
           if (
-            source.champion === 'ashe' &&
+            isAshe &&
             !this.controlImmune(contact, 'slow') &&
             !(
               contact.champion === 'masteryi' &&
-              activeHighlander(this.championState(contact.id), this.tick)
+              activeHighlander(this.championStateOf(contact), this.tick)
             ) &&
             !isStructureKind(contact.kind) &&
             contact.kind !== 'ward' &&
@@ -7348,7 +8246,7 @@ export class World {
                 !this.controlImmune(victim, 'slow') &&
                 !(
                   victim.champion === 'masteryi' &&
-                  activeHighlander(this.championState(victim.id), this.tick)
+                  activeHighlander(this.championStateOf(victim), this.tick)
                 )
               ) {
                 victim.slowMultiplier = 1 - slow;
@@ -7367,13 +8265,20 @@ export class World {
           }
         }
       } else if (p.remaining - travel > 1e-8) {
-        p.x = end.x;
-        p.y = end.y;
+        p.x = endX;
+        p.y = endY;
         p.remaining -= travel;
         survivors.push(p);
-      } else finishAhriAttackAudio(this, p, end, 'range');
+      } else if (hasAhriAudio) finishAhriAttackAudio(this, p, { x: endX, y: endY }, 'range');
     }
-    this.projectiles = this.winner ? [] : survivors;
+    if (this.winner) {
+      this.projectiles.length = 0;
+      survivors.length = 0;
+    } else {
+      this.projectileScratch = this.projectiles;
+      this.projectileScratch.length = 0;
+      this.projectiles = survivors;
+    }
     if (visualFrames || this.baronAttackVisuals.length)
       this.advanceAttackVisuals(visualFrames ?? new Map());
   }
@@ -7439,14 +8344,19 @@ export class World {
     }
   }
   attackSpeedMultiplier(source: Unit, target: Unit | undefined): number {
-    const state = this.championState(source.id);
+    if (source.kind !== 'champion') {
+      if (source.kind === 'siege' && target?.kind === 'turret' && target.structure?.lane === 'mid')
+        return 1 + (this.battlefield.siegeMidTurretAttackSpeedBonus ?? 0);
+      return 1;
+    }
+    const state = this.championStateOf(source);
     let extraRatio = 0;
     if (state && source.champion) {
       extraRatio +=
         itemBonusAttackSpeed(state) +
         runeBonusAttackSpeed(state) +
         milestone6BonusAttackSpeed(this, state) +
-        (source.team !== 'neutral' ? dragonBonusAttackSpeed(this, source.team) : 0);
+        dragonBonusAttackSpeed(this, source.team);
     }
     const extraBonus =
       state && source.champion && extraRatio > 0
@@ -7465,8 +8375,6 @@ export class World {
       const bonus = ASHE_Q.attackSpeedRatio * asheFocusValues(state.spellRanks.q).bonusAttackSpeed;
       return 1 + (bonus * source.attackPeriod) / TICK_RATE + extraBonus;
     }
-    if (source.kind === 'siege' && target?.kind === 'turret' && target.structure?.lane === 'mid')
-      return 1 + (this.battlefield.siegeMidTurretAttackSpeedBonus ?? 0);
     return 1 + extraBonus;
   }
   private releaseFinalSpark(source: Unit, origin: Vec2, point: Vec2, raw: number): void {
@@ -7728,27 +8636,29 @@ export class World {
   }
   /** A burn outlives its holder's buff/death. Refresh preserves its pulse phase. */
   private advanceCinderBurns(): void {
-    for (const target of this.units) {
+    const units = this.units;
+    const tick = this.tick;
+    for (let i = 0; i < units.length; i++) {
+      const target = units[i];
       const burn = target.cinderBurn;
       if (!burn) continue;
       const source = this.unit(burn.sourceId);
       if (
         !source ||
-        !this.alive(target) ||
-        this.tick > burn.endTick ||
+        target.hp <= 0 ||
+        tick > burn.endTick ||
         (target.kind === 'monster' && target.monster.phase === 'returning')
       ) {
         target.cinderBurn = null;
         continue;
       }
-      if (this.tick >= burn.nextTick) {
+      if (tick >= burn.nextTick) {
         burn.nextTick =
           burn.phaseTick +
-          (Math.floor((this.tick - burn.phaseTick) / CINDER_BURN_INTERVAL) + 1) *
-            CINDER_BURN_INTERVAL;
+          (Math.floor((tick - burn.phaseTick) / CINDER_BURN_INTERVAL) + 1) * CINDER_BURN_INTERVAL;
         this.damage(source, target, burn.damagePerTick, 'true', 'proc');
       }
-      if (this.tick >= burn.endTick) target.cinderBurn = null;
+      if (tick >= burn.endTick) target.cinderBurn = null;
     }
   }
   /** One support hop from direct contributors; see docs/SUMMONER-HEAL.md. */
@@ -9829,17 +10739,25 @@ export class World {
     championId = this.player.id
   ): { cost: number; consumed: number[] } | null {
     const state = this.championState(championId);
-    const item = ITEMS.find((entry) => entry.id === itemId);
+    const item = ITEMS_BY_ID.get(itemId);
     if (!state || !item) return null;
     const consumed: number[] = [];
     let cost: number = item.price;
-    for (const component of ITEM_RECIPES[itemId] ?? []) {
-      const slot = state.inventory.findIndex(
-        (id, index) => id === component && !consumed.includes(index)
-      );
-      if (slot < 0) continue;
-      consumed.push(slot);
-      cost -= ITEMS.find((entry) => entry.id === component)!.price;
+    const components = ITEM_RECIPES[itemId];
+    if (components) {
+      for (let ci = 0; ci < components.length; ci++) {
+        const component = components[ci];
+        let slot = -1;
+        for (let idx = 0; idx < state.inventory.length; idx++) {
+          if (state.inventory[idx] === component && !consumed.includes(idx)) {
+            slot = idx;
+            break;
+          }
+        }
+        if (slot < 0) continue;
+        consumed.push(slot);
+        cost -= ITEMS_BY_ID.get(component)!.price;
+      }
     }
     return { cost, consumed };
   }
@@ -9854,7 +10772,7 @@ export class World {
     const state = this.championState(championId);
     const champion = this.unit(championId);
     if (!state || !champion || champion.kind !== 'champion') return 'Unknown champion';
-    const item = ITEMS.find((i) => i.id === itemId);
+    const item = ITEMS_BY_ID.get(itemId);
     if (!item) return 'Unknown item';
     if (distance(champion, this.battlefield.spawns[champion.team]) > 400 && champion.hp > 0)
       return 'Return to your fountain to purchase items';
@@ -9893,41 +10811,49 @@ export class World {
     return null;
   }
   abilityPower(u: Unit = this.hero): number {
-    const state = this.championState(u.id);
-    const inventory = state?.inventory ?? [];
+    const state = this.championStateOf(u);
+    const inventory = state?.inventory;
     const runeAp = state && u.champion ? runeAdaptiveStats(this, u, state).bonusAp : 0;
-    const flat =
-      inventory.reduce<number>(
-        (total, id) => total + (ITEMS.find((item) => item.id === id)?.abilityPower ?? 0),
-        0
-      ) + runeAp;
+    let invAp = 0;
+    let hasDeathcap = false;
+    if (inventory) {
+      for (let i = 0; i < inventory.length; i++) {
+        const id = inventory[i];
+        if (!id) continue;
+        if (id === 'deathcap') hasDeathcap = true;
+        invAp += ITEMS_BY_ID.get(id)?.abilityPower ?? 0;
+      }
+    }
+    const flat = invAp + runeAp;
     const dragonMult =
       u.team !== 'neutral' && this.riftObjectives ? dragonOffenseMultiplier(this, u.team) : 1;
-    return statPrecision(
-      flat * dragonMult * (inventory.includes('deathcap') ? 1 + DEATHCAP_AP_AMPLIFICATION : 1)
-    );
+    return statPrecision(flat * dragonMult * (hasDeathcap ? 1 + DEATHCAP_AP_AMPLIFICATION : 1));
   }
   criticalChance(u: Unit = this.hero): number {
-    const inventory = this.championState(u.id)?.inventory ?? [];
-    return Math.min(
-      1,
-      statPrecision(
-        inventory.reduce<number>((sum, id) => {
-          const item = ITEMS.find((entry) => entry.id === id);
-          return sum + (item && 'criticalChance' in item ? (item.criticalChance ?? 0) : 0);
-        }, 0)
-      )
-    );
+    const inventory = this.championStateOf(u)?.inventory;
+    if (!inventory || inventory.length === 0) return 0;
+    let sum = 0;
+    for (let i = 0; i < inventory.length; i++) {
+      const id = inventory[i];
+      if (!id) continue;
+      const item = ITEMS_BY_ID.get(id);
+      if (item && 'criticalChance' in item) sum += item.criticalChance ?? 0;
+    }
+    return Math.min(1, statPrecision(sum));
   }
   /** Modifier for a non-structure attack; excludes on-hit and ability damage. */
   basicAttackDamageMultiplier(u: Unit = this.hero, critical = false): number {
-    const inventory = this.championState(u.id)?.inventory ?? [];
-    const bonus = statPrecision(
-      inventory.reduce<number>((sum, id) => {
-        const item = ITEMS.find((entry) => entry.id === id);
-        return sum + (item && 'bonusCriticalDamage' in item ? (item.bonusCriticalDamage ?? 0) : 0);
-      }, 0)
-    );
+    const inventory = this.championStateOf(u)?.inventory;
+    let bonusSum = 0;
+    if (inventory) {
+      for (let i = 0; i < inventory.length; i++) {
+        const id = inventory[i];
+        if (!id) continue;
+        const item = ITEMS_BY_ID.get(id);
+        if (item && 'bonusCriticalDamage' in item) bonusSum += item.bonusCriticalDamage ?? 0;
+      }
+    }
+    const bonus = statPrecision(bonusSum);
     if (u.champion === 'ashe')
       return statPrecision(
         CRITICAL_ATTACKS.asheBaseMultiplier +
@@ -9969,7 +10895,7 @@ export class World {
     if (error) return error;
     const state = this.championState(championId)!;
     const champion = this.unit(championId)!;
-    const item = ITEMS.find((entry) => entry.id === itemId)!;
+    const item = ITEMS_BY_ID.get(itemId)!;
     const plan = this.purchasePlan(itemId, championId)!;
     const kind = companionItemKind(itemId);
     if (this.battlefield.publicRift && !champion.ai) {
@@ -9993,7 +10919,7 @@ export class World {
       mana: number = 'mana' in item ? (item.mana ?? 0) : 0,
       speed: number = item.speed;
     for (const slot of plan.consumed) {
-      const component = ITEMS.find((entry) => entry.id === state.inventory[slot])!;
+      const component = ITEMS_BY_ID.get(state.inventory[slot]!)!;
       armor -= component.armor;
       magicResist -= component.magicResist;
       damage -= component.damage;
@@ -10054,7 +10980,7 @@ export class World {
       return 'Choose an owned item';
     if (distance(champion, this.battlefield.spawns[champion.team]) > 400 && this.alive(champion))
       return 'Return to your fountain to sell items';
-    const item = ITEMS.find((entry) => entry.id === state.inventory[slot]);
+    const item = state.inventory[slot] ? ITEMS_BY_ID.get(state.inventory[slot]!) : undefined;
     if (!item) return 'Unknown item';
     if (companionItemKind(item.id)) return 'Jungle companions cannot be sold';
     if (this.battlefield.publicRift && !champion.ai) {
@@ -10125,7 +11051,12 @@ export class World {
       ...fields
     } = state;
     Object.assign(world, fields);
-    world.championRecords = new Map([state.player, ...otherChampions].map((p) => [p.id, p]));
+    const championRecords = new Map<number, PlayerState>();
+    championRecords.set(state.player.id, state.player);
+    for (let i = 0; i < otherChampions.length; i++) {
+      championRecords.set(otherChampions[i].id, otherChampions[i]);
+    }
+    world.championRecords = championRecords;
     world.random.state = randomState;
     // Presentation events are transient; replaying them would repeat sounds and combat text.
     world.events = [];

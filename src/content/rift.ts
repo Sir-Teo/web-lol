@@ -117,6 +117,8 @@ export function createRift(grid: NavGrid, layout: RiftLayout): Battlefield {
   };
 }
 
+const HEX_LUT: string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+
 export async function loadRiftBattlefield(): Promise<Battlefield> {
   const responses = await Promise.all(
     ['rift-nav.json', 'rift-nav.bin', 'rift-layout.json'].map((name) =>
@@ -125,12 +127,18 @@ export async function loadRiftBattlefield(): Promise<Battlefield> {
   );
   if (responses.some((response) => !response.ok))
     throw new Error('Rift gameplay data could not be loaded');
-  const metadata = await responses[0].json(),
-    bytes = await responses[1].arrayBuffer(),
-    layout = (await responses[2].json()) as RiftLayout;
-  const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))]
-    .map((value) => value.toString(16).padStart(2, '0'))
-    .join('');
+  const [metadata, bytes, layout] = (await Promise.all([
+    responses[0].json(),
+    responses[1].arrayBuffer(),
+    responses[2].json(),
+  ])) as [
+    ConstructorParameters<typeof NavGrid>[0] & { output: { sha256: string } },
+    ArrayBuffer,
+    RiftLayout,
+  ];
+  const digestBytes = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  let digest = '';
+  for (let i = 0; i < digestBytes.length; i++) digest += HEX_LUT[digestBytes[i]];
   if (digest !== metadata.output.sha256)
     throw new Error('Rift navigation failed its integrity check');
   return createRift(new NavGrid(metadata, bytes), layout);

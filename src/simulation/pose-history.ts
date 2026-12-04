@@ -6,7 +6,35 @@ import {
 } from '../content/structure-animation';
 import { structurePose } from '../render/structure-pose';
 import { cloneAnimationTimeline, validAnimationTimeline } from './animation-timeline';
-import { isStructureKind, type LuxImpactFrame, type Unit } from './types';
+import { isStructureKind, type LuxImpactFrame, type Order, type Team, type Unit } from './types';
+
+export function clonePoseFrame<
+  T extends LuxImpactFrame & { audience?: Team[]; areaAudience?: Team[] },
+>(frame: T, tick: number = frame.tick): T {
+  const copy = { ...frame };
+  copy.tick = tick;
+  copy.animationTimeline = cloneAnimationTimeline(frame.animationTimeline);
+  copy.structurePose = frame.structurePose ? { ...frame.structurePose } : null;
+  if (frame.audience) copy.audience = [...frame.audience];
+  if (frame.areaAudience) copy.areaAudience = [...frame.areaAudience];
+  return copy;
+}
+
+export function clonePointFrame<
+  T extends { tick: number; audience?: Team[]; point?: { x: number; y: number } },
+>(frame: T, tick: number = frame.tick): T {
+  const copy = { ...frame };
+  copy.tick = tick;
+  if (frame.point) copy.point = { x: frame.point.x, y: frame.point.y };
+  if (frame.audience) copy.audience = [...frame.audience];
+  return copy;
+}
+
+export function cloneOrder(order: Order): Order {
+  if (order.type === 'idle') return { type: 'idle' };
+  if (order.type === 'attack') return { type: 'attack', target: order.target };
+  return { type: order.type, point: { x: order.point.x, y: order.point.y } };
+}
 
 /** Called again after animation/recall placement to finalize a contact tick. */
 export function capturePoseFrame(target: Unit, tick: number): LuxImpactFrame {
@@ -67,12 +95,63 @@ export function validPoseFrame(
   );
 }
 
+export function sameStructurePose(
+  a: LuxImpactFrame['structurePose'],
+  b: LuxImpactFrame['structurePose']
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.kind === b.kind && a.clip === b.clip && a.time === b.time && a.loop === b.loop;
+}
+
+export function sameAnimationTimeline(
+  a: LuxImpactFrame['animationTimeline'],
+  b: LuxImpactFrame['animationTimeline']
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.tick !== b.tick) return false;
+  const ap = a.primary;
+  const bp = b.primary;
+  if (
+    ap.kind !== bp.kind ||
+    ap.clip !== bp.clip ||
+    ap.time !== bp.time ||
+    ap.rate !== bp.rate ||
+    ap.loop !== bp.loop ||
+    ap.unclampedTime !== bp.unclampedTime ||
+    ap.cut !== bp.cut ||
+    ap.settled !== bp.settled
+  )
+    return false;
+  const at = a.transition;
+  const bt = b.transition;
+  if (at === bt) return true;
+  if (!at || !bt || at.startTick !== bt.startTick) return false;
+  const ao = at.outgoing;
+  const bo = bt.outgoing;
+  if (ao.length !== bo.length) return false;
+  for (let i = 0; i < ao.length; i++) {
+    const x = ao[i];
+    const y = bo[i];
+    if (
+      x.clip !== y.clip ||
+      x.time !== y.time ||
+      x.rate !== y.rate ||
+      x.loop !== y.loop ||
+      x.unclampedTime !== y.unclampedTime ||
+      x.weight !== y.weight
+    )
+      return false;
+  }
+  return true;
+}
+
 export function samePose(a: LuxImpactFrame, b: LuxImpactFrame): boolean {
   return (
     a.x === b.x &&
     a.y === b.y &&
     a.facing === b.facing &&
-    JSON.stringify(a.animationTimeline) === JSON.stringify(b.animationTimeline) &&
-    JSON.stringify(a.structurePose) === JSON.stringify(b.structurePose)
+    sameAnimationTimeline(a.animationTimeline, b.animationTimeline) &&
+    sameStructurePose(a.structurePose, b.structurePose)
   );
 }

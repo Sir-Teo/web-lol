@@ -60,20 +60,26 @@ export function capturePassiveTrail(world: World, unit: Unit, target: Unit): voi
  * An accepted gameplay child can survive while another pose owns its body. */
 export function resolvePassiveTrailMarkers(world: World, unit: Unit): void {
   if (unit.champion !== 'masteryi') return;
-  const owner = world.championState(unit.id)!,
-    child = owner.doubleStrike?.strike;
-  for (const record of owner.passiveTrailVisuals)
-    for (const event of [0, 1] as const) {
-      const marker = passiveTrailMarkerTick(record, event);
-      if (world.tick < marker || record.events[event] !== null) continue;
-      record.events[event] =
-        world.tick === marker &&
+  const owner = world.championStateOf(unit);
+  if (!owner || !owner.passiveTrailVisuals.length) return;
+  const child = owner.doubleStrike?.strike;
+  const visuals = owner.passiveTrailVisuals;
+  const tick = world.tick;
+  for (let i = 0; i < visuals.length; i++) {
+    const record = visuals[i];
+    for (let event = 0; event < 2; event++) {
+      const ev = event as 0 | 1;
+      const marker = passiveTrailMarkerTick(record, ev);
+      if (tick < marker || record.events[ev] !== null) continue;
+      record.events[ev] =
+        tick === marker &&
         unit.hp > 0 &&
         child?.startTick === record.startTick &&
         (child.poseStopTick === null || child.poseStopTick > marker) &&
-        unit.animationTimeline?.tick === world.tick &&
+        unit.animationTimeline?.tick === tick &&
         unit.animationTimeline.primary.clip === MASTER_YI_PASSIVE.defaultPoseClip;
     }
+  }
 }
 /** Fully bound finite particles need current roots and their birth visibility. */
 export function advancePassiveTrails(world: World): void {

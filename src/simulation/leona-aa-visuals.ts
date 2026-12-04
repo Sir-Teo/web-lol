@@ -8,7 +8,7 @@ import {
   attackSoundRig,
   type AttackSoundMaterial,
 } from '../content/attack-sound-material';
-import { capturePoseFrame, samePose, validPoseFrame } from './pose-history';
+import { capturePoseFrame, clonePoseFrame, samePose, validPoseFrame } from './pose-history';
 import { STRUCTURE_ANIMATION_PROFILES } from '../content/structure-animation';
 export type LeonaAttackKind = ReturnType<typeof leonaAttackAnimation>;
 export type LeonaAttackEnd =
@@ -109,7 +109,7 @@ export function contactLeonaAttack(world: World, u: Unit, state: ChampionState, 
     radius: target.radius,
     targetTransform: target.structureTransform ? [...target.structureTransform] : null,
     detachedTick: null,
-    frames: [structuredClone(contactFrame)],
+    frames: [clonePoseFrame(contactFrame)],
   };
 }
 export function advanceLeonaAttacks(world: World) {
@@ -131,7 +131,7 @@ export function advanceLeonaAttacks(world: World) {
         const f =
           r.detachedTick === null
             ? capturePoseFrame(u, world.tick)
-            : { ...structuredClone(r.frames.at(-1)!), tick: world.tick };
+            : clonePoseFrame(r.frames.at(-1)!, world.tick);
         if (r.detachedTick === null && !world.alive(u)) r.detachedTick = world.tick;
         append(r.frames, f);
       }
@@ -142,7 +142,7 @@ export function advanceLeonaAttacks(world: World) {
       const f =
         hit.detachedTick === null && target
           ? { ...capturePoseFrame(target, world.tick), audience: audience(world, target) }
-          : { ...structuredClone(old), tick: world.tick };
+          : clonePoseFrame(old, world.tick);
       if (
         target &&
         !world.alive(target) &&
