@@ -407,7 +407,41 @@ export class Hud {
   private replacingMatch = false;
   private importError = '';
   private mini: HTMLCanvasElement;
+  private miniCtx: CanvasRenderingContext2D;
   private minimapDisplayWidth = MINIMAP_LOGICAL_SIZE;
+  private readonly minimapChampions: Unit[] = [];
+  private readonly minimapStructures: StructureMarker[] = [];
+  private readonly elementCache = new Map<string, HTMLElement | null>();
+  private readonly widthCache = new Map<string, string>();
+  private cachedAbilityButtons: HTMLButtonElement[] | null = null;
+  private cachedLearnButtons: HTMLButtonElement[] | null = null;
+  private cachedFocusPips: HTMLElement[] | null = null;
+  private cachedTrinket: {
+    button: HTMLButtonElement;
+    icon: HTMLImageElement;
+    charges: Element;
+    cooldown: Element;
+  } | null = null;
+  private lastTrinketAria = '';
+  private lastTrinketTitle = '';
+  private byId<T extends HTMLElement = HTMLElement>(id: string): T | null {
+    let el = this.elementCache.get(id);
+    if (el === undefined) {
+      el = this.root.querySelector<HTMLElement>(`#${id}`);
+      this.elementCache.set(id, el);
+    }
+    return el as T | null;
+  }
+  private invalidateHudElementCache(): void {
+    this.elementCache.clear();
+    this.widthCache.clear();
+    this.cachedAbilityButtons = null;
+    this.cachedLearnButtons = null;
+    this.cachedFocusPips = null;
+    this.cachedTrinket = null;
+    this.lastTrinketAria = '';
+    this.lastTrinketTitle = '';
+  }
   private scoreboardOpen = false;
   private minimapPointer: number | null = null;
   private allyCameraGroup: HTMLDivElement;
@@ -556,6 +590,7 @@ export class Hud {
     this.floating.className = 'floating-layer';
     host.append(this.floating);
     this.mini = this.root.querySelector('#minimap')!;
+    this.miniCtx = this.mini.getContext('2d')!;
     const bottom = this.root.querySelector<HTMLElement>('.hud-bottom')!;
     const championHud = bottom.querySelector<HTMLElement>('.champion-hud')!;
     const minimap = this.mini.parentElement!;
@@ -675,6 +710,7 @@ export class Hud {
     const nextHeroKey = this.heroIdentityKey();
     if (nextHeroKey !== this.renderedHeroKey) {
       this.renderedHeroKey = nextHeroKey;
+      this.invalidateHudElementCache();
       const champion = world.hero.champion ?? 'ashe';
       const portrait = this.root.querySelector<HTMLImageElement>('.champion-portrait img')!;
       portrait.src = `assets/icons/${champion}.png`;
@@ -1447,22 +1483,24 @@ export class Hud {
     if (button.getAttribute('aria-label') !== label) button.setAttribute('aria-label', label);
   }
   private updateResourceMeter(id: string, value: number, maximum: number): void {
-    const text = this.root.querySelector<HTMLElement>(`#${id}`)!;
+    const text = this.byId(id)!;
     const display = `${value} / ${maximum}`;
     if (text.textContent !== display) text.textContent = display;
     const meter = text.parentElement!;
-    for (const [key, next] of [
-      ['aria-valuenow', String(Math.max(0, Math.min(maximum, value)))],
-      ['aria-valuemax', String(maximum)],
-    ])
-      if (meter.getAttribute(key) !== next) meter.setAttribute(key, next);
+    const now = String(Math.max(0, Math.min(maximum, value)));
+    if (meter.getAttribute('aria-valuenow') !== now) meter.setAttribute('aria-valuenow', now);
+    const max = String(maximum);
+    if (meter.getAttribute('aria-valuemax') !== max) meter.setAttribute('aria-valuemax', max);
   }
   private updateCameraButton(): void {
-    const button = this.root.querySelector<HTMLButtonElement>('#camera-button')!;
+    const button = this.byId<HTMLButtonElement>('camera-button')!;
     button.classList.toggle('active', this.view.locked);
-    button.setAttribute('aria-pressed', String(this.view.locked));
+    const pressed = String(this.view.locked);
+    if (button.getAttribute('aria-pressed') !== pressed)
+      button.setAttribute('aria-pressed', pressed);
     const key = formatKeybinding(this.controlsSettings().keybindings.cameraLock);
-    button.title = `${this.view.locked ? 'Unlock' : 'Lock'} camera (${key})`;
+    const title = `${this.view.locked ? 'Unlock' : 'Lock'} camera (${key})`;
+    if (button.title !== title) button.title = title;
   }
   setGraphicsState(state: Hud['graphicsState']): void {
     this.graphicsState = state;
@@ -3625,7 +3663,7 @@ export class Hud {
     }).join('');
   }
   update(fps: number | null): void {
-    const originalPassive = this.root.querySelector('#original-passive');
+    const originalPassive = this.byId('original-passive');
     if (originalPassive && this.world.player.original) {
       const value = `${this.world.player.original.hits} / 3`;
       if (originalPassive.textContent !== value) originalPassive.textContent = value;
@@ -3637,7 +3675,18 @@ export class Hud {
     const w = this.world,
       p = w.player,
       h = w.hero;
-    const trinket = this.root.querySelector<HTMLButtonElement>('#trinket')!;
+    let trinketCache = this.cachedTrinket;
+    if (!trinketCache) {
+      const button = this.root.querySelector<HTMLButtonElement>('#trinket')!;
+      trinketCache = {
+        button,
+        icon: button.querySelector('img')!,
+        charges: button.querySelector('.trinket-charges')!,
+        cooldown: button.querySelector('.trinket-cooldown')!,
+      };
+      this.cachedTrinket = trinketCache;
+    }
+    const trinket = trinketCache.button;
     const settings = this.controlsSettings();
     const trinketKey = formatKeybinding(settings.keybindings.trinket);
     const instantTrinketInput = `Press ${trinketKey}${settings.disableHudSpellClick ? '' : ' or click'}`;
@@ -3647,21 +3696,25 @@ export class Hud {
       definition = TRINKETS[kind];
     if (trinket.dataset.kind !== kind) {
       trinket.dataset.kind = kind;
-      const icon = trinket.querySelector('img')!;
-      icon.src = `assets/icons/${definition.icon}.png`;
-      icon.alt = definition.name;
+      trinketCache.icon.src = `assets/icons/${definition.icon}.png`;
+      trinketCache.icon.alt = definition.name;
     }
     const charges = p.trinket.charges;
     const cooldown = Math.max(0, p.trinket.cooldownTick - w.tick);
     const recharge =
       p.trinket.rechargeEndTick === null ? 0 : Math.max(0, p.trinket.rechargeEndTick - w.tick);
-    const placed = w.units.filter(
-      (u) =>
+    let placed = 0;
+    const wards = w.wardUnits();
+    for (let i = 0; i < wards.length; i++) {
+      const u = wards[i];
+      if (
         u.kind === 'ward' &&
         u.ward!.ownerId === h.id &&
         (u.ward!.variant ?? 'stealth') === 'stealth' &&
-        w.alive(u)
-    ).length;
+        u.hp > 0
+      )
+        placed++;
+    }
     const maxPlaced = maxStealthWardsForQuest(p.roleQuest);
     const maxCharges =
       kind === 'ward' ? WARD_SOURCE.maxCharges : kind === 'farsight' ? 1 : ORACLE_SOURCE.maxCharges;
@@ -3670,38 +3723,53 @@ export class Hud {
         1,
         Math.ceil(((w.riftObjectives?.herald.chargeHolder?.endTick ?? w.tick) - w.tick) / TICK_RATE)
       );
-      trinket.dataset.heraldEye = 'true';
-      trinket.querySelector('.trinket-charges')!.textContent = 'EYE';
-      trinket.querySelector('.trinket-cooldown')!.textContent = `${eyeLeft}s`;
+      if (trinket.dataset.heraldEye !== 'true') trinket.dataset.heraldEye = 'true';
+      if (trinketCache.charges.textContent !== 'EYE') trinketCache.charges.textContent = 'EYE';
+      const eyeLabel = `${eyeLeft}s`;
+      if (trinketCache.cooldown.textContent !== eyeLabel)
+        trinketCache.cooldown.textContent = eyeLabel;
       trinket.classList.remove('empty');
       trinket.classList.add('active');
-      trinket.setAttribute(
-        'aria-label',
-        `Eye of the Herald (${trinketKey}): Summon Rift Herald (${eyeLeft}s remaining)`
-      );
-      trinket.title = `Eye of the Herald (${trinketKey}) · ${eyeLeft}s remaining. ${instantTrinketInput} to summon a lane-charging Rift Herald siege mercenary, or attack a turret directly for Herald Siege Charge.`;
+      const aria = `Eye of the Herald (${trinketKey}): Summon Rift Herald (${eyeLeft}s remaining)`;
+      if (this.lastTrinketAria !== aria) {
+        trinket.setAttribute('aria-label', aria);
+        this.lastTrinketAria = aria;
+      }
+      const title = `Eye of the Herald (${trinketKey}) · ${eyeLeft}s remaining. ${instantTrinketInput} to summon a lane-charging Rift Herald siege mercenary, or attack a turret directly for Herald Siege Charge.`;
+      if (this.lastTrinketTitle !== title) {
+        trinket.title = title;
+        this.lastTrinketTitle = title;
+      }
     } else {
-      delete trinket.dataset.heraldEye;
-      trinket.querySelector('.trinket-charges')!.textContent = String(charges);
-      trinket.querySelector('.trinket-cooldown')!.textContent =
+      if (trinket.dataset.heraldEye !== undefined) delete trinket.dataset.heraldEye;
+      const chargeStr = String(charges);
+      if (trinketCache.charges.textContent !== chargeStr)
+        trinketCache.charges.textContent = chargeStr;
+      const cdStr =
         cooldown > 0
           ? String(Math.ceil(cooldown / 60))
           : charges === 0
             ? String(Math.ceil(recharge / 60))
             : '';
+      if (trinketCache.cooldown.textContent !== cdStr) trinketCache.cooldown.textContent = cdStr;
       trinket.classList.toggle('empty', charges === 0);
       const scanLeft = Math.max(0, (p.trinket.scan?.endTick ?? 0) - w.tick);
       trinket.classList.toggle('active', scanLeft > 0);
-      trinket.setAttribute(
-        'aria-label',
-        `${definition.name}: ${charges}/${maxCharges} charges${kind === 'ward' ? `, ${placed}/${maxPlaced} placed` : scanLeft > 0 ? `, scan active ${Math.ceil(scanLeft / 60)} seconds` : ''}`
-      );
-      trinket.title =
+      const aria = `${definition.name}: ${charges}/${maxCharges} charges${kind === 'ward' ? `, ${placed}/${maxPlaced} placed` : scanLeft > 0 ? `, scan active ${Math.ceil(scanLeft / 60)} seconds` : ''}`;
+      if (this.lastTrinketAria !== aria) {
+        trinket.setAttribute('aria-label', aria);
+        this.lastTrinketAria = aria;
+      }
+      const title =
         kind === 'ward'
           ? `Stealth Ward (${trinketKey}) · ${charges}/${WARD_SOURCE.maxCharges} charges · ${placed}/${maxPlaced} placed. ${pointCastInstruction(trinketKey, trinketCastMode, 'a location on the battlefield')} Grants ${WARD_SOURCE.sightRadius} sight; up to ${maxPlaced} wards. Next charge: ${Math.ceil(recharge / 60)}s.`
           : kind === 'farsight'
             ? `Farsight Alteration (${trinketKey}) · ${charges}/1 charge. ${pointCastInstruction(trinketKey, trinketCastMode, 'a location on the battlefield or minimap')} Reveals the target area up to ${FARSIGHT_POLICY.range} units away and leaves an untargetable visible Farsight Ward (${FARSIGHT_POLICY.sightRadius} sight). Next charge: ${Math.ceil(recharge / 60)}s.`
             : `Oracle Lens (${trinketKey}) · ${charges}/${ORACLE_SOURCE.maxCharges} charges. ${instantTrinketInput} to scan for ${ORACLE_SOURCE.durationSeconds}s. Reveals and disables enemy wards; warns of hidden champions without granting sight. ${scanLeft > 0 ? `Scan active: ${Math.ceil(scanLeft / 60)}s. ` : ''}Next charge: ${Math.ceil(recharge / 60)}s.`;
+      if (this.lastTrinketTitle !== title) {
+        trinket.title = title;
+        this.lastTrinketTitle = title;
+      }
     }
     // Seek the announcement with match time so loading, pause and time jumps
     // cannot advance or replay its presentation independently of the simulation.
@@ -3732,20 +3800,24 @@ export class Hud {
       }
     }
     const text = (id: string, value: string | number) => {
-      const element = this.root.querySelector(`#${id}`)!;
+      const element = this.byId(id)!;
       const v = String(value);
       if (element.textContent !== v) element.textContent = v;
     };
-    const width = (id: string, value: number) =>
-      ((this.root.querySelector(`#${id}`) as HTMLElement).style.width =
-        `${Math.max(0, value) * 100}%`);
+    const width = (id: string, value: number) => {
+      const pct = `${Math.max(0, value) * 100}%`;
+      if (this.widthCache.get(id) !== pct) {
+        this.widthCache.set(id, pct);
+        this.byId(id)!.style.width = pct;
+      }
+    };
     this.updateResourceMeter('health-text', Math.ceil(h.hp), Math.ceil(h.maxHp));
     this.updateResourceMeter('mana-text', Math.floor(h.mana), Math.floor(h.maxMana));
     const blueBuff = p.blueBuff && p.blueBuff.endTick > w.tick ? p.blueBuff : null;
     const redBuff = redBuffActive(p, w.tick) ? p.redBuff : null;
     const baronEnd = w.handOfBaronEndTick(h);
-    const baronBuff = this.root.querySelector<HTMLElement>('#baron-buff')!;
-    baronBuff.hidden = baronEnd === null;
+    const baronBuff = this.byId('baron-buff')!;
+    if (baronBuff.hidden !== (baronEnd === null)) baronBuff.hidden = baronEnd === null;
     if (baronEnd !== null) {
       const time = this.objectiveTimeLeft(baronEnd);
       text('baron-buff-time', time);
@@ -3763,8 +3835,8 @@ export class Hud {
       w.riftObjectives.dragon.elderBuff.holders.includes(h.id)
         ? w.riftObjectives.dragon.elderBuff
         : null;
-    const elderBuff = this.root.querySelector<HTMLElement>('#elder-buff')!;
-    elderBuff.hidden = !elderActive;
+    const elderBuff = this.byId('elder-buff')!;
+    if (elderBuff.hidden !== !elderActive) elderBuff.hidden = !elderActive;
     if (elderActive) {
       const time = this.objectiveTimeLeft(elderActive.endTick);
       text('elder-buff-time', time);
@@ -3774,10 +3846,13 @@ export class Hud {
         elderBuff.setAttribute('aria-label', description);
       }
     }
-    this.root.querySelector<HTMLElement>('#champion-buffs')!.hidden =
-      !blueBuff && !redBuff && baronEnd === null && !elderActive;
-    this.root.querySelector<HTMLElement>('#blue-buff')!.hidden = !blueBuff;
-    this.root.querySelector<HTMLElement>('#red-buff')!.hidden = !redBuff;
+    const champBuffs = this.byId('champion-buffs')!;
+    const hideChampBuffs = !blueBuff && !redBuff && baronEnd === null && !elderActive;
+    if (champBuffs.hidden !== hideChampBuffs) champBuffs.hidden = hideChampBuffs;
+    const blueBuffEl = this.byId('blue-buff')!;
+    if (blueBuffEl.hidden !== !blueBuff) blueBuffEl.hidden = !blueBuff;
+    const redBuffEl = this.byId('red-buff')!;
+    if (redBuffEl.hidden !== !redBuff) redBuffEl.hidden = !redBuff;
     if (blueBuff) {
       const seconds = Math.ceil((blueBuff.endTick - w.tick) / TICK_RATE);
       text(
@@ -3785,23 +3860,25 @@ export class Hud {
         `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
       );
       width('blue-buff-fill', (blueBuff.endTick - w.tick) / BLUE_BUFF_DURATION_TICKS);
-      const buff = this.root.querySelector<HTMLElement>('#blue-buff')!;
       const description = `Crest of Insight: +${blueBuffHaste(p, w.tick)} Ability Haste${h.maxMana ? `, +${blueBuffManaPerSecond(h.maxMana).toFixed(1)} Mana per second` : ''}. ${seconds}s remaining. Transfers to your killer when slain.`;
-      buff.title = description;
-      buff.setAttribute('aria-label', description);
+      if (blueBuffEl.title !== description) {
+        blueBuffEl.title = description;
+        blueBuffEl.setAttribute('aria-label', description);
+      }
     }
     if (redBuff) {
       const seconds = Math.ceil((redBuff.endTick - w.tick) / TICK_RATE);
       text('red-buff-time', `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`);
       width('red-buff-fill', (redBuff.endTick - w.tick) / RED_BUFF_DURATION_TICKS);
-      const buff = this.root.querySelector<HTMLElement>('#red-buff')!;
       const healing =
         w.tick < p.redBuffHealReadyTick
           ? 'Healing paused after damage'
           : `+${redBuffHealingPerSecond(p, h.maxHp, w.tick).toFixed(1)} Health per second`;
       const description = `Crest of Cinders: attacks burn for ${(3 * cinderDamagePerTick(p.level)).toFixed(1)} true damage and slow by ${(100 * cinderSlow(p.level, isMeleeChampion(h.champion))).toFixed(1)}%. ${healing}. ${seconds}s remaining. Transfers to your killer when slain.`;
-      buff.title = description;
-      buff.setAttribute('aria-label', description);
+      if (redBuffEl.title !== description) {
+        redBuffEl.title = description;
+        redBuffEl.setAttribute('aria-label', description);
+      }
     }
     text(
       'health-regen',
@@ -3849,40 +3926,53 @@ export class Hud {
       text('player-lethality', itemLethality(p));
       text('player-magic-pen', `${flat} / ${Math.round(percent * 100)}%`);
     }
-    const champions = w.units.filter((u) => u.kind === 'champion');
-    for (const team of ['blue', 'red'] as const)
-      text(
-        team === 'blue' ? 'kills' : 'deaths',
-        champions.reduce((sum, u) => sum + (u.team === team ? w.championState(u.id)!.kills : 0), 0)
-      );
+    let blueKills = 0;
+    let redKills = 0;
+    const champList = w.championUnits();
+    for (let i = 0; i < champList.length; i++) {
+      const u = champList[i];
+      if (u.kind !== 'champion') continue;
+      const kills = w.championStateOf(u)!.kills;
+      if (u.team === 'blue') blueKills += kills;
+      else if (u.team === 'red') redKills += kills;
+    }
+    text('kills', blueKills);
+    text('deaths', redKills);
     if (this.root.querySelector<HTMLElement>('.scoreboard')?.hidden === false)
       this.scoreboard(true);
     text('personal', `${p.kills} / ${p.deaths} / ${p.assists}`);
     text('cs', Math.floor(p.cs));
-    this.root
-      .querySelectorAll<HTMLElement>('.focus-pips i')
-      .forEach((pip, i) => pip.classList.toggle('charged', i < p.qStacks));
-    const yiCounter = this.root.querySelector<HTMLElement>('#masteryi-double-strike');
+    this.cachedFocusPips ??= [...this.root.querySelectorAll<HTMLElement>('.focus-pips i')];
+    for (let i = 0; i < this.cachedFocusPips.length; i++)
+      this.cachedFocusPips[i].classList.toggle('charged', i < p.qStacks);
+    const yiCounter = this.byId('masteryi-double-strike');
     if (yiCounter) {
       const stacks = p.doubleStrike?.stacks ?? 0;
-      yiCounter.querySelector('b')!.textContent = `${stacks} / 3`;
+      const b = yiCounter.querySelector('b')!;
+      const label = `${stacks} / 3`;
+      if (b.textContent !== label) b.textContent = label;
       yiCounter.classList.toggle('ready', stacks === 3);
-      yiCounter.setAttribute(
-        'aria-label',
-        stacks === 3 ? 'Double Strike ready' : `Double Strike, ${stacks} of 3 stacks`
-      );
-      yiCounter.title = masterYiPassiveDescription(stacks);
+      const aria = stacks === 3 ? 'Double Strike ready' : `Double Strike, ${stacks} of 3 stacks`;
+      if (yiCounter.getAttribute('aria-label') !== aria) yiCounter.setAttribute('aria-label', aria);
+      const desc = masterYiPassiveDescription(stacks);
+      if (yiCounter.title !== desc) yiCounter.title = desc;
     }
     const ahriRush = h.champion === 'ahri' ? activeSpiritRush(w, h.id) : undefined;
-    const essence = this.root.querySelector<HTMLElement>('#ahri-essence');
+    const essence = this.byId('ahri-essence');
     if (essence) {
       const stacks = w.ahriCounters.find((c) => c.sourceId === h.id)?.stacks ?? 0;
-      essence.textContent = `${stacks} / 9`;
-      essence.setAttribute('aria-label', `Essence Theft, ${stacks} of 9 kills`);
-      essence.title = ahriPassiveDescription(p.level, w.abilityPower());
+      const label = `${stacks} / 9`;
+      if (essence.textContent !== label) essence.textContent = label;
+      const aria = `Essence Theft, ${stacks} of 9 kills`;
+      if (essence.getAttribute('aria-label') !== aria) essence.setAttribute('aria-label', aria);
+      const desc = ahriPassiveDescription(p.level, w.abilityPower());
+      if (essence.title !== desc) essence.title = desc;
     }
     const cooldownDisplay = this.currentSettings().abilityCooldownDisplay;
-    this.root.querySelectorAll<HTMLButtonElement>('[data-ability]').forEach((button) => {
+    this.cachedAbilityButtons ??= [
+      ...this.root.querySelectorAll<HTMLButtonElement>('[data-ability]'),
+    ];
+    for (const button of this.cachedAbilityButtons) {
       const a = button.dataset.ability as Ability,
         spinning = this.isGarenRecast(a),
         lock = spinning ? garenRecastLockTicks(w) : 0,
@@ -4009,7 +4099,7 @@ export class Hud {
           `Hawkshot, ${p.eCharges} of ${ASHE_E.maximumCharges} charges${p.eRechargeTick === null ? '' : `, next charge in ${Math.ceil(remaining)} seconds`}`
         );
       }
-    });
+    }
     const recommended =
       settings.showSpellRecommendation && !this.replaying && p.skillPoints && w.battlefield.id === 'rift'
         ? recommendedSpellUpgrade(
@@ -4018,10 +4108,13 @@ export class Hud {
             (spell) => w.spellLearningError(spell) === null
           )
         : undefined;
-    this.root.querySelectorAll<HTMLButtonElement>('[data-learn]').forEach((button) => {
+    this.cachedLearnButtons ??= [...this.root.querySelectorAll<HTMLButtonElement>('[data-learn]')];
+    for (const button of this.cachedLearnButtons) {
       const ability = button.dataset.learn as 'q' | 'w' | 'e' | 'r';
-      button.hidden = w.spellLearningError(ability) !== null;
-      button.title = `Upgrade ${ability.toUpperCase()} (Ctrl+${ability.toUpperCase()}) · ${p.skillPoints} skill points`;
+      const hideLearn = w.spellLearningError(ability) !== null;
+      if (button.hidden !== hideLearn) button.hidden = hideLearn;
+      const learnTitle = `Upgrade ${ability.toUpperCase()} (Ctrl+${ability.toUpperCase()}) · ${p.skillPoints} skill points`;
+      if (button.title !== learnTitle) button.title = learnTitle;
       const suggested = !button.hidden && ability === recommended;
       if (suggested !== button.hasAttribute('data-recommended')) {
         button.toggleAttribute('data-recommended', suggested);
@@ -4031,7 +4124,7 @@ export class Hud {
       button
         .parentElement!.querySelectorAll('.spell-ranks i')
         .forEach((pip, index) => pip.classList.toggle('learned', index < p.spellRanks[ability]));
-    });
+    }
     this.updateCameraButton();
     let companionStatus = this.root.querySelector<HTMLElement>('#companion-status');
     const companion = ownedCompanion(w, p.id);
@@ -4212,7 +4305,7 @@ export class Hud {
       Math.round(this.minimapDisplayWidth * Math.min(window.devicePixelRatio, 2))
     );
     if (this.mini.width !== pixels) this.mini.width = this.mini.height = pixels;
-    const ctx = this.mini.getContext('2d')!,
+    const ctx = this.miniCtx,
       w = this.world,
       settings = this.currentSettings(),
       palette = MINIMAP_PALETTES[settings.colorVision] ?? MINIMAP_PALETTES.default;
@@ -4223,9 +4316,11 @@ export class Hud {
     ctx.drawImage(this.view.fogCanvas, 0, 0, pixels, pixels);
     ctx.save();
     ctx.scale(pixels / n, pixels / n);
+    const invSpan = n / (w.battlefield.half * 2);
+    const halfN = n * 0.5;
     const xy = (p: { x: number; y: number }) => ({
-      x: (p.x / (w.battlefield.half * 2) + 0.5) * n,
-      y: (p.y / (w.battlefield.half * 2) + 0.5) * n,
+      x: p.x * invSpan + halfN,
+      y: p.y * invSpan + halfN,
     });
     const camps = settings.showNeutralCamps ? minimapCampMarkers(w) : [];
     const textTimers = settings.enableAllCampTimers || this.scoreboardOpen;
@@ -4255,11 +4350,14 @@ export class Hud {
         ctx.stroke();
       }
     }
-    const champions: Unit[] = [];
-    const structures: StructureMarker[] = [];
-    for (const u of w.units) {
+    const champions = this.minimapChampions;
+    const structures = this.minimapStructures;
+    champions.length = 0;
+    structures.length = 0;
+    for (let i = 0; i < w.units.length; i++) {
+      const u = w.units[i];
       const knownDestroyed = w.knownStructureDestroyed(u, team);
-      if (knownDestroyed ?? (!w.alive(u) || !w.visible(u, team))) continue;
+      if (knownDestroyed ?? (u.hp <= 0 || !w.visible(u, team))) continue;
       if (isMinimapStructure(u)) {
         structures.push(u);
         continue;
@@ -4275,7 +4373,8 @@ export class Hud {
           u.monster.species.startsWith('dragon-') ||
           u.monster.species === 'riftherald' ||
           u.monster.species === 'voidgrub');
-      const p = xy(u),
+      const px = u.x * invSpan + halfN,
+        py = u.y * invSpan + halfN,
         r = isEpicMonster ? 4 : u.kind === 'ward' ? 3 : 1.5;
       ctx.fillStyle = isEpicMonster
         ? u.monster.species.startsWith('dragon-') || u.monster.species === 'elder-dragon'
@@ -4285,7 +4384,7 @@ export class Hud {
       ctx.strokeStyle = '#102228';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+      ctx.arc(px, py, r, 0, Math.PI * 2);
       if (u.kind === 'ward') {
         const variant = u.ward?.variant ?? 'stealth';
         ctx.fillStyle =
@@ -4299,7 +4398,7 @@ export class Hud {
         ctx.fill();
         ctx.stroke();
         ctx.beginPath();
-        ctx.arc(p.x, p.y, 1, 0, Math.PI * 2);
+        ctx.arc(px, py, 1, 0, Math.PI * 2);
         ctx.fillStyle = '#18332b';
         ctx.fill();
         continue;

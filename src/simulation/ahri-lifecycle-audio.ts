@@ -64,5 +64,6 @@ export function ahriLifecycleAudioExpiry(r: AhriLifecycleAudioRecord) {
   return Math.max(r.startTick + T.death, r.respawn ? r.respawn.tick + T.respawn : 0);
 }
 export function advanceAhriLifecycleAudio(w: World) {
+  if (!w.ahriLifecycleAudio.length) return;
   w.ahriLifecycleAudio = w.ahriLifecycleAudio.filter((r) => w.tick < ahriLifecycleAudioExpiry(r));
 }

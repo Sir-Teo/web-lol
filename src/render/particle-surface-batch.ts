@@ -124,6 +124,14 @@ export class ParticleSurfaceBatcher {
   private readonly worldSphere = new THREE.Sphere();
   private readonly sortPoint = new THREE.Vector4();
   private readonly centerWorld = new THREE.Vector3();
+  private readonly keyCounts = new Map<string, number>();
+  private readonly candidateOrders = new Set<number>();
+  private readonly preclassified = new Map<
+    THREE.Object3D,
+    { family: SurfaceFamily; key: string } | null
+  >();
+  private readonly items: TransparentItem[] = [];
+  private readonly poolUsage = new Map<string, number>();
   private frameSlot = 0;
 
   constructor(private readonly scene: THREE.Scene) {}
@@ -184,9 +192,12 @@ export class ParticleSurfaceBatcher {
   }
 
   prepareBatches(earlyDistortionActive: boolean): void {
-    const keyCounts = new Map<string, number>();
-    const candidateOrders = new Set<number>();
-    const preclassified = new Map<THREE.Object3D, { family: SurfaceFamily; key: string } | null>();
+    const keyCounts = this.keyCounts;
+    const candidateOrders = this.candidateOrders;
+    const preclassified = this.preclassified;
+    keyCounts.clear();
+    candidateOrders.clear();
+    preclassified.clear();
     let hasDuplicateBatchKey = false;
     for (const child of this.scene.children) {
       if (this.batchMeshes.has(child)) continue;
@@ -218,7 +229,8 @@ export class ParticleSurfaceBatcher {
 
     // 2. Collect visible transparent scene items in matching (groupOrder=0, candidateOrders)
     // in Three.js's exact sort order.
-    const items: TransparentItem[] = [];
+    const items = this.items;
+    items.length = 0;
     const visit = (object: THREE.Object3D, groupOrder: number) => {
       if (
         !object.visible ||
@@ -320,7 +332,8 @@ export class ParticleSurfaceBatcher {
       ? [items.filter((x) => !x.colorPhase), items.filter((x) => x.colorPhase)]
       : [items];
 
-    const poolUsage = new Map<string, number>();
+    const poolUsage = this.poolUsage;
+    poolUsage.clear();
     for (const list of lists) {
       if (list.length < 2) continue;
       list.sort(

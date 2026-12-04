@@ -1078,18 +1078,20 @@ async function boot(): Promise<void> {
         hud.update(frameRate.value);
         uiElapsed = 0;
       }
-      const audibleProjectiles = current.projectiles.filter((p) => current.projectileVisible(p));
-      const audibleScouts = current.scoutVisuals.filter(
-        (effect) => effect.team === 'blue' || current.pointVisible(effect, 'blue')
-      );
-      audio.updateBindingFlight(
-        audibleProjectiles,
-        current.bindingStops.filter(
-          (s) => s.team === 'blue' || current.pointVisible(s.point, 'blue')
-        ),
-        current.tick,
-        view.center
-      );
+      const audibleProjectiles = current.projectiles.length
+        ? current.projectiles.filter((p) => current.projectileVisible(p))
+        : [];
+      const audibleScouts = current.scoutVisuals.length
+        ? current.scoutVisuals.filter(
+            (effect) => effect.team === 'blue' || current.pointVisible(effect, 'blue')
+          )
+        : [];
+      const audibleBindingStops = current.bindingStops.length
+        ? current.bindingStops.filter(
+            (s) => s.team === 'blue' || current.pointVisible(s.point, 'blue')
+          )
+        : [];
+      audio.updateBindingFlight(audibleProjectiles, audibleBindingStops, current.tick, view.center);
       audio.updateFlight(audibleProjectiles, audibleScouts, current.tick);
       audio.updateLinger(audibleScouts, current.tick);
       if (!baronAudioRequested && current.riftBaron && current.baronAttackVisuals.length) {
@@ -1104,13 +1106,12 @@ async function boot(): Promise<void> {
         audio.updateGaren(current, view.center);
         audio.updateLeona(current, view.center);
       }
-      audio.update(
-        current.events.filter(
-          (event) => current.eventVisible(event) && isPlayerFeedback(event, current.player.id)
-        ),
-        current.tick,
-        view.center
-      );
+      const audibleEvents = current.events.length
+        ? current.events.filter(
+            (event) => current.eventVisible(event) && isPlayerFeedback(event, current.player.id)
+          )
+        : [];
+      audio.update(audibleEvents, current.tick, view.center);
     });
     if (!activelyStepping && !current.winner) stopLoop();
   };

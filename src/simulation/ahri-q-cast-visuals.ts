@@ -29,6 +29,7 @@ export function cancelUnbornAhriQCastVisual(w: World, sourceId?: number) {
   );
 }
 export function advanceAhriQCastVisuals(w: World) {
+  if (!w.ahriQCastVisuals.length) return;
   w.ahriQCastVisuals = w.ahriQCastVisuals.filter((r) => {
     if (w.tick >= r.castTick + T.historyTicks) return false;
     if (r.birth) return true;

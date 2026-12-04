@@ -13,7 +13,7 @@ export function segmentDistance(p: Vec2, a: Vec2, b: Vec2): number {
   const dx = b.x - a.x,
     dy = b.y - a.y;
   const t = clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy || 1), 0, 1);
-  return distance(p, { x: a.x + dx * t, y: a.y + dy * t });
+  return Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t));
 }
 /** First contact along a swept circle, including an initial overlap. */
 export function sweepCircle(a: Vec2, b: Vec2, c: Vec2, radius: number): number | null {

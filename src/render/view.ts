@@ -402,11 +402,16 @@ export class GameView {
   private lastMoveEvent = -1;
   private markerTick = -1000;
   readonly fogCanvas: HTMLCanvasElement;
+  private readonly fogCanvasCtx: CanvasRenderingContext2D;
   private fogMask = document.createElement('canvas');
+  private readonly fogMaskCtx: CanvasRenderingContext2D;
   private fogPixels = new ImageData(128, 128);
   private fogTexture: THREE.CanvasTexture;
   private lastFogTick = -100;
   private fogSampler?: FogSampler;
+  private readonly presentIds = new Set<number>();
+  private readonly groundFn = (p: Vec2) => this.ground(p);
+  private readonly barPoint: Vec2 = { x: 0, y: 0 };
   private bars: HTMLDivElement;
   private readonly shopkeeperMarker?: HTMLDivElement;
   /** Last presentation timestamp, available to development pose inspectors. */
@@ -611,7 +616,15 @@ export class GameView {
     this.fogCanvas = document.createElement('canvas');
     this.fogCanvas.width = this.fogCanvas.height = 256;
     if (battlefield.id === 'rift') this.fogPixels = new ImageData(256, 256);
+    const fogData = this.fogPixels.data;
+    for (let i = 0; i < fogData.length; i += 4) {
+      fogData[i] = 5;
+      fogData[i + 1] = 17;
+      fogData[i + 2] = 18;
+    }
     this.fogMask.width = this.fogMask.height = this.fogPixels.width;
+    this.fogMaskCtx = this.fogMask.getContext('2d')!;
+    this.fogCanvasCtx = this.fogCanvas.getContext('2d')!;
     this.fogTexture = new THREE.CanvasTexture(this.fogCanvas);
     const fog = new THREE.Mesh(
       new THREE.PlaneGeometry(this.battlefield.half * SCALE * 2, this.battlefield.half * SCALE * 2),
@@ -1039,7 +1052,8 @@ export class GameView {
         ? this.sun
         : undefined
     );
-    const present = new Set<number>();
+    const present = this.presentIds;
+    present.clear();
     for (const u of world.units) {
       present.add(u.id);
       const expectedAsset = expectedModelAsset(u);
@@ -1167,40 +1181,35 @@ export class GameView {
         model.actions &&
         model.clipDurations
       ) {
-        const pose = mobilePose(
-          u,
-          world.championState(u.id),
-          world.tick,
-          alpha,
-          model.clipDurations,
-          terminalAge
-        );
+        const champState = u.kind === 'champion' ? world.championStateOf(u) : undefined;
+        const pose = mobilePose(u, champState, world.tick, alpha, model.clipDurations, terminalAge);
         for (const mesh of model.spawnSubmeshes ?? []) mesh.visible = pose.kind === 'spawn';
-        const endpoint = mobilePose(
-          u,
-          world.championState(u.id),
-          world.tick,
-          1,
-          model.clipDurations
-        );
-        const timeline = advanceAnimationTimeline(
-          u.animationTimeline,
-          endpoint,
-          world.tick,
-          model.clipDurations
-        );
-        const at = world.tick - 1 + alpha + (pose.kind === 'death' ? terminalAge * 60 : 0);
-        const layers = animationLayers(timeline, at, model.clipDurations);
-        if (!skipPose) applyMobileAnimation(model.mixer, model.actions, pose, layers);
+        if (!skipPose) {
+          const endpoint =
+            alpha === 1 && terminalAge === 0
+              ? pose
+              : mobilePose(u, champState, world.tick, 1, model.clipDurations);
+          const timeline = advanceAnimationTimeline(
+            u.animationTimeline,
+            endpoint,
+            world.tick,
+            model.clipDurations
+          );
+          const at = world.tick - 1 + alpha + (pose.kind === 'death' ? terminalAge * 60 : 0);
+          const layers = animationLayers(timeline, at, model.clipDurations);
+          applyMobileAnimation(model.mixer, model.actions, pose, layers);
+        }
         model.actionName = pose.clip;
         if (pose.kind === 'attack')
           model.animationAttackTick =
             u.champion === 'masteryi' && pose.clip === MASTER_YI_PASSIVE.defaultPoseClip
-              ? world.championState(u.id)?.doubleStrike?.strike?.startTick
+              ? champState?.doubleStrike?.strike?.startTick
               : u.attackCycle?.startTick;
       }
 
-      this.updateBar(u, world, { x, y }, visible);
+      this.barPoint.x = x;
+      this.barPoint.y = y;
+      this.updateBar(u, world, this.barPoint, visible, model);
     }
     for (const [id, model] of this.models)
       if (!present.has(id)) {
@@ -1243,11 +1252,11 @@ export class GameView {
     this.garenJustice.update(world, alpha, this.camera, this.models, terminalAge);
     this.garenPerseverance.update(world, alpha, terminalAge);
     this.garenCourage.update(world, alpha, this.camera, this.models, terminalAge);
-    this.riverShrines.update(world, (p) => this.ground(p));
-    this.ownedCompanions.update(world, alpha, (p) => this.ground(p));
-    this.oracleLens.update(world, alpha, (p) => this.ground(p), this.camera, terminalAge);
-    this.milestone6Visuals.update(world, alpha, (p) => this.ground(p));
-    this.originalVisuals.update(world, alpha, (p) => this.ground(p));
+    this.riverShrines.update(world, this.groundFn);
+    this.ownedCompanions.update(world, alpha, this.groundFn);
+    this.oracleLens.update(world, alpha, this.groundFn, this.camera, terminalAge);
+    this.milestone6Visuals.update(world, alpha, this.groundFn);
+    this.originalVisuals.update(world, alpha, this.groundFn);
     this.grompDeath.update(world, alpha, this.camera, this.models, terminalAge);
     this.grompAttack.update(world, alpha, this.camera, terminalAge);
     this.baronHits.update(world, alpha, this.camera, terminalAge);
@@ -1474,7 +1483,13 @@ export class GameView {
     const role = world.championState(u.id)?.role;
     return role ? `${u.team === world.hero.team ? 'Ally' : 'Opponent'} · ${ROLE_LABELS[role]}` : u.name;
   }
-  private updateBar(u: Unit, world: World, p: Vec2, visible: boolean): void {
+  private updateBar(
+    u: Unit,
+    world: World,
+    p: Vec2,
+    visible: boolean,
+    model?: UnitModel
+  ): void {
     let bar = this.healthBars.get(u.id);
     if (!this.showHealthBars) {
       if (bar && !bar.hidden) bar.hidden = true;
@@ -1501,7 +1516,7 @@ export class GameView {
     }
     const screen = this.screenPoint(
       u.structureTransform ? u : p,
-      unitBarHeight(u, this.models.get(u.id))
+      unitBarHeight(u, model ?? this.models.get(u.id))
     );
     const hidden = !world.alive(u) || !visible || !screen.visible;
     if (bar.hidden !== hidden) bar.hidden = hidden;
@@ -2070,15 +2085,9 @@ export class GameView {
       this.battlefield.lineOfSight,
       this.battlefield.visibilityRevision
     );
-    for (let i = 0; i < mask.length; i++) {
-      const offset = i * 4;
-      pixels[offset] = 5;
-      pixels[offset + 1] = 17;
-      pixels[offset + 2] = 18;
-      pixels[offset + 3] = mask[i] ? 0 : 186;
-    }
-    this.fogMask.getContext('2d')!.putImageData(this.fogPixels, 0, 0);
-    const context = this.fogCanvas.getContext('2d')!;
+    for (let i = 0; i < mask.length; i++) pixels[(i << 2) + 3] = mask[i] ? 0 : 186;
+    this.fogMaskCtx.putImageData(this.fogPixels, 0, 0);
+    const context = this.fogCanvasCtx;
     context.clearRect(0, 0, 256, 256);
     context.filter = 'blur(1px)';
     context.drawImage(this.fogMask, 0, 0, 256, 256);

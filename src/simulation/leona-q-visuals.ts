@@ -110,8 +110,8 @@ export function advanceDaybreakVisuals(world: World) {
     if (frames.at(-1)!.tick === f.tick) frames[frames.length - 1] = f;
     else frames.push(f);
   };
-  for (const u of world.units) {
-    const state = world.championState(u.id);
+  for (const u of world.championsOf('leona')) {
+    const state = world.championStateOf(u);
     if (!state?.leonaQVisuals.length) continue;
     state.leonaQVisuals = state.leonaQVisuals.filter((r) => world.tick < daybreakExpiry(r));
     for (const r of state.leonaQVisuals) {

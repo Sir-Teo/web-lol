@@ -60,9 +60,9 @@ export function captureHighlanderKill(
   });
 }
 export function advanceHighlanderKills(world: World): void {
-  for (const unit of world.units) {
+  for (const unit of world.championsOf('masteryi')) {
     if (unit.champion !== 'masteryi') continue;
-    const records = world.championState(unit.id)?.highlanderKillVisuals;
+    const records = world.championStateOf(unit)?.highlanderKillVisuals;
     if (!records?.length) continue;
     for (const r of records) {
       if (world.tick >= r.tick + HIGHLANDER_KILL_HISTORY_TICKS) continue;

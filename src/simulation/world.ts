@@ -606,6 +606,13 @@ import type {
   Singularity,
 } from './types';
 
+const RIFT_CAMPS_BY_ID = new Map(RIFT_CAMPS.map((camp) => [camp.id, camp]));
+const LEONA_NOMINAL_SPEED = championProfile('leona').speed;
+
+function structureLaneIndex(lane: NonNullable<Unit['structure']>['lane']): number {
+  return lane === 'top' ? 0 : lane === 'mid' ? 1 : lane === 'bot' ? 2 : 3;
+}
+
 export class World {
   tick = 0;
   winner: Team | null = null;
@@ -669,36 +676,61 @@ export class World {
     units: [Map<Unit, boolean>, Map<Unit, boolean>];
   };
   championState(id: number): ChampionState | undefined {
-    if (!this.championRecords.has(id)) return undefined;
+    const record = this.player?.id === id ? this.player : this.championRecords.get(id);
+    if (!record) return undefined;
     const u = this.unit(id);
-    if (!u || u.kind !== 'champion') return undefined;
-    return this.player?.id === id ? this.player : this.championRecords.get(id);
+    return u && u.kind === 'champion' ? record : undefined;
   }
-  private activeChampionStates(): ChampionState[] {
-    if (this.unitLookup) {
-      const states: ChampionState[] = [];
-      for (const u of this.unitLookup.champions) {
-        const state = this.player?.id === u.id ? this.player : this.championRecords.get(u.id);
-        if (state) states.push(state);
-      }
-      return states;
-    }
+  championStateOf(u: Unit): ChampionState | undefined {
+    if (u.kind !== 'champion') return undefined;
+    return this.player?.id === u.id ? this.player : this.championRecords.get(u.id);
+  }
+  championUnits(): readonly Unit[] {
+    return this.unitLookup ? this.unitLookup.champions : this.units;
+  }
+  wardUnits(): readonly Unit[] {
+    return this.unitLookup ? this.unitLookup.wards : this.units;
+  }
+  structureUnits(): readonly Unit[] {
+    return this.unitLookup ? this.unitLookup.structures : this.units;
+  }
+  championsOf(champ: NonNullable<Unit['champion']>): readonly Unit[] {
+    if (!this.unitLookup) return this.units;
+    if (champ === 'masteryi') return this.unitLookup.masterYiUnits;
+    if (champ === 'leona') return this.unitLookup.leonaUnits;
+    if (champ === 'garen') return this.unitLookup.garenUnits;
+    return this.unitLookup.champions;
+  }
+  private activeChampionStates(): readonly ChampionState[] {
+    if (this.unitLookup) return this.unitLookup.championStates;
     return this.units.filter((u) => u.kind === 'champion').map((u) => this.championState(u.id)!);
   }
   /** Transient index over this.units; never serialized and rebuilt if units array/length changes. */
-  private unitLookup: {
-    unitsRef: Unit[];
-    size: number;
-    byId: Map<number, Unit>;
-    champions: Unit[];
-    blueChampions: Unit[];
-    redChampions: Unit[];
-    structures: Unit[];
-    blue: Unit[];
-    red: Unit[];
-    hasGaren: boolean;
-    hasMasterYi: boolean;
-  } | null = null;
+  private readonly unitLookupPool = {
+    unitsRef: null as Unit[] | null,
+    size: -1,
+    lastUnits: [] as Unit[],
+    byId: new Map<number, Unit>(),
+    champions: [] as Unit[],
+    championStates: [] as ChampionState[],
+    blueChampions: [] as Unit[],
+    redChampions: [] as Unit[],
+    structures: [] as Unit[],
+    wards: [] as Unit[],
+    blue: [] as Unit[],
+    red: [] as Unit[],
+    garenUnits: [] as Unit[],
+    masterYiUnits: [] as Unit[],
+    leonaUnits: [] as Unit[],
+    hasGaren: false,
+    hasMasterYi: false,
+    hasLeona: false,
+    hasOriginal: false,
+    structMaskBlue: 0,
+    structMaskRed: 0,
+    structDirty: true,
+  };
+  private unitLookup: World['unitLookupPool'] | null = null;
   private spatialBlue: Unit[][] | null = null;
   private spatialRed: Unit[][] | null = null;
   private spatialDirtyBlue: number[] = [];
@@ -709,15 +741,40 @@ export class World {
   invalidateSpatialGrid(): void {
     this.spatialValid = false;
   }
+  private refreshStructureMasks(lookup: World['unitLookupPool']): void {
+    let blueMask = 0;
+    let redMask = 0;
+    const structs = lookup.structures;
+    for (let i = 0; i < structs.length; i++) {
+      const s = structs[i];
+      const st = s.structure;
+      if (!st || (s.team !== 'blue' && s.team !== 'red')) continue;
+      let bit = 0;
+      if (s.hp > 0) {
+        const base = structureLaneIndex(st.lane) << 2;
+        if (st.role === 'outer-turret') bit = 1 << base;
+        else if (st.role === 'inner-turret') bit = 1 << (base + 1);
+        else if (st.role === 'inhibitor-turret') bit = 1 << (base + 2);
+        else if (st.role === 'nexus-turret') bit = 1 << (base + 3);
+      } else if (s.kind === 'inhibitor') {
+        bit = 1 << 16;
+      }
+      if (s.team === 'blue') blueMask |= bit;
+      else redMask |= bit;
+    }
+    lookup.structMaskBlue = blueMask;
+    lookup.structMaskRed = redMask;
+    lookup.structDirty = false;
+  }
   private spatialCoord(v: number): number {
-    const c = (v + 8192) >> 10;
-    return c < 0 ? 0 : c > 15 ? 15 : c;
+    const c = (v + 8192) >> 9;
+    return c < 0 ? 0 : c > 31 ? 31 : c;
   }
   private buildSpatialGrid(): void {
     if (!this.unitLookup) return;
     if (!this.spatialBlue || !this.spatialRed) {
-      this.spatialBlue = Array.from({ length: 256 }, () => []);
-      this.spatialRed = Array.from({ length: 256 }, () => []);
+      this.spatialBlue = Array.from({ length: 1024 }, () => []);
+      this.spatialRed = Array.from({ length: 1024 }, () => []);
     } else {
       for (let i = 0; i < this.spatialDirtyBlue.length; i++)
         this.spatialBlue[this.spatialDirtyBlue[i]].length = 0;
@@ -732,7 +789,7 @@ export class World {
     for (let i = 0; i < blue.length; i++) {
       const u = blue[i];
       if (u.hp <= 0 || u.kind === 'champion') continue;
-      const cell = (this.spatialCoord(u.y) << 4) | this.spatialCoord(u.x);
+      const cell = (this.spatialCoord(u.y) << 5) | this.spatialCoord(u.x);
       const bucket = this.spatialBlue[cell];
       if (bucket.length === 0) this.spatialDirtyBlue.push(cell);
       bucket.push(u);
@@ -744,7 +801,7 @@ export class World {
     for (let i = 0; i < red.length; i++) {
       const u = red[i];
       if (u.hp <= 0 || u.kind === 'champion') continue;
-      const cell = (this.spatialCoord(u.y) << 4) | this.spatialCoord(u.x);
+      const cell = (this.spatialCoord(u.y) << 5) | this.spatialCoord(u.x);
       const bucket = this.spatialRed[cell];
       if (bucket.length === 0) this.spatialDirtyRed.push(cell);
       bucket.push(u);
@@ -756,50 +813,81 @@ export class World {
     this.spatialMaxRadius = maxRadius;
     this.spatialValid = true;
   }
-  private ensureUnitLookup(): NonNullable<World['unitLookup']> {
+  private ensureUnitLookup(): World['unitLookupPool'] {
     if (
       this.unitLookup &&
       this.unitLookup.unitsRef === this.units &&
       this.unitLookup.size === this.units.length
     )
       return this.unitLookup;
-    const byId = new Map<number, Unit>();
-    const champions: Unit[] = [];
-    const blueChampions: Unit[] = [];
-    const redChampions: Unit[] = [];
-    const structures: Unit[] = [];
-    const blue: Unit[] = [];
-    const red: Unit[] = [];
-    let hasGaren = false;
-    let hasMasterYi = false;
-    for (let i = 0; i < this.units.length; i++) {
-      const u = this.units[i];
-      byId.set(u.id, u);
-      if (u.kind === 'champion') {
-        champions.push(u);
-        if (u.team === 'blue') blueChampions.push(u);
-        else if (u.team === 'red') redChampions.push(u);
-        if (u.champion === 'garen') hasGaren = true;
-        else if (u.champion === 'masteryi') hasMasterYi = true;
+    const pool = this.unitLookupPool;
+    const len = this.units.length;
+    if (pool.unitsRef === this.units && pool.size === len && pool.lastUnits.length === len) {
+      let unchanged = true;
+      for (let i = 0; i < len; i++) {
+        if (this.units[i] !== pool.lastUnits[i]) {
+          unchanged = false;
+          break;
+        }
       }
-      if (u.structure) structures.push(u);
-      if (u.team === 'blue') blue.push(u);
-      else if (u.team === 'red') red.push(u);
+      if (unchanged) {
+        pool.structDirty = true;
+        this.unitLookup = pool;
+        return pool;
+      }
     }
-    this.unitLookup = {
-      unitsRef: this.units,
-      size: this.units.length,
-      byId,
-      champions,
-      blueChampions,
-      redChampions,
-      structures,
-      blue,
-      red,
-      hasGaren,
-      hasMasterYi,
-    };
-    return this.unitLookup;
+    pool.unitsRef = this.units;
+    pool.size = len;
+    pool.lastUnits.length = len;
+    pool.byId.clear();
+    pool.champions.length = 0;
+    pool.championStates.length = 0;
+    pool.blueChampions.length = 0;
+    pool.redChampions.length = 0;
+    pool.structures.length = 0;
+    pool.wards.length = 0;
+    pool.blue.length = 0;
+    pool.red.length = 0;
+    pool.garenUnits.length = 0;
+    pool.masterYiUnits.length = 0;
+    pool.leonaUnits.length = 0;
+    pool.hasGaren = false;
+    pool.hasMasterYi = false;
+    pool.hasLeona = false;
+    pool.hasOriginal = false;
+    pool.structDirty = true;
+    for (let i = 0; i < len; i++) {
+      const u = this.units[i];
+      pool.lastUnits[i] = u;
+      pool.byId.set(u.id, u);
+      if (u.kind === 'champion') {
+        pool.champions.push(u);
+        const st = this.player?.id === u.id ? this.player : this.championRecords.get(u.id);
+        if (st) {
+          pool.championStates.push(st);
+          if (st.original) pool.hasOriginal = true;
+        }
+        if (u.team === 'blue') pool.blueChampions.push(u);
+        else if (u.team === 'red') pool.redChampions.push(u);
+        if (u.champion === 'garen') {
+          pool.hasGaren = true;
+          pool.garenUnits.push(u);
+        } else if (u.champion === 'masteryi') {
+          pool.hasMasterYi = true;
+          pool.masterYiUnits.push(u);
+        } else if (u.champion === 'leona') {
+          pool.hasLeona = true;
+          pool.leonaUnits.push(u);
+        }
+      } else if (u.kind === 'ward') {
+        pool.wards.push(u);
+      }
+      if (u.structure || isStructureKind(u.kind)) pool.structures.push(u);
+      if (u.team === 'blue') pool.blue.push(u);
+      else if (u.team === 'red') pool.red.push(u);
+    }
+    this.unitLookup = pool;
+    return pool;
   }
   private indexUnit(u: Unit): void {
     if (!this.unitLookup) return;
@@ -808,18 +896,38 @@ export class World {
       this.spatialValid = false;
       return;
     }
-    this.unitLookup.size = this.units.length;
-    this.unitLookup.byId.set(u.id, u);
+    const pool = this.unitLookup;
+    pool.size = this.units.length;
+    pool.lastUnits.push(u);
+    pool.byId.set(u.id, u);
     if (u.kind === 'champion') {
-      this.unitLookup.champions.push(u);
-      if (u.team === 'blue') this.unitLookup.blueChampions.push(u);
-      else if (u.team === 'red') this.unitLookup.redChampions.push(u);
-      if (u.champion === 'garen') this.unitLookup.hasGaren = true;
-      else if (u.champion === 'masteryi') this.unitLookup.hasMasterYi = true;
+      pool.champions.push(u);
+      const st = this.player?.id === u.id ? this.player : this.championRecords.get(u.id);
+      if (st) {
+        pool.championStates.push(st);
+        if (st.original) pool.hasOriginal = true;
+      }
+      if (u.team === 'blue') pool.blueChampions.push(u);
+      else if (u.team === 'red') pool.redChampions.push(u);
+      if (u.champion === 'garen') {
+        pool.hasGaren = true;
+        pool.garenUnits.push(u);
+      } else if (u.champion === 'masteryi') {
+        pool.hasMasterYi = true;
+        pool.masterYiUnits.push(u);
+      } else if (u.champion === 'leona') {
+        pool.hasLeona = true;
+        pool.leonaUnits.push(u);
+      }
+    } else if (u.kind === 'ward') {
+      pool.wards.push(u);
     }
-    if (u.structure) this.unitLookup.structures.push(u);
-    if (u.team === 'blue') this.unitLookup.blue.push(u);
-    else if (u.team === 'red') this.unitLookup.red.push(u);
+    if (u.structure || isStructureKind(u.kind)) {
+      pool.structures.push(u);
+      pool.structDirty = true;
+    }
+    if (u.team === 'blue') pool.blue.push(u);
+    else if (u.team === 'red') pool.red.push(u);
     if (
       this.spatialValid &&
       u.hp > 0 &&
@@ -828,7 +936,7 @@ export class World {
     ) {
       const grid = u.team === 'blue' ? this.spatialBlue! : this.spatialRed!;
       const dirty = u.team === 'blue' ? this.spatialDirtyBlue : this.spatialDirtyRed;
-      const cell = (this.spatialCoord(u.y) << 4) | this.spatialCoord(u.x);
+      const cell = (this.spatialCoord(u.y) << 5) | this.spatialCoord(u.x);
       const bucket = grid[cell];
       if (bucket.length === 0) dirty.push(cell);
       bucket.push(u);
@@ -927,7 +1035,7 @@ export class World {
     return this.tick / TICK_RATE;
   }
   get hero(): TeamUnit {
-    const hero = this.units.find((u) => u.id === this.player.id && u.kind === 'champion');
+    const hero = this.unit(this.player.id);
     if (!hero || hero.kind !== 'champion') throw new Error('Missing player champion');
     return hero;
   }
@@ -945,16 +1053,29 @@ export class World {
   }
   emit(type: SimEvent['type'], p: Vec2, data: Partial<SimEvent> = {}): void {
     const unit = data.unit === undefined ? undefined : this.unit(data.unit);
-    const privateFeedback = ['move', 'gold', 'message', 'level'].includes(type);
+    const privateFeedback =
+      type === 'move' || type === 'gold' || type === 'message' || type === 'level';
     // Hawkshot arrival belongs to its remote point, even when its owner is revealed.
     const unitAttached = unit !== undefined && type !== 'scout-arrival';
-    const audience = (['blue', 'red'] as const).filter((team) =>
-      privateFeedback
-        ? team === (data.team ?? 'blue')
-        : unit?.team === team ||
-          this.pointVisible(p, team) ||
-          (unitAttached && this.visible(unit, team))
-    );
+    const audience: Team[] = [];
+    if (privateFeedback) {
+      const targetTeam = data.team ?? 'blue';
+      if (targetTeam === 'blue') audience.push('blue');
+      else if (targetTeam === 'red') audience.push('red');
+    } else {
+      if (
+        unit?.team === 'blue' ||
+        this.pointVisible(p, 'blue') ||
+        (unitAttached && this.visible(unit, 'blue'))
+      )
+        audience.push('blue');
+      if (
+        unit?.team === 'red' ||
+        this.pointVisible(p, 'red') ||
+        (unitAttached && this.visible(unit, 'red'))
+      )
+        audience.push('red');
+    }
     this.events.push({
       id: this.nextId++,
       tick: this.tick,
@@ -1377,7 +1498,7 @@ export class World {
   }
   private advanceJungleCamps(): void {
     for (const camp of this.jungleCamps) {
-      const definition = RIFT_CAMPS.find((c) => c.id === camp.id)!;
+      const definition = RIFT_CAMPS_BY_ID.get(camp.id)!;
       for (const wave of camp.splitWaves) {
         if (wave.status !== 'pending' || this.tick < wave.readyTick) continue;
         const split = definition.splits.find((s) => s.parentSlot === wave.parentSlot)!;
@@ -1461,7 +1582,7 @@ export class World {
       if (readyTick === undefined) continue;
       const remaining = readyTick - this.tick;
       if (remaining <= 0 || remaining > 60 * TICK_RATE) continue;
-      const definition = RIFT_CAMPS.find((entry) => entry.id === camp.id)!;
+      const definition = RIFT_CAMPS_BY_ID.get(camp.id)!;
       if (readyTick === definition.firstReadyTick) continue;
       const isBuff = definition.species === 'blue' || definition.species === 'red';
       if (!isBuff && remaining > 10 * TICK_RATE) continue;
@@ -1762,18 +1883,37 @@ export class World {
       );
     for (let i = 0; i < this.units.length; i++) {
       const unit = this.units[i];
-      if (unit.slows.length) unit.slows = unit.slows.filter((slow) => slow.endTick > this.tick);
-      if (unit.shields.length)
-        unit.shields = unit.shields.filter((shield) => shield.endTick > this.tick);
-      if (unit.illumination.length)
-        unit.illumination = unit.illumination.filter((mark) => mark.endTick > this.tick);
+      if (unit.slows.length) {
+        let w = 0;
+        for (let j = 0; j < unit.slows.length; j++)
+          if (unit.slows[j].endTick > this.tick) unit.slows[w++] = unit.slows[j];
+        unit.slows.length = w;
+      }
+      if (unit.shields.length) {
+        let w = 0;
+        for (let j = 0; j < unit.shields.length; j++)
+          if (unit.shields[j].endTick > this.tick) unit.shields[w++] = unit.shields[j];
+        unit.shields.length = w;
+      }
+      if (unit.illumination.length) {
+        let w = 0;
+        for (let j = 0; j < unit.illumination.length; j++)
+          if (unit.illumination[j].endTick > this.tick)
+            unit.illumination[w++] = unit.illumination[j];
+        unit.illumination.length = w;
+      }
       if (
         unit.sunlight &&
         (unit.sunlight.endTick <= this.tick || !this.championState(unit.sunlight.sourceId))
       )
         unit.sunlight = null;
-      if (unit.garenEShreds.length)
-        unit.garenEShreds = unit.garenEShreds.filter((shred) => shred.endTick > this.tick);
+      if (unit.garenEShreds.length) {
+        let w = 0;
+        for (let j = 0; j < unit.garenEShreds.length; j++)
+          if (unit.garenEShreds[j].endTick > this.tick)
+            unit.garenEShreds[w++] = unit.garenEShreds[j];
+        unit.garenEShreds.length = w;
+      }
     }
     for (const state of this.activeChampionStates()) {
       if (state.alphaStrike) settleAlphaStrike(this, state, this.unit(state.id)!);
@@ -2062,11 +2202,13 @@ export class World {
     advanceRunes(this);
     advanceItemRuntime(this);
     advanceMilestone6Champions(this);
-    for (const state of this.activeChampionStates())
-      if (state.original) advanceOriginalChampion(this, this.unit(state.id)!, state);
+    if (!this.unitLookup || this.unitLookup.hasOriginal)
+      for (const state of this.activeChampionStates())
+        if (state.original) advanceOriginalChampion(this, this.unit(state.id)!, state);
     this.buildSpatialGrid();
-    for (const u of this.units) {
-      if (!this.alive(u)) {
+    for (let ui = 0; ui < this.units.length; ui++) {
+      const u = this.units[ui];
+      if (u.hp <= 0) {
         if (u.respawnTick !== null && this.tick >= u.respawnTick) this.respawn(u);
         continue;
       }
@@ -2093,7 +2235,7 @@ export class World {
         }
         u.nextThink = this.tick + this.botThinkTicks();
       }
-      const state = this.championState(u.id);
+      const state = u.kind === 'champion' ? this.championStateOf(u) : undefined;
       if (state?.original?.casts.some((cast) => cast.phase === 'windup')) continue;
       if (activeSpiritDash(this, u.id)) {
         advanceSpiritDash(this, u);
@@ -2211,15 +2353,24 @@ export class World {
     for (let i = 0; i < champList.length; i++) {
       const unit = champList[i];
       if (unit.kind !== 'champion') continue;
-      const champion = this.championState(unit.id);
+      const champion = this.championStateOf(unit);
       if (!champion) continue;
-      for (const team of ['blue', 'red'] as const) {
+      for (let ti = 0; ti < 2; ti++) {
+        const team = ti === 0 ? 'blue' : 'red';
         const previous = champion.observedStats[team];
-        const changed =
-          previous?.level !== champion.level ||
+        let changed =
+          !previous ||
+          previous.level !== champion.level ||
           previous.cs !== champion.cs ||
-          previous.inventory.length !== champion.inventory.length ||
-          previous.inventory.some((item, idx) => item !== champion.inventory[idx]);
+          previous.inventory.length !== champion.inventory.length;
+        if (!changed && previous) {
+          for (let k = 0; k < previous.inventory.length; k++) {
+            if (previous.inventory[k] !== champion.inventory[k]) {
+              changed = true;
+              break;
+            }
+          }
+        }
         if (changed && (unit.team === team || this.visible(unit, team)))
           champion.observedStats[team] = {
             level: champion.level,
@@ -2306,8 +2457,12 @@ export class World {
     advanceOwnedCompanions(this);
     this.advanceAnimationClocks();
     this.advanceImpactVisuals();
-    if (this.events.length && this.tick - this.events[0].tick >= 150)
-      this.events = this.events.filter((e) => this.tick - e.tick < 150);
+    if (this.events.length && this.tick - this.events[0].tick >= 150) {
+      let drop = 0;
+      const cutoff = this.tick - 150;
+      while (drop < this.events.length && this.events[drop].tick <= cutoff) drop++;
+      if (drop > 0) this.events.splice(0, drop);
+    }
     let pruneUnits = false;
     for (let i = 0; i < this.units.length; i++) {
       const u = this.units[i];
@@ -2422,11 +2577,11 @@ export class World {
       return false;
     if (u.team === team || this.pointVisible(u, team)) return true;
     if (this.unitLookup && !this.unitLookup.hasGaren) return false;
-    const candidates = this.unitLookup ? this.unitLookup.champions : this.units;
+    const candidates = this.unitLookup ? this.unitLookup.garenUnits : this.units;
     for (let i = 0; i < candidates.length; i++) {
       const source = candidates[i];
       if (source.champion !== 'garen' || source.team !== team) continue;
-      const reveal = this.championState(source.id)?.garenRReveal;
+      const reveal = this.championStateOf(source)?.garenRReveal;
       if (reveal && reveal.targetId === u.id && this.tick < reveal.endTick) return true;
     }
     return false;
@@ -2544,7 +2699,7 @@ export class World {
       const cy0 = this.spatialCoord(py - pad);
       const cy1 = this.spatialCoord(py + pad);
       for (let cy = cy0; cy <= cy1; cy++) {
-        const row = cy << 4;
+        const row = cy << 5;
         for (let cx = cx0; cx <= cx1; cx++) {
           const bucket = grid[row | cx];
           for (let i = 0; i < bucket.length; i++) {
@@ -2664,7 +2819,7 @@ export class World {
   targetable(unit: Unit): boolean {
     if (unit.hp <= 0) return false;
     if (unit.kind === 'champion') {
-      const state = this.championState(unit.id);
+      const state = this.championStateOf(unit);
       if ((state?.itemState?.stasisUntilTick ?? 0) > this.tick) return false;
       if (unit.champion === 'masteryi' && alphaVanished(state)) return false;
       return true;
@@ -2680,12 +2835,32 @@ export class World {
       return false;
     if (
       unit.kind === 'champion' &&
-      (this.championState(unit.id)?.itemState?.stasisUntilTick ?? 0) > this.tick
+      (this.championStateOf(unit)?.itemState?.stasisUntilTick ?? 0) > this.tick
     )
       return false;
-    if (!unit.structure) return true;
+    const st = unit.structure;
+    if (!st) return true;
+    if (st.role === 'outer-turret') return true;
+    if (this.unitLookup && (unit.team === 'blue' || unit.team === 'red')) {
+      if (this.unitLookup.structDirty) this.refreshStructureMasks(this.unitLookup);
+      const mask =
+        unit.team === 'blue' ? this.unitLookup.structMaskBlue : this.unitLookup.structMaskRed;
+      const base = structureLaneIndex(st.lane) << 2;
+      switch (st.role) {
+        case 'inner-turret':
+          return (mask & (1 << base)) === 0;
+        case 'inhibitor-turret':
+          return (mask & (3 << base)) === 0;
+        case 'inhibitor':
+          return (mask & (7 << base)) === 0;
+        case 'nexus-turret':
+          return (mask & (1 << 16)) !== 0;
+        case 'nexus':
+          return (mask & (1 << 16)) !== 0 && (mask & (1 << 15)) === 0;
+      }
+    }
     const structureList = this.unitLookup ? this.unitLookup.structures : this.units;
-    const aliveRole = (role: NonNullable<Unit['structure']>['role'], lane = unit.structure!.lane) => {
+    const aliveRole = (role: NonNullable<Unit['structure']>['role'], lane = st.lane) => {
       for (let i = 0; i < structureList.length; i++) {
         const u = structureList[i];
         if (
@@ -2706,9 +2881,7 @@ export class World {
       }
       return false;
     };
-    switch (unit.structure.role) {
-      case 'outer-turret':
-        return true;
+    switch (st.role) {
       case 'inner-turret':
         return !aliveRole('outer-turret');
       case 'inhibitor-turret':
@@ -2823,7 +2996,7 @@ export class World {
       const cy0 = this.spatialCoord(uy - pad);
       const cy1 = this.spatialCoord(uy + pad);
       for (let cy = cy0; cy <= cy1; cy++) {
-        const row = cy << 4;
+        const row = cy << 5;
         for (let cx = cx0; cx <= cx1; cx++) {
           const bucket = grid[row | cx];
           for (let i = 0; i < bucket.length; i++) {
@@ -2907,14 +3080,25 @@ export class World {
       this.abilityCooldownTicks(slot, u.id) > 0
     )
       return;
-    const threatened = this.units.some(
-      (enemy) =>
+    const enemies = this.unitLookup
+      ? u.team === 'blue'
+        ? this.unitLookup.redChampions
+        : this.unitLookup.blueChampions
+      : this.units;
+    let threatened = false;
+    for (let i = 0; i < enemies.length; i++) {
+      const enemy = enemies[i];
+      if (
         enemy.kind === 'champion' &&
         enemy.team !== u.team &&
-        this.alive(enemy) &&
+        enemy.hp > 0 &&
         distance(u, enemy) <= 1150 &&
         this.visible(enemy, u.team)
-    );
+      ) {
+        threatened = true;
+        break;
+      }
+    }
     if (threatened)
       this.enqueue({ type: 'cast', unit: u.id, ability: slot, point: { x: u.x, y: u.y } });
   }
@@ -3320,28 +3504,46 @@ export class World {
     return best;
   }
   private threateningTower(u: Unit, point: Vec2, attackingChampion = false): Unit | undefined {
-    return this.units.find((tower) => {
-      if (
-        tower.kind !== 'turret' ||
-        tower.team === u.team ||
-        !this.alive(tower) ||
-        !this.visible(tower, u.team) ||
-        distance(tower, point) > tower.range + u.radius + 100
-      )
-        return false;
+    const structs = this.unitLookup ? this.unitLookup.structures : this.units;
+    const allies = this.unitLookup
+      ? u.team === 'blue'
+        ? this.unitLookup.blue
+        : this.unitLookup.red
+      : this.units;
+    const px = point.x,
+      py = point.y;
+    for (let i = 0; i < structs.length; i++) {
+      const tower = structs[i];
+      if (tower.kind !== 'turret' || tower.team === u.team || tower.hp <= 0) continue;
+      const limit = tower.range + u.radius + 100;
+      const dx = tower.x - px;
+      if (dx > limit || dx < -limit) continue;
+      const dy = tower.y - py;
+      if (dy > limit || dy < -limit) continue;
+      if (dx * dx + dy * dy > limit * limit * 1.000001) continue;
+      if (Math.hypot(dx, dy) > limit || !this.visible(tower, u.team)) continue;
       const targetingUs =
         (tower.order.type === 'attack' && tower.order.target === u.id) ||
         (tower.releaseTick !== null && tower.attackTarget === u.id);
-      const cover = this.units.some(
-        (ally) =>
-          ally.team === u.team &&
-          isLaneMinionKind(ally.kind) &&
-          this.alive(ally) &&
-          distance(tower, ally) <= tower.range + ally.radius &&
-          this.visible(ally, u.team)
-      );
-      return targetingUs || attackingChampion || !cover;
-    });
+      if (targetingUs || attackingChampion) return tower;
+      let hasCover = false;
+      for (let j = 0; j < allies.length; j++) {
+        const ally = allies[j];
+        if (ally.team !== u.team || !isLaneMinionKind(ally.kind) || ally.hp <= 0) continue;
+        const cLim = tower.range + ally.radius;
+        const cdx = tower.x - ally.x;
+        if (cdx > cLim || cdx < -cLim) continue;
+        const cdy = tower.y - ally.y;
+        if (cdy > cLim || cdy < -cLim) continue;
+        if (cdx * cdx + cdy * cdy > cLim * cLim * 1.000001) continue;
+        if (Math.hypot(cdx, cdy) <= cLim && this.visible(ally, u.team)) {
+          hasCover = true;
+          break;
+        }
+      }
+      if (!hasCover) return tower;
+    }
+    return undefined;
   }
   private safeAttackPosition(u: Unit, target: Unit): boolean {
     const away = direction(target, u);
@@ -3422,21 +3624,23 @@ export class World {
     return this.tick >= baronReadyTick(ownClearTick);
   }
   private hasBaronPitWard(team: Team): boolean {
-    return (
-      this.units.some(
-        (ward) =>
-          ward.kind === 'ward' &&
-          ward.team === team &&
-          this.alive(ward) &&
-          distance(ward, RIFT_BARON.point) <= 800 &&
-          this.battlefield.lineOfSight(ward, RIFT_BARON.point)
-      ) ||
-      this.pendingWards.some(
-        (ward) =>
-          ward.team === team &&
-          distance(ward.point, RIFT_BARON.point) <= 800 &&
-          this.battlefield.lineOfSight(ward.point, RIFT_BARON.point)
+    const wards = this.unitLookup ? this.unitLookup.wards : this.units;
+    for (let i = 0; i < wards.length; i++) {
+      const ward = wards[i];
+      if (
+        ward.kind === 'ward' &&
+        ward.team === team &&
+        ward.hp > 0 &&
+        distance(ward, RIFT_BARON.point) <= 800 &&
+        this.battlefield.lineOfSight(ward, RIFT_BARON.point)
       )
+        return true;
+    }
+    return this.pendingWards.some(
+      (ward) =>
+        ward.team === team &&
+        distance(ward.point, RIFT_BARON.point) <= 800 &&
+        this.battlefield.lineOfSight(ward.point, RIFT_BARON.point)
     );
   }
   private planLaneScout(u: Unit): void {
@@ -4839,17 +5043,25 @@ export class World {
     // Keep a valid committed windup; retargeting through setOrder would cancel it.
     if (u.releaseTick !== null && this.validTarget(u, this.unit(u.attackTarget ?? -1))) return;
     if (this.planMasterYiSustain(u)) return;
-    const observedChampions = this.units.filter(
-      (other) =>
+    const champList = this.unitLookup ? this.unitLookup.champions : this.units;
+    const observedAllies: Unit[] = [];
+    const observedEnemies: Unit[] = [];
+    for (let i = 0; i < champList.length; i++) {
+      const other = champList[i];
+      if (
         other.id !== u.id &&
         other.kind === 'champion' &&
-        this.alive(other) &&
+        other.hp > 0 &&
         this.visible(other, u.team)
-    );
+      ) {
+        if (other.team === u.team) observedAllies.push(other);
+        else observedEnemies.push(other);
+      }
+    }
     const disengage = botDisengagePoint(
       u,
-      observedChampions.filter((other) => other.team === u.team),
-      observedChampions.filter((other) => other.team !== u.team),
+      observedAllies,
+      observedEnemies,
       this.battlefield.spawns[u.team],
       (point) =>
         this.battlefield.lineWalkable(u, point, u.radius, u.team) &&
@@ -5344,7 +5556,7 @@ export class World {
   }
   private advanceUnit(u: Unit, attackOnly = false): void {
     if (u.kind === 'monster' && u.monster.species === 'scuttler') return;
-    const state = this.championState(u.id);
+    const state = this.championStateOf(u);
     let target = u.attackTarget === null ? undefined : this.unit(u.attackTarget);
     if (u.releaseTick !== null) {
       if (!this.validTarget(u, target)) {
@@ -5839,7 +6051,7 @@ export class World {
       }
       const dir = direction(u, waypoint),
         amount = Math.min(d, remaining);
-      const state = this.championState(u.id);
+      const state = this.championStateOf(u);
       if (state) state.castAnimation = null;
       this.finishAttackPresentation(u, 'action');
       u.x += dir.x * amount;
@@ -5854,7 +6066,11 @@ export class World {
     }
   }
   movementSpeed(u: Unit): number {
-    const owner = this.championState(u.id);
+    if (u.kind !== 'champion') {
+      const haste = u.summonerHealSpeedUntil > this.tick ? 1 + SUMMONER_HEAL.speedBonus : 1;
+      return u.speed * dragonBonusMoveSpeedMultiplier(this, u) * this.slowFactor(u) * haste;
+    }
+    const owner = this.championStateOf(u);
     const q = owner?.garenQ;
     const highlander = u.champion === 'masteryi' ? activeHighlander(owner, this.tick) : null;
     const youmuus =
@@ -5867,18 +6083,27 @@ export class World {
       1 +
       (u.summonerHealSpeedUntil > this.tick ? SUMMONER_HEAL.speedBonus : 0) +
       (q && q.speedUntil > this.tick ? GAREN_Q.movementSpeedBonus : 0) +
-      foxFireMovementBonus(this, u) +
+      (u.champion === 'ahri' ? foxFireMovementBonus(this, u) : 0) +
       (highlander ? MASTER_YI_R.movementSpeedPercentByRank[highlander.rank - 1] / 100 : 0) +
       youmuus +
       shacklesSpeed;
-    const river =
-      this.alive(u) &&
-      this.scuttlers?.speedBuffs.some((s) => s.unitId === u.id && s.endTick > this.tick)
-        ? SCUTTLER_POLICY.shrineSpeedFraction
-        : 0;
+    let river = 0;
+    const speedBuffs = this.scuttlers?.speedBuffs;
+    if (u.hp > 0 && speedBuffs && speedBuffs.length > 0) {
+      for (let i = 0; i < speedBuffs.length; i++) {
+        const s = speedBuffs[i];
+        if (s.unitId === u.id && s.endTick > this.tick) {
+          river = SCUTTLER_POLICY.shrineSpeedFraction;
+          break;
+        }
+      }
+    }
     const dragonMult = dragonBonusMoveSpeedMultiplier(this, u);
     return (
-      u.speed * dragonMult * this.slowFactor(u) * (haste + river + companionMovementBonus(this, u))
+      u.speed *
+      dragonMult *
+      this.slowFactor(u) *
+      (haste + river + (this.companions.length ? companionMovementBonus(this, u) : 0))
     );
   }
   perseveranceRegenPerSecond(u: Unit): number {
@@ -5908,29 +6133,37 @@ export class World {
       this.tick + Math.round(GAREN_PASSIVE.interruptionSeconds * TICK_RATE);
   }
   slowFactor(u: Unit): number {
-    if (this.controlImmune(u, 'slow')) return 1;
-    if (u.champion === 'masteryi' && activeHighlander(this.championState(u.id), this.tick))
+    const tick = this.tick;
+    if (
+      u.slowUntil <= tick &&
+      (!u.charm || u.charm.endTick <= tick) &&
+      (!u.criticalSlow || tick >= u.criticalSlow.endTick) &&
+      u.slows.length === 0
+    )
       return 1;
+    if (this.controlImmune(u, 'slow')) return 1;
+    if (u.champion === 'masteryi' && activeHighlander(this.championStateOf(u), tick)) return 1;
     // Retain the old diagnostic fields, but all new combat applications also
     // retain independent source/effect state so later hits cannot erase them.
     let slow = Math.min(
-      u.slowUntil > this.tick ? u.slowMultiplier : 1,
-      u.charm && u.charm.endTick > this.tick ? AHRI_E_POLICY.movementMultiplier : 1
+      u.slowUntil > tick ? u.slowMultiplier : 1,
+      u.charm && u.charm.endTick > tick ? AHRI_E_POLICY.movementMultiplier : 1
     );
     const critical = u.criticalSlow;
-    if (critical && this.tick < critical.endTick) {
+    if (critical && tick < critical.endTick) {
       const progress = Math.max(
         0,
-        (this.tick - critical.startTick) / (critical.endTick - critical.startTick)
+        (tick - critical.startTick) / (critical.endTick - critical.startTick)
       );
       slow = Math.min(
         slow,
         critical.startMultiplier + (critical.endMultiplier - critical.startMultiplier) * progress
       );
     }
-    for (const effect of u.slows) {
-      if (effect.startTick > this.tick || effect.endTick <= this.tick) continue;
-      const progress = (this.tick - effect.startTick) / (effect.endTick - effect.startTick);
+    for (let i = 0; i < u.slows.length; i++) {
+      const effect = u.slows[i];
+      if (effect.startTick > tick || effect.endTick <= tick) continue;
+      const progress = (tick - effect.startTick) / (effect.endTick - effect.startTick);
       slow = Math.min(
         slow,
         effect.startMultiplier + (effect.endMultiplier - effect.startMultiplier) * progress
@@ -6480,44 +6713,58 @@ export class World {
     p.remaining = LUX_W.returnRange;
     return true;
   }
-  private unseenBeforeHawkshot(): Map<Team, Set<number>> {
-    const unseen = new Map<Team, Set<number>>();
+  private unseenBeforeHawkshot(): Map<Team, Set<number>> | null {
     const champions = this.unitLookup ? this.unitLookup.champions : this.units;
-    for (const team of ['blue', 'red'] as const) {
-      const active =
-        this.projectiles.some((p) => p.type === 'hawkshot' && p.team === team) ||
-        this.visionAreas.some(
-          (a) =>
-            a.kind === 'scout' &&
-            a.team === team &&
-            a.sourceId !== undefined &&
-            a.endTick > this.tick
-        ) ||
-        champions.some(
-          (u) =>
-            u.kind === 'champion' &&
-            u.team === team &&
-            this.championState(u.id)?.pendingCast?.ability === 'e'
-        );
-      if (active)
-        unseen.set(
-          team,
-          new Set(
-            champions
-              .filter(
-                (u) =>
-                  u.kind === 'champion' &&
-                  u.team !== team &&
-                  this.alive(u) &&
-                  !this.visible(u, team)
-              )
-              .map((u) => u.id)
-          )
-        );
+    let blueActive = false;
+    let redActive = false;
+    for (let i = 0; i < this.projectiles.length; i++) {
+      const p = this.projectiles[i];
+      if (p.type === 'hawkshot') {
+        if (p.team === 'blue') blueActive = true;
+        else if (p.team === 'red') redActive = true;
+      }
+    }
+    for (let i = 0; i < this.visionAreas.length && !(blueActive && redActive); i++) {
+      const a = this.visionAreas[i];
+      if (a.kind === 'scout' && a.sourceId !== undefined && a.endTick > this.tick) {
+        if (a.team === 'blue') blueActive = true;
+        else if (a.team === 'red') redActive = true;
+      }
+    }
+    if (!(blueActive && redActive)) {
+      for (let i = 0; i < champions.length; i++) {
+        const u = champions[i];
+        if (u.kind !== 'champion') continue;
+        if (this.championStateOf(u)?.pendingCast?.ability === 'e') {
+          if (u.team === 'blue') blueActive = true;
+          else if (u.team === 'red') redActive = true;
+        }
+      }
+    }
+    if (!blueActive && !redActive) return null;
+    const unseen = new Map<Team, Set<number>>();
+    if (blueActive) {
+      const set = new Set<number>();
+      for (let i = 0; i < champions.length; i++) {
+        const u = champions[i];
+        if (u.kind === 'champion' && u.team !== 'blue' && u.hp > 0 && !this.visible(u, 'blue'))
+          set.add(u.id);
+      }
+      unseen.set('blue', set);
+    }
+    if (redActive) {
+      const set = new Set<number>();
+      for (let i = 0; i < champions.length; i++) {
+        const u = champions[i];
+        if (u.kind === 'champion' && u.team !== 'red' && u.hp > 0 && !this.visible(u, 'red'))
+          set.add(u.id);
+      }
+      unseen.set('red', set);
     }
     return unseen;
   }
-  private creditHawkshotReveals(unseen: Map<Team, Set<number>>): void {
+  private creditHawkshotReveals(unseen: Map<Team, Set<number>> | null): void {
+    if (!unseen) return;
     for (const [team, ids] of unseen) {
       for (const id of ids) {
         const target = this.unit(id);
@@ -6548,38 +6795,44 @@ export class World {
     }
   }
   private advanceAnimationClocks(): void {
-    for (let i = 0; i < this.units.length; i++) {
-      const unit = this.units[i];
+    const tick = this.tick;
+    const units = this.units;
+    for (let i = 0; i < units.length; i++) {
+      const unit = units[i];
+      if (isStructureKind(unit.kind) || unit.kind === 'ward') continue;
       if (unit.champion === 'garen') {
         const attack = this.garenQAttack(unit);
         if (
           attack &&
           attack.landing === null &&
-          this.tick === garenQLandingTick(attack) &&
-          (attack.stopTick === null || this.tick < attack.stopTick)
+          tick === garenQLandingTick(attack) &&
+          (attack.stopTick === null || tick < attack.stopTick)
         )
-          attack.landing = { tick: this.tick, point: { x: unit.x, y: unit.y }, facing: unit.facing };
+          attack.landing = { tick, point: { x: unit.x, y: unit.y }, facing: unit.facing };
       }
-      const mobileAlive = !isStructureKind(unit.kind) && unit.kind !== 'ward' && unit.hp > 0;
+      const mobileAlive = unit.hp > 0;
       let moving = false;
       if (mobileAlive) {
         const dx = unit.x - unit.previous.x;
         const dy = unit.y - unit.previous.y;
-        moving = (dx !== 0 || dy !== 0) && Math.hypot(dx, dy) > 0.01;
+        if (dx !== 0 || dy !== 0) {
+          const sq = dx * dx + dy * dy;
+          moving = sq > 0.000100001 || (sq >= 0.000099999 && Math.hypot(dx, dy) > 0.01);
+        }
       }
       if (moving) {
         const nominal =
           (unit.champion === 'leona'
-            ? championProfile('leona').speed
+            ? LEONA_NOMINAL_SPEED
             : unit.kind === 'monster'
               ? MONSTERS[unit.monster.species].stats.speed
               : this.battlefield.unitStats?.[unit.kind]?.[unit.team]?.speed) ?? 325;
-        const clock = unit.runClock ?? { startTick: this.tick, previous: 0, current: 0 };
+        const clock = unit.runClock ?? { startTick: tick, previous: 0, current: 0 };
         clock.previous = clock.current;
         clock.current += DT * (nominal > 0 ? this.movementSpeed(unit) / nominal : 1);
         unit.runClock = clock;
       } else unit.runClock = null;
-      const state = unit.kind === 'champion' ? this.championState(unit.id) : undefined,
+      const state = unit.kind === 'champion' ? this.championStateOf(unit) : undefined,
         cast = state?.castAnimation;
       const casting =
         !!state?.alphaStrike ||
@@ -6590,12 +6843,11 @@ export class World {
         !!(state?.leonaR && !state.leonaR.released) ||
         (!!cast &&
           !!unit.champion &&
-          (this.tick - cast.startTick) / TICK_RATE <
-            castAnimationDuration(unit.champion, cast.ability));
+          (tick - cast.startTick) / TICK_RATE < castAnimationDuration(unit.champion, cast.ability));
       const secondary = state?.doubleStrike?.strike;
       const attacking =
-        (unit.attackCycle !== null && this.tick < unit.attackCycle.endTick) ||
-        (!!secondary && this.tick < secondary.endTick);
+        (unit.attackCycle !== null && tick < unit.attackCycle.endTick) ||
+        (!!secondary && tick < secondary.endTick);
       if (
         mobileAlive &&
         !moving &&
@@ -6604,7 +6856,7 @@ export class World {
         state?.recallEnd == null &&
         !(unit.kind === 'monster' && unit.monster.spawn)
       ) {
-        const clock = unit.idleClock ?? { startTick: this.tick, previous: 0, current: 0 };
+        const clock = unit.idleClock ?? { startTick: tick, previous: 0, current: 0 };
         clock.previous = clock.current;
         clock.current += DT;
         unit.idleClock = clock;
@@ -6613,8 +6865,8 @@ export class World {
       if (durations)
         unit.animationTimeline = advanceAnimationTimeline(
           unit.animationTimeline,
-          mobilePose(unit, state, this.tick, 1, durations, 0, moving),
-          this.tick,
+          mobilePose(unit, state, tick, 1, durations, 0, moving),
+          tick,
           durations
         );
       if (unit.champion === 'masteryi') resolvePassiveTrailMarkers(this, unit);
@@ -6671,7 +6923,7 @@ export class World {
       else visual.frames.push(frame);
     }
   }
-  private advanceProjectiles(unseen: Map<Team, Set<number>>): void {
+  private advanceProjectiles(unseen: Map<Team, Set<number>> | null): void {
     if (this.pendingAttackProjectiles.length) {
       const pending: Projectile[] = [];
       for (const p of this.pendingAttackProjectiles) {
@@ -6684,23 +6936,34 @@ export class World {
     }
     const survivors: Projectile[] = [];
     let visualIds: Set<number> | null = null;
-    for (const list of [
-      this.luxAttackVisuals,
-      this.grompAttackVisuals,
-      this.baronAttackVisuals,
-    ]) {
-      for (let i = 0; i < list.length; i++) {
-        if (list[i].stopTick === null) {
+    if (
+      this.luxAttackVisuals.length ||
+      this.grompAttackVisuals.length ||
+      this.baronAttackVisuals.length
+    ) {
+      for (let i = 0; i < this.luxAttackVisuals.length; i++)
+        if (this.luxAttackVisuals[i].stopTick === null) {
           visualIds ??= new Set();
-          visualIds.add(list[i].id);
+          visualIds.add(this.luxAttackVisuals[i].id);
         }
-      }
+      for (let i = 0; i < this.grompAttackVisuals.length; i++)
+        if (this.grompAttackVisuals[i].stopTick === null) {
+          visualIds ??= new Set();
+          visualIds.add(this.grompAttackVisuals[i].id);
+        }
+      for (let i = 0; i < this.baronAttackVisuals.length; i++)
+        if (this.baronAttackVisuals[i].stopTick === null) {
+          visualIds ??= new Set();
+          visualIds.add(this.baronAttackVisuals[i].id);
+        }
     }
     const visualFrames = visualIds
       ? new Map<number, { tick: number; x: number; y: number; facing: number }>()
       : null;
-    for (const p of this.projectiles) {
-      p.previous = { x: p.x, y: p.y };
+    for (let pi = 0; pi < this.projectiles.length; pi++) {
+      const p = this.projectiles[pi];
+      p.previous.x = p.x;
+      p.previous.y = p.y;
       if (visualIds?.has(p.id))
         visualFrames!.set(p.id, {
           tick: this.tick,
@@ -6788,22 +7051,29 @@ export class World {
         continue;
       }
       if (p.type === 'zenith') {
-        const hits = this.units
-          .flatMap((unit) => {
-            if (
-              !this.alive(unit) ||
-              !this.targetable(unit) ||
-              unit.team === p.team ||
-              isStructureKind(unit.kind) ||
-              unit.kind === 'ward' ||
-              (unit.kind === 'monster' && unit.monster.phase === 'returning') ||
-              p.zenith!.hits.includes(unit.id)
-            )
-              return [];
-            const t = sweepCircle(p, end, unit, p.radius + unit.radius);
-            return t === null ? [] : [{ unit, t }];
-          })
-          .sort((a, b) => a.t - b.t || a.unit.id - b.unit.id);
+        const minX = p.x < end.x ? p.x : end.x,
+          maxX = p.x > end.x ? p.x : end.x;
+        const minY = p.y < end.y ? p.y : end.y,
+          maxY = p.y > end.y ? p.y : end.y;
+        const hits: { unit: Unit; t: number }[] = [];
+        for (let i = 0; i < this.units.length; i++) {
+          const unit = this.units[i];
+          if (
+            unit.hp <= 0 ||
+            unit.team === p.team ||
+            isStructureKind(unit.kind) ||
+            unit.kind === 'ward' ||
+            (unit.kind === 'monster' && unit.monster.phase === 'returning')
+          )
+            continue;
+          const r = p.radius + unit.radius;
+          if (unit.x < minX - r || unit.x > maxX + r || unit.y < minY - r || unit.y > maxY + r)
+            continue;
+          if (p.zenith!.hits.includes(unit.id) || !this.targetable(unit)) continue;
+          const t = sweepCircle(p, end, unit, r);
+          if (t !== null) hits.push({ unit, t });
+        }
+        if (hits.length > 1) hits.sort((a, b) => a.t - b.t || a.unit.id - b.unit.id);
         for (const { unit, t } of hits) {
           if (source) contactZenithVisual(this, source, p, unit, t, end);
           p.zenith!.hits.push(unit.id);
@@ -6826,29 +7096,39 @@ export class World {
         continue;
       }
       if (p.type === 'charm') {
-        const hit = this.units
-          .flatMap((u) => {
-            if (
-              !this.alive(u) ||
-              !this.targetable(u) ||
-              u.team === p.team ||
-              (u.kind === 'monster' && u.monster.phase === 'returning') ||
-              isStructureKind(u.kind) ||
-              u.kind === 'ward'
-            )
-              return [];
-            const t = sweepCircle(p, end, u, p.radius + u.radius);
-            return t === null ? [] : [{ unit: u, t }];
-          })
-          .sort((a, b) => a.t - b.t || a.unit.id - b.unit.id)[0];
-        if (hit) {
-          const contact = { x: p.x + (end.x - p.x) * hit.t, y: p.y + (end.y - p.y) * hit.t };
-          endEVisualFlight(this, p, contact, 'hit', hit.unit);
-          stopCharmAudio(this, p, contact, hit.unit.id);
+        const minX = p.x < end.x ? p.x : end.x,
+          maxX = p.x > end.x ? p.x : end.x;
+        const minY = p.y < end.y ? p.y : end.y,
+          maxY = p.y > end.y ? p.y : end.y;
+        let hitUnit: Unit | undefined;
+        let hitT = Infinity;
+        for (let i = 0; i < this.units.length; i++) {
+          const u = this.units[i];
+          if (
+            u.hp <= 0 ||
+            u.team === p.team ||
+            (u.kind === 'monster' && u.monster.phase === 'returning') ||
+            isStructureKind(u.kind) ||
+            u.kind === 'ward'
+          )
+            continue;
+          const r = p.radius + u.radius;
+          if (u.x < minX - r || u.x > maxX + r || u.y < minY - r || u.y > maxY + r) continue;
+          if (!this.targetable(u)) continue;
+          const t = sweepCircle(p, end, u, r);
+          if (t !== null && (t < hitT || (t === hitT && hitUnit && u.id < hitUnit.id))) {
+            hitUnit = u;
+            hitT = t;
+          }
+        }
+        if (hitUnit) {
+          const contact = { x: p.x + (end.x - p.x) * hitT, y: p.y + (end.y - p.y) * hitT };
+          endEVisualFlight(this, p, contact, 'hit', hitUnit);
+          stopCharmAudio(this, p, contact, hitUnit.id);
           if (source) {
-            this.damage(source, hit.unit, p.damage, 'magic');
-            const applied = this.applyCharm(source, hit.unit, p.charmRank!);
-            if (applied) attachEVisualBuff(this, p, hit.unit);
+            this.damage(source, hitUnit, p.damage, 'magic');
+            const applied = this.applyCharm(source, hitUnit, p.charmRank!);
+            if (applied) attachEVisualBuff(this, p, hitUnit);
           }
         } else {
           p.x = end.x;
@@ -6864,21 +7144,27 @@ export class World {
         continue;
       }
       if (p.type === 'binding') {
-        const hits = this.units
-          .flatMap((u) => {
-            if (
-              !this.alive(u) ||
-              !this.targetable(u) ||
-              u.team === p.team ||
-              isStructureKind(u.kind) ||
-              u.kind === 'ward' ||
-              p.bindingHits!.includes(u.id)
-            )
-              return [];
-            const t = sweepCircle(p, end, u, p.radius + u.radius);
-            return t === null ? [] : [{ unit: u, t }];
-          })
-          .sort((a, b) => a.t - b.t || a.unit.id - b.unit.id);
+        const minX = p.x < end.x ? p.x : end.x,
+          maxX = p.x > end.x ? p.x : end.x;
+        const minY = p.y < end.y ? p.y : end.y,
+          maxY = p.y > end.y ? p.y : end.y;
+        const hits: { unit: Unit; t: number }[] = [];
+        for (let i = 0; i < this.units.length; i++) {
+          const u = this.units[i];
+          if (
+            u.hp <= 0 ||
+            u.team === p.team ||
+            isStructureKind(u.kind) ||
+            u.kind === 'ward'
+          )
+            continue;
+          const r = p.radius + u.radius;
+          if (u.x < minX - r || u.x > maxX + r || u.y < minY - r || u.y > maxY + r) continue;
+          if (p.bindingHits!.includes(u.id) || !this.targetable(u)) continue;
+          const t = sweepCircle(p, end, u, r);
+          if (t !== null) hits.push({ unit: u, t });
+        }
+        if (hits.length > 1) hits.sort((a, b) => a.t - b.t || a.unit.id - b.unit.id);
         let stopPoint = end;
         for (const { unit, t } of hits) {
           p.bindingHits!.push(unit.id);
@@ -6914,15 +7200,37 @@ export class World {
       }
       let contact: Unit | undefined,
         first = Infinity;
-      for (const u of this.units) {
-        if (!this.alive(u) || !this.targetable(u) || u.team === p.team) continue;
-        if (p.target !== null && u.id !== p.target) continue;
-        if (p.type === 'ultimate' && u.kind !== 'champion' && u.kind !== 'dummy') continue;
-        if (p.type !== 'attack' && (isStructureKind(u.kind) || u.kind === 'ward')) continue;
-        const t = sweepCircle(p, end, u, p.radius + u.radius);
-        if (t !== null && t < first) {
-          contact = u;
-          first = t;
+      if (p.target !== null) {
+        if (
+          target &&
+          target.team !== p.team &&
+          (p.type !== 'ultimate' || target.kind === 'champion' || target.kind === 'dummy') &&
+          (p.type === 'attack' || (!isStructureKind(target.kind) && target.kind !== 'ward'))
+        ) {
+          const t = sweepCircle(p, end, target, p.radius + target.radius);
+          if (t !== null) {
+            contact = target;
+            first = t;
+          }
+        }
+      } else {
+        const minX = p.x < end.x ? p.x : end.x,
+          maxX = p.x > end.x ? p.x : end.x;
+        const minY = p.y < end.y ? p.y : end.y,
+          maxY = p.y > end.y ? p.y : end.y;
+        for (let i = 0; i < this.units.length; i++) {
+          const u = this.units[i];
+          if (u.hp <= 0 || u.team === p.team) continue;
+          if (p.type === 'ultimate' && u.kind !== 'champion' && u.kind !== 'dummy') continue;
+          if (p.type !== 'attack' && (isStructureKind(u.kind) || u.kind === 'ward')) continue;
+          const r = p.radius + u.radius;
+          if (u.x < minX - r || u.x > maxX + r || u.y < minY - r || u.y > maxY + r) continue;
+          if (!this.targetable(u)) continue;
+          const t = sweepCircle(p, end, u, r);
+          if (t !== null && t < first) {
+            contact = u;
+            first = t;
+          }
         }
       }
       if (contact) {
@@ -7797,26 +8105,30 @@ export class World {
     if (amount > 0 && category !== 'cleanup') noteCompanionPassiveCombat(this, source, target);
     let absorbed = 0;
     // Earliest-expiring shield first; stable insertion order breaks equal-deadline ties.
-    target.shields.sort((a, b) => a.endTick - b.endTick);
-    for (const shield of target.shields) {
-      if (shield.endTick <= this.tick) continue;
-      if (shield.blackShield && kind !== 'magic') continue;
-      const used = Math.min(shield.amount, remainder);
-      shield.amount -= used;
-      if (shield.blackShield && shield.amount <= 0) {
-        markBlackShieldBrokenOnTick(target, this.tick);
+    if (target.shields.length) {
+      if (target.shields.length > 1) target.shields.sort((a, b) => a.endTick - b.endTick);
+      let w = 0;
+      for (let i = 0; i < target.shields.length; i++) {
+        const shield = target.shields[i];
+        if (shield.endTick <= this.tick) continue;
+        if (remainder > 0 && (!shield.blackShield || kind === 'magic')) {
+          const used = Math.min(shield.amount, remainder);
+          shield.amount -= used;
+          if (shield.blackShield && shield.amount <= 0) {
+            markBlackShieldBrokenOnTick(target, this.tick);
+          }
+          remainder -= used;
+          absorbed += used;
+        }
+        if (shield.amount > 0) target.shields[w++] = shield;
       }
-      remainder -= used;
-      absorbed += used;
-      if (remainder === 0) break;
+      target.shields.length = w;
     }
-    target.shields = target.shields.filter(
-      (shield) => shield.amount > 0 && shield.endTick > this.tick
-    );
     const healthLost = Math.min(target.hp, remainder);
     target.hp = Math.max(0, target.hp - remainder);
+    if (target.structure && target.hp === 0 && this.unitLookup) this.unitLookup.structDirty = true;
     if (healthLost > 0 && target.kind === 'monster') target.monster.spawn = null;
-    const attacker = this.championState(source.id);
+    const attacker = this.championStateOf(source);
     if (
       category !== 'summoner' &&
       category !== 'companion' &&
@@ -8425,6 +8737,7 @@ export class World {
     u.y = point.y;
     u.previous = { ...point };
     u.hp = u.maxHp * (u.structure?.role === 'nexus-turret' ? 0.4 : 1);
+    if (u.structure && this.unitLookup) this.unitLookup.structDirty = true;
     if (u.kind !== 'champion') this.spatialValid = false;
     u.mana = u.maxMana;
     u.deadAt = null;

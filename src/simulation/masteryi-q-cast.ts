@@ -43,9 +43,9 @@ export function captureAlphaCast(world: World, unit: Unit): void {
   });
 }
 export function advanceAlphaCasts(world: World): void {
-  for (const unit of world.units) {
+  for (const unit of world.championsOf('masteryi')) {
     if (unit.champion !== 'masteryi') continue;
-    const records = world.championState(unit.id)?.alphaCastVisuals;
+    const records = world.championStateOf(unit)?.alphaCastVisuals;
     if (!records?.length) continue;
     for (const r of records) {
       if (world.tick >= r.startTick + ALPHA_CAST_HISTORY_TICKS) continue;

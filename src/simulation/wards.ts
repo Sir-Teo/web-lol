@@ -191,20 +191,35 @@ export function hitWard(w: World, source: Unit, target: Unit): void {
   }
 }
 export function advanceWards(w: World): void {
-  for (const u of w.units) {
-    if (u.kind === 'ward' && w.alive(u) && u.ward!.expireTick <= w.tick) endWard(w, u);
-    const s = w.championState(u.id)?.trinket;
+  const wards = w.wardUnits();
+  for (let i = 0; i < wards.length; i++) {
+    const u = wards[i];
+    if (u.kind === 'ward' && u.hp > 0 && u.ward!.expireTick <= w.tick) endWard(w, u);
+  }
+  const champs = w.championUnits();
+  for (let i = 0; i < champs.length; i++) {
+    const u = champs[i];
+    if (u.kind !== 'champion') continue;
+    const s = w.championStateOf(u)?.trinket;
     if (!s) continue;
     advanceTrinket(w, u, s);
     if (s.order && distance(u, s.order) <= S.range && !wardError(w, u)) requestWard(w, u, s.order);
   }
-  const pending = w.pendingWards.filter((p) => p.readyTick <= w.tick);
-  w.pendingWards = w.pendingWards.filter((p) => p.readyTick > w.tick);
+  if (!w.pendingWards.length) return;
+  const pending: typeof w.pendingWards = [];
+  let write = 0;
+  for (let i = 0; i < w.pendingWards.length; i++) {
+    const p = w.pendingWards[i];
+    if (p.readyTick <= w.tick) pending.push(p);
+    else w.pendingWards[write++] = p;
+  }
+  w.pendingWards.length = write;
   for (const p of pending) {
     const ownerState = w.championState(p.ownerId);
+    const liveWards = w.wardUnits();
     if (p.variant === 'control') {
       const maxCtrl = maxControlWardsForQuest(ownerState?.roleQuest);
-      const ownedCtrl = w.units.filter(
+      const ownedCtrl = liveWards.filter(
         (u) =>
           u.kind === 'ward' &&
           u.ward!.ownerId === p.ownerId &&
@@ -218,7 +233,7 @@ export function advanceWards(w: World): void {
         );
     } else if (!p.variant) {
       const maxStealth = maxStealthWardsForQuest(ownerState?.roleQuest, S.maxPlaced);
-      const owned = w.units.filter(
+      const owned = liveWards.filter(
         (u) => u.kind === 'ward' && u.ward!.ownerId === p.ownerId && !u.ward!.variant && w.alive(u)
       );
       if (owned.length >= maxStealth)

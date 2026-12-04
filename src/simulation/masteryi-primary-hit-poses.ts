@@ -9,9 +9,9 @@ import type { World } from './world';
  * Finalize the contact tick after animation/death/recall placement, preserving
  * its admitted audience when lethal cleanup removes its final vision source. */
 export function advancePrimaryHitPoses(world: World): void {
-  for (const owner of world.units) {
+  for (const owner of world.championsOf('masteryi')) {
     if (owner.champion !== 'masteryi') continue;
-    for (const record of world.championState(owner.id)?.masterYiAAAudio ?? []) {
+    for (const record of world.championStateOf(owner)?.masterYiAAAudio ?? []) {
       const hit = record.impact;
       if (!hit || world.tick >= hit.tick + PRIMARY_HIT_HISTORY_TICKS) continue;
       const target = world.unit(record.targetId),

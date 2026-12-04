@@ -91,14 +91,14 @@ export function finishQProjectileVisual(
 /** Refresh visibility after the step's visibility calculation, matching the
  * existing audio observer. Hidden births may become visible during flight. */
 export function advanceQProjectileVisuals(w: ProjectileVisualWorld): void {
-  for (const r of w.ahriQProjectileVisuals ?? []) {
+  if (!w.ahriQProjectileVisuals?.length) return;
+  for (const r of w.ahriQProjectileVisuals) {
     if (r.launchTick === w.tick) r.birthAudience = audience(w, r.origin, r.team);
     if (r.turn?.tick === w.tick) r.turn.audience = audience(w, r.turn.point, r.team);
     const frame = r.frames.at(-1);
     if (frame?.tick === w.tick) frame.audience = audience(w, frame, r.team);
   }
-  if (w.ahriQProjectileVisuals)
-    w.ahriQProjectileVisuals = w.ahriQProjectileVisuals.filter(
-      (r) => !r.end || w.tick < r.end.tick + AHRI_Q_PROJECTILE_HISTORY_TICKS
-    );
+  w.ahriQProjectileVisuals = w.ahriQProjectileVisuals.filter(
+    (r) => !r.end || w.tick < r.end.tick + AHRI_Q_PROJECTILE_HISTORY_TICKS
+  );
 }

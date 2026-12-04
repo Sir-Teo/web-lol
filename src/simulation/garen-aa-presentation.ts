@@ -106,9 +106,9 @@ export function advanceGarenAttackPoses(world: World) {
     if (frames.at(-1)!.tick === frame.tick) frames[frames.length - 1] = frame;
     else frames.push(frame);
   };
-  for (const u of world.units) {
+  for (const u of world.championsOf('garen')) {
     if (u.champion !== 'garen') continue;
-    const records = world.championState(u.id)?.garenAAVisuals;
+    const records = world.championStateOf(u)?.garenAAVisuals;
     if (!records?.length) continue;
     for (const r of records) {
       if (r.poseStopTick === null && world.tick >= r.endTick) {

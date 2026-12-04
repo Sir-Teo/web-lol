@@ -426,7 +426,7 @@ export function rVisualEndTick(r: AhriRVisualHistory): number {
 /** Keep a charge epoch's birth pose even when it predates the rolling path.
  * Old completed bursts expire independently of an extended live window. */
 export function pruneRVisualHistory(w: RVisualObserverWorld) {
-  if (!w.ahriRVisuals) return;
+  if (!w.ahriRVisuals?.length) return;
   for (const r of w.ahriRVisuals) {
     const last = r.sourceFrames.at(-1)!;
     const retention = sourcePoseTicks(r, w.tick);

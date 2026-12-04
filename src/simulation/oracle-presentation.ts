@@ -22,13 +22,21 @@ export function finishOracleVisual(
 }
 /** Capture after unit movement/combat, including an early match-ending hit. */
 export function advanceOracleVisuals(w: World): void {
-  for (const owner of w.units) {
-    const s = w.championState(owner.id)?.trinket;
-    if (!s) continue;
-    s.visuals = s.visuals.filter(
-      (v) => v.stopTick === null || w.tick < oraclePresentationEndTick(v.startTick, v.stopTick)
-    );
-    for (const v of s.visuals) {
+  const champs = w.championUnits();
+  for (let i = 0; i < champs.length; i++) {
+    const owner = champs[i];
+    if (owner.kind !== 'champion') continue;
+    const s = w.championStateOf(owner)?.trinket;
+    if (!s || !s.visuals.length) continue;
+    let write = 0;
+    for (let j = 0; j < s.visuals.length; j++) {
+      const v = s.visuals[j];
+      if (v.stopTick === null || w.tick < oraclePresentationEndTick(v.startTick, v.stopTick))
+        s.visuals[write++] = v;
+    }
+    s.visuals.length = write;
+    for (let j = 0; j < s.visuals.length; j++) {
+      const v = s.visuals[j];
       if (v.stopTick === null || v.childAnchor) continue;
       const child = oracleChildTick(v.startTick, v.stopTick);
       if (child !== null && child <= w.tick)

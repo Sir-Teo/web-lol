@@ -83,9 +83,9 @@ export function captureAlphaContact(
 }
 
 export function advanceAlphaContacts(world: World): void {
-  for (const unit of world.units) {
+  for (const unit of world.championsOf('masteryi')) {
     if (unit.champion !== 'masteryi') continue;
-    const records = world.championState(unit.id)?.alphaContactVisuals;
+    const records = world.championStateOf(unit)?.alphaContactVisuals;
     if (!records?.length) continue;
     for (const r of records) {
       if (world.tick >= r.tick + ALPHA_CONTACT_HISTORY_TICKS) continue;

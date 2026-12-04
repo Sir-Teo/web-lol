@@ -28,9 +28,10 @@ export function captureLeonaDeath(state: ChampionState, unit: Unit, event: SimEv
   });
 }
 export function advanceLeonaDeaths(world: World) {
-  for (const unit of world.units) {
+  for (const unit of world.championsOf('leona')) {
     if (unit.champion !== 'leona') continue;
-    const state = world.championState(unit.id)!;
+    const state = world.championStateOf(unit)!;
+    if (!state.leonaDeathVisuals.length) continue;
     state.leonaDeathVisuals = state.leonaDeathVisuals.filter(
       (r) => world.tick < r.startTick + LEONA_DEATH_AUDIO_TICKS
     );

@@ -702,37 +702,50 @@ export class GameAudio {
     this.syncContext();
   }
   updateBaronPreview(world: World, listener = { x: 0, y: 0 }) {
+    const visuals = world.baronAttackVisuals;
+    const records = visuals.length
+      ? visuals.map((r) => ({
+          id: r.id,
+          launchTick: r.launchTick,
+          origin: r.origin,
+          castVisible: r.frames[0]?.audience.includes(world.hero.team) ?? false,
+          impact: r.impact
+            ? {
+                startTick: r.impact.startTick,
+                point: r.impact.point,
+                visible: r.impact.frames[0]?.audience.includes(world.hero.team) ?? false,
+              }
+            : null,
+        }))
+      : [];
     this.baronBasic.update(
       this.routedCombatContext(),
       this.enabled && !this.paused,
-      world.baronAttackVisuals.map((r) => ({
-        id: r.id,
-        launchTick: r.launchTick,
-        origin: r.origin,
-        castVisible: r.frames[0]?.audience.includes(world.hero.team) ?? false,
-        impact: r.impact
-          ? {
-              startTick: r.impact.startTick,
-              point: r.impact.point,
-              visible: r.impact.frames[0]?.audience.includes(world.hero.team) ?? false,
-            }
-          : null,
-      })),
+      records,
       world.tick,
       listener,
       world
     );
   }
   updateAhri(world: World, listener = { x: 0, y: 0 }) {
-    const present = world.units.some((u) => u.champion === 'ahri');
-    if (present && this.ahriLifecycle.status === 'idle') void this.ahriLifecycle.load();
-    if (present && this.ahriRecall.status === 'idle') void this.ahriRecall.load();
-    if (present && this.ahriAA.status === 'idle') void this.ahriAA.load();
-    if (present && this.ahriPassive.status === 'idle') void this.ahriPassive.load();
-    if (present && this.ahriSpiritRush.status === 'idle') void this.ahriSpiritRush.load();
-    if (present && this.ahriCharm.status === 'idle') void this.ahriCharm.load();
-    if (present && this.ahriOrb.status === 'idle') void this.ahriOrb.load();
-    if (present && this.ahriFoxFire.status === 'idle') void this.ahriFoxFire.load();
+    const champs = world.championUnits();
+    let present = false;
+    for (let i = 0; i < champs.length; i++) {
+      if (champs[i].champion === 'ahri') {
+        present = true;
+        break;
+      }
+    }
+    if (present) {
+      if (this.ahriLifecycle.status === 'idle') void this.ahriLifecycle.load();
+      if (this.ahriRecall.status === 'idle') void this.ahriRecall.load();
+      if (this.ahriAA.status === 'idle') void this.ahriAA.load();
+      if (this.ahriPassive.status === 'idle') void this.ahriPassive.load();
+      if (this.ahriSpiritRush.status === 'idle') void this.ahriSpiritRush.load();
+      if (this.ahriCharm.status === 'idle') void this.ahriCharm.load();
+      if (this.ahriOrb.status === 'idle') void this.ahriOrb.load();
+      if (this.ahriFoxFire.status === 'idle') void this.ahriFoxFire.load();
+    }
     if (this.charmWorld !== world) {
       this.charmWorld = world;
       this.charmTerminalStart = null;
@@ -743,40 +756,18 @@ export class GameAudio {
       tick += Math.max(0, this.context.currentTime - this.charmTerminalStart) * 60;
     } else this.charmTerminalStart = null;
     const records = world.ahriCharmAudio;
-    const states = charmAudioStates(
-      records,
-      tick,
-      world.hero.team,
-      (point) => world.pointVisible(point, world.hero.team),
-      (id) => world.unit(id)
-    );
+    const team = world.hero.team;
+    const visible = (point: { x: number; y: number }) => world.pointVisible(point, team);
+    const casterPoint = (id: number) => world.unit(id);
+    const states = records.length ? charmAudioStates(records, tick, team, visible, casterPoint) : [];
     const combatContext = this.routedCombatContext();
-    this.ahriCharm.update(
-      combatContext,
-      this.enabled && !this.paused,
-      records,
-      states,
-      tick,
-      listener,
-      world
-    );
-    const scene = {
-      team: world.hero.team,
-      visible: (point: { x: number; y: number }) => world.pointVisible(point, world.hero.team),
-      casterPoint: (id: number) => world.unit(id),
-    };
-    this.ahriOrb.update(
-      combatContext,
-      this.enabled && !this.paused,
-      world.ahriOrbAudio,
-      tick,
-      listener,
-      world,
-      scene
-    );
+    const active = this.enabled && !this.paused;
+    this.ahriCharm.update(combatContext, active, records, states, tick, listener, world);
+    const scene = { team, visible, casterPoint };
+    this.ahriOrb.update(combatContext, active, world.ahriOrbAudio, tick, listener, world, scene);
     this.ahriFoxFire.update(
       combatContext,
-      this.enabled && !this.paused,
+      active,
       world.ahriFoxFireAudio,
       tick,
       listener,
@@ -785,7 +776,7 @@ export class GameAudio {
     );
     this.ahriLifecycle.update(
       combatContext,
-      this.enabled && !this.paused,
+      active,
       world.ahriLifecycleAudio,
       tick,
       listener,
@@ -794,25 +785,17 @@ export class GameAudio {
     );
     this.ahriRecall.update(
       combatContext,
-      this.enabled && !this.paused,
+      active,
       world.ahriRecallAudio,
       tick,
       listener,
       world,
       scene
     );
-    this.ahriAA.update(
-      combatContext,
-      this.enabled && !this.paused,
-      world.ahriAttackAudio,
-      tick,
-      listener,
-      world,
-      scene
-    );
+    this.ahriAA.update(combatContext, active, world.ahriAttackAudio, tick, listener, world, scene);
     this.ahriPassive.update(
       combatContext,
-      this.enabled && !this.paused,
+      active,
       world.ahriPassiveAudio,
       tick,
       listener,
@@ -821,7 +804,7 @@ export class GameAudio {
     );
     this.ahriSpiritRush.update(
       combatContext,
-      this.enabled && !this.paused,
+      active,
       world.ahriSpiritRushAudio,
       tick,
       listener,
@@ -844,13 +827,19 @@ export class GameAudio {
       tick += Math.max(0, this.context.currentTime - this.luxETerminalStart) * 60;
     }
     const records = world.luxEAudio.records;
-    const allied = new Set(
-      records.filter((r) => r.team === world.hero.team).map((r) => `${r.sourceId}:${r.startTick}`)
-    );
-    const states = luxEAudioStates(records, tick).filter(
-      (s) =>
-        allied.has(s.key.slice(0, s.key.lastIndexOf(':'))) || world.pointVisible(s, world.hero.team)
-    );
+    let states: ReturnType<typeof luxEAudioStates> = [];
+    if (records.length) {
+      const allied = new Set<string>();
+      for (let i = 0; i < records.length; i++) {
+        const r = records[i];
+        if (r.team === world.hero.team) allied.add(`${r.sourceId}:${r.startTick}`);
+      }
+      states = luxEAudioStates(records, tick).filter(
+        (s) =>
+          allied.has(s.key.slice(0, s.key.lastIndexOf(':'))) ||
+          world.pointVisible(s, world.hero.team)
+      );
+    }
     this.luxE.update(
       this.routedCombatContext(),
       this.enabled && !this.paused,
@@ -860,22 +849,30 @@ export class GameAudio {
     );
   }
   updateOracle(world: World, listener = { x: 0, y: 0 }) {
-    const records = world.units.flatMap((u) => {
-      const s = world.championState(u.id)?.trinket;
-      if (!s) return [];
+    const champs = world.championUnits();
+    const team = world.hero.team;
+    const records: Parameters<typeof this.oracle.update>[2][number][] = [];
+    for (let i = 0; i < champs.length; i++) {
+      const u = champs[i];
+      if (u.kind !== 'champion') continue;
+      const s = world.championStateOf(u)?.trinket;
+      if (!s) continue;
       if ((s.kind === 'oracle' || s.visuals.length) && this.oracle.status === 'idle')
         void this.oracle.load();
-      return s.visuals.map((r) => ({
-        ...r,
-        id: u.id,
-        x: u.x,
-        y: u.y,
-        visible: u.team === world.hero.team || world.visible(u, world.hero.team),
-        endVisible:
-          u.team === world.hero.team ||
-          world.pointVisible(r.childAnchor?.point ?? u, world.hero.team),
-      }));
-    });
+      if (!s.visuals.length) continue;
+      const uVisible = u.team === team || world.visible(u, team);
+      for (let j = 0; j < s.visuals.length; j++) {
+        const r = s.visuals[j];
+        records.push({
+          ...r,
+          id: u.id,
+          x: u.x,
+          y: u.y,
+          visible: uVisible,
+          endVisible: u.team === team || world.pointVisible(r.childAnchor?.point ?? u, team),
+        });
+      }
+    }
     // Continue the result's audio tail without mutating the frozen checkpoint.
     // AudioContext time pauses with menus/hidden tabs, independently of rendering.
     let tick = world.tick;
@@ -896,25 +893,34 @@ export class GameAudio {
     );
   }
   updateLeona(world: World, listener = { x: 0, y: 0 }) {
-    const leonas = world.units.filter((u) => u.champion === 'leona');
-    if (leonas.length && this.leonaW.status === 'idle') void this.leonaW.load();
-    if (leonas.length && this.leonaE.status === 'idle') void this.leonaE.load();
-    if (leonas.length && this.leonaR.status === 'idle') void this.leonaR.load();
-    if (leonas.length && this.leonaQ.status === 'idle') void this.leonaQ.load();
-    if (leonas.length && this.leonaAA.status === 'idle') void this.leonaAA.load();
-    if (leonas.length && this.leonaSunlight.status === 'idle') void this.leonaSunlight.load();
-    if (leonas.length && this.leonaDeath.status === 'idle') void this.leonaDeath.load();
+    const champs = world.championsOf('leona');
+    const leonas: typeof champs[number][] = [];
+    for (let i = 0; i < champs.length; i++)
+      if (champs[i].champion === 'leona') leonas.push(champs[i]);
+    if (leonas.length) {
+      if (this.leonaW.status === 'idle') void this.leonaW.load();
+      if (this.leonaE.status === 'idle') void this.leonaE.load();
+      if (this.leonaR.status === 'idle') void this.leonaR.load();
+      if (this.leonaQ.status === 'idle') void this.leonaQ.load();
+      if (this.leonaAA.status === 'idle') void this.leonaAA.load();
+      if (this.leonaSunlight.status === 'idle') void this.leonaSunlight.load();
+      if (this.leonaDeath.status === 'idle') void this.leonaDeath.load();
+    }
     const team = world.hero.team;
-    const records = leonas.flatMap((u) =>
-      world.championState(u.id)!.leonaWVisuals.map((r) => ({
-        ...r,
-        id: u.id,
-        castVisible:
-          r.frames[0].audience.includes(team) && world.pointVisible(r.frames.at(-1)!, team),
-        burstVisible:
-          !!r.detonation?.audience.includes(team) && world.pointVisible(r.detonation!.point, team),
-      }))
-    );
+    const pointVisible = (point: { x: number; y: number }) => world.pointVisible(point, team);
+    const records = leonas.length
+      ? leonas.flatMap((u) =>
+          world.championStateOf(u)!.leonaWVisuals.map((r) => ({
+            ...r,
+            id: u.id,
+            castVisible:
+              r.frames[0].audience.includes(team) && world.pointVisible(r.frames.at(-1)!, team),
+            burstVisible:
+              !!r.detonation?.audience.includes(team) &&
+              world.pointVisible(r.detonation!.point, team),
+          }))
+        )
+      : [];
     // Continue finite result sounds on the audio clock without changing saved ticks.
     let tick = world.tick;
     if (!world.winner) this.leonaTerminalWorld = undefined;
@@ -926,88 +932,104 @@ export class GameAudio {
       tick += Math.max(0, this.context.currentTime - this.leonaTerminalStart) * 60;
     }
     const combatContext = this.routedCombatContext();
-    this.leonaW.update(combatContext, this.enabled && !this.paused, records, tick, listener);
+    const active = this.enabled && !this.paused;
+    this.leonaW.update(combatContext, active, records, tick, listener);
     this.leonaDeath.update(
       combatContext,
-      this.enabled && !this.paused,
-      leonas.flatMap((u) =>
-        world.championState(u.id)!.leonaDeathVisuals.map((r) => ({ ...r, id: u.id }))
-      ),
+      active,
+      leonas.length
+        ? leonas.flatMap((u) =>
+            world.championStateOf(u)!.leonaDeathVisuals.map((r) => ({ ...r, id: u.id }))
+          )
+        : [],
       tick,
       listener,
       team
     );
     this.leonaSunlight.update(
       combatContext,
-      this.enabled && !this.paused,
+      active,
       world.sunlightVisuals,
       tick,
       listener,
-      (point) => world.pointVisible(point, team),
+      pointVisible,
       team
     );
     this.leonaAA.update(
       combatContext,
-      this.enabled && !this.paused,
-      leonas.flatMap((u) =>
-        world.championState(u.id)!.leonaAAVisuals.map((r) => ({ ...r, id: u.id }))
-      ),
+      active,
+      leonas.length
+        ? leonas.flatMap((u) =>
+            world.championStateOf(u)!.leonaAAVisuals.map((r) => ({ ...r, id: u.id }))
+          )
+        : [],
       tick,
       listener,
-      (point) => world.pointVisible(point, team),
+      pointVisible,
       team
     );
     this.leonaQ.update(
       combatContext,
-      this.enabled && !this.paused,
-      leonas.flatMap((u) =>
-        world.championState(u.id)!.leonaQVisuals.map((r) => ({ ...r, id: u.id }))
-      ),
+      active,
+      leonas.length
+        ? leonas.flatMap((u) =>
+            world.championStateOf(u)!.leonaQVisuals.map((r) => ({ ...r, id: u.id }))
+          )
+        : [],
       tick,
       listener,
-      (point) => world.pointVisible(point, team),
+      pointVisible,
       team
     );
     this.leonaE.update(
       combatContext,
-      this.enabled && !this.paused,
-      leonas.flatMap((u) =>
-        world.championState(u.id)!.leonaEVisuals.map((r) => ({ ...r, id: u.id }))
-      ),
+      active,
+      leonas.length
+        ? leonas.flatMap((u) =>
+            world.championStateOf(u)!.leonaEVisuals.map((r) => ({ ...r, id: u.id }))
+          )
+        : [],
       tick,
       listener,
-      (point) => world.pointVisible(point, team),
+      pointVisible,
       team
     );
     this.leonaR.update(
       combatContext,
-      this.enabled && !this.paused,
-      leonas.flatMap((u) =>
-        world.championState(u.id)!.leonaRVisuals.map((r) => ({ ...r, id: u.id }))
-      ),
+      active,
+      leonas.length
+        ? leonas.flatMap((u) =>
+            world.championStateOf(u)!.leonaRVisuals.map((r) => ({ ...r, id: u.id }))
+          )
+        : [],
       tick,
       listener,
-      (point) => world.pointVisible(point, team),
+      pointVisible,
       team
     );
   }
   updateGaren(world: World, listener = { x: 0, y: 0 }) {
-    const garens = world.units.filter((u) => u.champion === 'garen');
+    const garenSource = world.championsOf('garen');
+    const garens: typeof garenSource[number][] = [];
+    for (let i = 0; i < garenSource.length; i++)
+      if (garenSource[i].champion === 'garen') garens.push(garenSource[i]);
     if (garens.length && this.garenP.status === 'idle') void this.garenP.load();
-    const recovery = garens.flatMap((u) =>
-      world.championState(u.id)!.garenPassiveVisuals.map((r) => {
-        const at = r.point ?? u;
-        return {
-          ...r,
-          id: u.id,
-          x: at.x,
-          y: at.y,
-          visible:
-            u.team === world.hero.team ||
-            (world.visible(u, world.hero.team) && world.pointVisible(at, world.hero.team)),
-        };
-      })
-    );
+    const recovery = garens.length
+      ? garens.flatMap((u) =>
+          world.championStateOf(u)!.garenPassiveVisuals.map((r) => {
+            const at = r.point ?? u;
+            return {
+              ...r,
+              id: u.id,
+              x: at.x,
+              y: at.y,
+              visible:
+                u.team === world.hero.team ||
+                (world.visible(u, world.hero.team) && world.pointVisible(at, world.hero.team)),
+            };
+          })
+        )
+      : [];
     let recoveryTick = world.tick;
     if (!world.winner) this.garenPTerminalWorld = undefined;
     else if (this.context) {
@@ -1017,187 +1039,205 @@ export class GameAudio {
       }
       recoveryTick += Math.max(0, this.context.currentTime - this.garenPTerminalStart) * 60;
     }
-    const yiUnits = world.units.filter((u) => u.champion === 'masteryi');
-    if (yiUnits.length && this.masterYiAA.status === 'idle') void this.masterYiAA.load();
-    if (yiUnits.length && this.masterYiE.status === 'idle') void this.masterYiE.load();
-    if (yiUnits.length && this.masterYiW.status === 'idle') void this.masterYiW.load();
-    if (yiUnits.length && this.masterYiR.status === 'idle') void this.masterYiR.load();
-    if (yiUnits.length && this.masterYiQ.status === 'idle') void this.masterYiQ.load();
+    const yiSource = world.championsOf('masteryi');
+    const yiUnits: typeof yiSource[number][] = [];
+    for (let i = 0; i < yiSource.length; i++)
+      if (yiSource[i].champion === 'masteryi') yiUnits.push(yiSource[i]);
+    if (yiUnits.length) {
+      if (this.masterYiAA.status === 'idle') void this.masterYiAA.load();
+      if (this.masterYiE.status === 'idle') void this.masterYiE.load();
+      if (this.masterYiW.status === 'idle') void this.masterYiW.load();
+      if (this.masterYiR.status === 'idle') void this.masterYiR.load();
+      if (this.masterYiQ.status === 'idle') void this.masterYiQ.load();
+    }
     const combatContext = this.routedCombatContext();
+    const active = this.enabled && !this.paused;
     this.masterYiQ.update(
       combatContext,
-      this.enabled && !this.paused,
-      yiUnits.flatMap((u) =>
-        world.championState(u.id)!.alphaAudio.map((r) => ({
-          ...r,
-          id: u.id,
-          castVisible: r.castAudience.includes(world.hero.team),
-          contacts: r.contacts.map((contact) => ({
-            ...contact,
-            visible: contact.audience.includes(world.hero.team),
-          })),
-        }))
-      ),
+      active,
+      yiUnits.length
+        ? yiUnits.flatMap((u) =>
+            world.championStateOf(u)!.alphaAudio.map((r) => ({
+              ...r,
+              id: u.id,
+              castVisible: r.castAudience.includes(world.hero.team),
+              contacts: r.contacts.map((contact) => ({
+                ...contact,
+                visible: contact.audience.includes(world.hero.team),
+              })),
+            }))
+          )
+        : [],
       recoveryTick,
       listener
     );
-    const yiAttacks = yiUnits.flatMap((u) =>
-      world.championState(u.id)!.masterYiAAAudio.map((r) => ({
-        ...r,
-        id: u.id,
-        x: u.x,
-        y: u.y,
-        castVisible:
-          r.castAudience.includes(world.hero.team) &&
-          (u.team === world.hero.team || world.visible(u, world.hero.team)),
-        hitVisible: r.impact?.audience.includes(world.hero.team) ?? false,
-      }))
-    );
-    this.masterYiAA.update(
-      combatContext,
-      this.enabled && !this.paused,
-      yiAttacks,
-      recoveryTick,
-      listener
-    );
+    const yiAttacks = yiUnits.length
+      ? yiUnits.flatMap((u) =>
+          world.championStateOf(u)!.masterYiAAAudio.map((r) => ({
+            ...r,
+            id: u.id,
+            x: u.x,
+            y: u.y,
+            castVisible:
+              r.castAudience.includes(world.hero.team) &&
+              (u.team === world.hero.team || world.visible(u, world.hero.team)),
+            hitVisible: r.impact?.audience.includes(world.hero.team) ?? false,
+          }))
+        )
+      : [];
+    this.masterYiAA.update(combatContext, active, yiAttacks, recoveryTick, listener);
     this.masterYiR.update(
       combatContext,
-      this.enabled && !this.paused,
-      yiUnits.flatMap((u) =>
-        world.championState(u.id)!.highlanderAudio.map((r) => ({
-          ...r,
-          id: u.id,
-          x: u.x,
-          y: u.y,
-          castVisible:
-            r.castAudience.includes(world.hero.team) &&
-            (u.team === world.hero.team || world.visible(u, world.hero.team)),
-          stopVisible: r.stop?.audience.includes(world.hero.team) ?? false,
-        }))
-      ),
+      active,
+      yiUnits.length
+        ? yiUnits.flatMap((u) =>
+            world.championStateOf(u)!.highlanderAudio.map((r) => ({
+              ...r,
+              id: u.id,
+              x: u.x,
+              y: u.y,
+              castVisible:
+                r.castAudience.includes(world.hero.team) &&
+                (u.team === world.hero.team || world.visible(u, world.hero.team)),
+              stopVisible: r.stop?.audience.includes(world.hero.team) ?? false,
+            }))
+          )
+        : [],
       recoveryTick,
       listener
     );
     this.masterYiW.update(
       combatContext,
-      this.enabled && !this.paused,
-      yiUnits.flatMap((u) =>
-        world.championState(u.id)!.meditateAudio.map((r) => ({
-          ...r,
-          id: u.id,
-          x: u.x,
-          y: u.y,
-          castVisible:
-            r.castAudience.includes(world.hero.team) &&
-            (u.team === world.hero.team || world.visible(u, world.hero.team)),
-          stopVisible: r.stop?.audience.includes(world.hero.team) ?? false,
-        }))
-      ),
+      active,
+      yiUnits.length
+        ? yiUnits.flatMap((u) =>
+            world.championStateOf(u)!.meditateAudio.map((r) => ({
+              ...r,
+              id: u.id,
+              x: u.x,
+              y: u.y,
+              castVisible:
+                r.castAudience.includes(world.hero.team) &&
+                (u.team === world.hero.team || world.visible(u, world.hero.team)),
+              stopVisible: r.stop?.audience.includes(world.hero.team) ?? false,
+            }))
+          )
+        : [],
       recoveryTick,
       listener
     );
     this.masterYiE.update(
       combatContext,
-      this.enabled && !this.paused,
-      yiUnits.flatMap((u) =>
-        world.championState(u.id)!.wujuStyleAudio.map((r) => ({
-          ...r,
-          id: u.id,
-          x: u.x,
-          y: u.y,
-          castVisible:
-            r.castAudience.includes(world.hero.team) &&
-            (u.team === world.hero.team || world.visible(u, world.hero.team)),
-          stopVisible: r.stop?.audience.includes(world.hero.team) ?? false,
-        }))
-      ),
-      recoveryTick,
-      listener
-    );
-    if (garens.length && this.garenAA.status === 'idle') void this.garenAA.load();
-    const attacks = garens.flatMap((u) =>
-      world.championState(u.id)!.garenAAVisuals.map((r) => ({
-        ...r,
-        id: u.id,
-        x: u.x,
-        y: u.y,
-        castVisible:
-          r.castAudience.includes(world.hero.team) &&
-          (u.team === world.hero.team || world.visible(u, world.hero.team)),
-        hitVisible: r.impact?.audience.includes(world.hero.team) ?? false,
-      }))
-    );
-    this.garenAA.update(
-      combatContext,
-      this.enabled && !this.paused,
-      attacks,
-      recoveryTick,
-      listener
-    );
-    this.garenP.update(
-      combatContext,
-      this.enabled && !this.paused,
-      recovery,
-      recoveryTick,
-      listener
-    );
-    if (garens.length && this.garenQ.status === 'idle') void this.garenQ.load();
-    const decisive = garens.flatMap((u) =>
-      world.championState(u.id)!.garenQVisuals.map((r) => ({
-        ...r,
-        id: u.id,
-        x: u.x,
-        y: u.y,
-        visible: u.team === 'blue' || world.visible(u),
-      }))
-    );
-    this.garenQ.update(combatContext, this.enabled && !this.paused, decisive, world.tick, listener);
-    if (garens.length && this.garenE.status === 'idle') void this.garenE.load();
-    if (garens.length && this.garenR.status === 'idle') void this.garenR.load();
-    if (garens.length && this.garenW.status === 'idle') void this.garenW.load();
-    const courage = garens.flatMap((u) => {
-      const effect = world.championState(u.id)?.garenWVisual;
-      return effect
-        ? [{ ...effect, id: u.id, x: u.x, y: u.y, visible: u.team === 'blue' || world.visible(u) }]
-        : [];
-    });
-    this.garenW.update(combatContext, this.enabled && !this.paused, courage, world.tick, listener);
-    const records = garens
-      .filter((u) => world.visible(u))
-      .flatMap((u) => {
-        const effect = world.championState(u.id)?.garenEVisual;
-        return effect
-          ? [
-              {
-                id: u.id,
-                x: u.x,
-                y: u.y,
-                deadAt: u.deadAt,
-                startTick: effect.startTick,
-                stopTick: effect.stopTick,
-              },
-            ]
-          : [];
-      });
-    this.garenE.update(combatContext, this.enabled && !this.paused, records, world.tick, listener);
-    const justice = garens.flatMap((u) => {
-      const effect = world.championState(u.id)?.garenRVisual;
-      return effect
-        ? [
-            {
-              ...effect,
+      active,
+      yiUnits.length
+        ? yiUnits.flatMap((u) =>
+            world.championStateOf(u)!.wujuStyleAudio.map((r) => ({
+              ...r,
               id: u.id,
               x: u.x,
               y: u.y,
-              castVisible: world.visible(u),
-              // R reveals its opposing champion through release: caster and recipient
-              // teams both observe the hit. Retain that audience after death/fog.
-              impactVisible: effect.releaseTick !== null,
-            },
-          ]
-        : [];
-    });
-    this.garenR.update(combatContext, this.enabled && !this.paused, justice, world.tick, listener);
+              castVisible:
+                r.castAudience.includes(world.hero.team) &&
+                (u.team === world.hero.team || world.visible(u, world.hero.team)),
+              stopVisible: r.stop?.audience.includes(world.hero.team) ?? false,
+            }))
+          )
+        : [],
+      recoveryTick,
+      listener
+    );
+    if (garens.length) {
+      if (this.garenAA.status === 'idle') void this.garenAA.load();
+      if (this.garenQ.status === 'idle') void this.garenQ.load();
+      if (this.garenE.status === 'idle') void this.garenE.load();
+      if (this.garenR.status === 'idle') void this.garenR.load();
+      if (this.garenW.status === 'idle') void this.garenW.load();
+    }
+    const attacks = garens.length
+      ? garens.flatMap((u) =>
+          world.championStateOf(u)!.garenAAVisuals.map((r) => ({
+            ...r,
+            id: u.id,
+            x: u.x,
+            y: u.y,
+            castVisible:
+              r.castAudience.includes(world.hero.team) &&
+              (u.team === world.hero.team || world.visible(u, world.hero.team)),
+            hitVisible: r.impact?.audience.includes(world.hero.team) ?? false,
+          }))
+        )
+      : [];
+    this.garenAA.update(combatContext, active, attacks, recoveryTick, listener);
+    this.garenP.update(combatContext, active, recovery, recoveryTick, listener);
+    const decisive = garens.length
+      ? garens.flatMap((u) =>
+          world.championStateOf(u)!.garenQVisuals.map((r) => ({
+            ...r,
+            id: u.id,
+            x: u.x,
+            y: u.y,
+            visible: u.team === 'blue' || world.visible(u),
+          }))
+        )
+      : [];
+    this.garenQ.update(combatContext, active, decisive, world.tick, listener);
+    const courage = garens.length
+      ? garens.flatMap((u) => {
+          const effect = world.championStateOf(u)?.garenWVisual;
+          return effect
+            ? [
+                {
+                  ...effect,
+                  id: u.id,
+                  x: u.x,
+                  y: u.y,
+                  visible: u.team === 'blue' || world.visible(u),
+                },
+              ]
+            : [];
+        })
+      : [];
+    this.garenW.update(combatContext, active, courage, world.tick, listener);
+    const records = garens.length
+      ? garens
+          .filter((u) => world.visible(u))
+          .flatMap((u) => {
+            const effect = world.championStateOf(u)?.garenEVisual;
+            return effect
+              ? [
+                  {
+                    id: u.id,
+                    x: u.x,
+                    y: u.y,
+                    deadAt: u.deadAt,
+                    startTick: effect.startTick,
+                    stopTick: effect.stopTick,
+                  },
+                ]
+              : [];
+          })
+      : [];
+    this.garenE.update(combatContext, active, records, world.tick, listener);
+    const justice = garens.length
+      ? garens.flatMap((u) => {
+          const effect = world.championStateOf(u)?.garenRVisual;
+          return effect
+            ? [
+                {
+                  ...effect,
+                  id: u.id,
+                  x: u.x,
+                  y: u.y,
+                  castVisible: world.visible(u),
+                  // R reveals its opposing champion through release: caster and recipient
+                  // teams both observe the hit. Retain that audience after death/fog.
+                  impactVisible: effect.releaseTick !== null,
+                },
+              ]
+            : [];
+        })
+      : [];
+    this.garenR.update(combatContext, active, justice, world.tick, listener);
   }
   update(events: SimEvent[], tick: number, listener = { x: 0, y: 0 }): void {
     for (const [voice, point] of this.illuminationVoices) {

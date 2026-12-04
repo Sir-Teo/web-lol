@@ -46,7 +46,12 @@ export function sourceNoiseImpulses(clock: SourceNoiseClock, rate: number, now: 
 function vector(value: ArrayLike<number>) {
   if (
     value.length !== 3 ||
-    !Array.from(value).every((n) => Number.isFinite(n) && Number.isFinite(Math.fround(n)))
+    !Number.isFinite(value[0]) ||
+    !Number.isFinite(Math.fround(value[0])) ||
+    !Number.isFinite(value[1]) ||
+    !Number.isFinite(Math.fround(value[1])) ||
+    !Number.isFinite(value[2]) ||
+    !Number.isFinite(Math.fround(value[2]))
   )
     throw RangeError('Invalid source noise vector');
 }
@@ -65,7 +70,10 @@ export function sourceNoiseInto(
   noise: SourceNoiseImpulse,
   serial: number
 ) {
-  for (const value of [velocity, at, noise.centre, noise.axes]) vector(value);
+  vector(velocity);
+  vector(at);
+  vector(noise.centre);
+  vector(noise.axes);
   if (
     !Number.isFinite(noise.radius) ||
     noise.radius < 0 ||

@@ -133,8 +133,8 @@ export function solarVisualExpiry(r: SolarFlareVisual) {
   return r.endTick === null ? Infinity : r.endTick + timing.bounds.history;
 }
 export function advanceSolarVisuals(world: World) {
-  for (const source of world.units) {
-    const state = world.championState(source.id);
+  for (const source of world.championsOf('leona')) {
+    const state = world.championStateOf(source);
     if (!state?.leonaRVisuals.length) continue;
     state.leonaRVisuals = state.leonaRVisuals.filter((r) => world.tick < solarVisualExpiry(r));
     for (const r of state.leonaRVisuals) {

@@ -144,7 +144,7 @@ export function finishAllWVisualHistory(
 export function pruneWVisualHistory(w: WVisualObserverWorld, retentionTicks: number) {
   if (!Number.isSafeInteger(retentionTicks) || retentionTicks < 1)
     throw new RangeError('Invalid W visual retention');
-  if (!w.ahriWVisuals) return;
+  if (!w.ahriWVisuals?.length) return;
   w.ahriWVisuals = w.ahriWVisuals.filter((r) => {
     if (!r.fires.length || r.fires.some((f) => !f.end)) return true;
     const lastEnd = Math.max(...r.fires.map((f) => f.end!.tick));

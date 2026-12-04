@@ -44,9 +44,9 @@ export function captureMeditateCast(world: World, unit: Unit): void {
 }
 
 export function advanceMeditateCasts(world: World): void {
-  for (const unit of world.units) {
+  for (const unit of world.championsOf('masteryi')) {
     if (unit.champion !== 'masteryi') continue;
-    const records = world.championState(unit.id)?.meditateCastVisuals;
+    const records = world.championStateOf(unit)?.meditateCastVisuals;
     if (!records?.length) continue;
     for (const record of records) {
       if (world.tick >= record.startTick + MEDITATE_CAST_HISTORY_TICKS) continue;

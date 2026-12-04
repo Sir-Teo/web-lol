@@ -3500,6 +3500,8 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
       cause: result.error,
     });
   const state = result.data;
+  const unitById = new Map<number, (typeof state.units)[number]>();
+  for (let i = 0; i < state.units.length; i++) unitById.set(state.units[i].id, state.units[i]);
   if (migrating && state.riftObjectives) {
     // Keep groups already on the map and all earned stacks; cancel any queued second group.
     const grubs = state.riftObjectives.voidgrubs;
@@ -5114,7 +5116,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     throw new Error('Saved match is missing its player.');
   for (const target of state.units) {
     const burn = target.cinderBurn;
-    const burner = burn && state.units.find((u) => u.id === burn.sourceId);
+    const burner = burn && unitById.get(burn.sourceId);
     if (
       burn &&
       (!burner ||
@@ -5132,149 +5134,157 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
               CINDER_BURN_INTERVAL)
     )
       throw new Error('Saved match contains invalid Cinders burn clocks or ownership.');
-    const slows = new Set<string>();
-    for (const slow of target.slows) {
-      const source = state.units.find((u) => u.id === slow.sourceId);
-      const key = `${slow.sourceId}:${slow.kind}`;
-      const extra = isExtraSlowKind(slow.kind) ? EXTRA_SLOW_POLICY[slow.kind] : null;
-      if (
-        !source ||
-        source.team === target.team ||
-        source.kind !== 'champion' ||
-        (!extra &&
-          slow.kind !== 'cinders' &&
-          slow.kind !== 'smite' &&
-          slow.kind !== 'scorchclaw' &&
-          slow.kind !== 'original' &&
-          source.champion !==
-            (slow.kind === 'lucent' ? 'lux' : slow.kind === 'solar-flare' ? 'leona' : 'ashe')) ||
-        target.deadAt !== null ||
-        ['turret', 'inhibitor', 'nexus'].includes(target.kind) ||
-        slow.startTick > state.tick + (extra?.delay ?? 0) ||
-        slow.endTick <= state.tick ||
-        (extra !== null &&
-          ((extra.champion !== null && source.champion !== extra.champion) ||
-            (slow.kind === 'hextech-soul' &&
-              (target.kind !== 'champion' ||
-                state.riftObjectives?.dragon.soulTeam !== source.team ||
-                state.riftObjectives.dragon.soulElement !== 'hextech')) ||
-            slow.endTick !== slow.startTick + extra.duration ||
-            slow.startMultiplier !== extra.multiplier ||
-            slow.endMultiplier !== extra.multiplier)) ||
-        (slow.kind === 'original' &&
-          (!isOriginalChampion(source.champion) ||
-            slow.startMultiplier !== ORIGINAL_SLOW_MULTIPLIER ||
-            slow.endMultiplier !== ORIGINAL_SLOW_MULTIPLIER ||
-            !Object.values(ORIGINAL_LINEUP[source.champion].spells).some(
-              (spell) => spell.slow !== undefined && slow.endTick - slow.startTick <= spell.slow
-            ))) ||
-        (slow.kind === 'solar-flare' &&
-          (![state.player, ...state.otherChampions].find((o) => o.id === source.id)?.spellRanks.r ||
-            slow.endTick - slow.startTick >
-              Math.round(LEONA_SPELLS.r.crowdControlSeconds * TICK_RATE) ||
-            slow.startMultiplier !== 1 - LEONA_SPELLS.r.slowFraction ||
-            slow.endMultiplier !== slow.startMultiplier)) ||
-        (slow.kind === 'scorchclaw' &&
-          (!state.companions.some(
-            (p) =>
-              p.ownerId === source.id &&
-              p.passive?.kind === 'scorchclaw' &&
-              p.fullGrownTick !== null &&
-              p.fullGrownTick <= slow.startTick
-          ) ||
-            slow.startMultiplier !== 1 - COMPANION_PASSIVES.scorchclaw.slowFraction ||
-            slow.endMultiplier !== 1 ||
-            slow.endTick - slow.startTick > COMPANION_PASSIVES.scorchclaw.slowTicks)) ||
-        (slow.kind === 'smite' &&
-          (!state.companions.some((p) => p.ownerId === source.id && companionStage(p.fed) > 0) ||
-            slow.startMultiplier !== 0.8 ||
-            slow.endMultiplier !== 0.8 ||
-            slow.endTick - slow.startTick > 120)) ||
-        (slow.kind === 'cinders' &&
-          (slow.endTick - slow.startTick > CREST_OF_CINDERS.slowDurationSeconds * TICK_RATE ||
-            slow.endMultiplier !== slow.startMultiplier ||
-            !CREST_OF_CINDERS.slowTiers.some(
-              (t) =>
-                slow.startMultiplier === 1 - (isMeleeChampion(source.champion) ? t.melee : t.ranged)
-            ))) ||
-        slows.has(key)
-      )
-        throw new Error('Saved match contains invalid independent slows.');
-      slows.add(key);
-    }
-    if (!Number.isFinite(target.shields.reduce((sum, shield) => sum + shield.amount, 0)))
-      throw new Error('Saved match contains excessive shields.');
-    const prismaticGrants = new Set<string>();
-    let mossGrants = 0;
-    for (const shield of target.shields) {
-      const key = `${shield.sourceId}:${shield.prismaticCastTick}`;
-      const source = state.units.find((u) => u.id === shield.sourceId);
-      if (
-        target.kind !== 'champion' ||
-        target.deadAt !== null ||
-        !source ||
-        source.kind !== 'champion' ||
-        source.team !== target.team ||
-        (shield.companionGrantTick !== undefined &&
-          (++mossGrants > 1 ||
-            shield.prismaticCastTick !== undefined ||
-            source.id !== target.id ||
-            shield.endTick !== Number.MAX_SAFE_INTEGER ||
-            shield.companionGrantTick > state.tick ||
-            !state.companions.some(
-              (p) =>
-                p.ownerId === target.id &&
-                p.passive?.kind === 'mosstomper' &&
-                p.fullGrownTick !== null &&
-                p.fullGrownTick <= shield.companionGrantTick!
-            ) ||
-            shield.amount >
-              mosstomperShield(
-                [state.player, ...state.otherChampions].find((p) => p.id === target.id)!.level
+    if (target.slows.length) {
+      const slows = new Set<string>();
+      for (const slow of target.slows) {
+        const source = unitById.get(slow.sourceId);
+        const key = `${slow.sourceId}:${slow.kind}`;
+        const extra = isExtraSlowKind(slow.kind) ? EXTRA_SLOW_POLICY[slow.kind] : null;
+        if (
+          !source ||
+          source.team === target.team ||
+          source.kind !== 'champion' ||
+          (!extra &&
+            slow.kind !== 'cinders' &&
+            slow.kind !== 'smite' &&
+            slow.kind !== 'scorchclaw' &&
+            slow.kind !== 'original' &&
+            source.champion !==
+              (slow.kind === 'lucent' ? 'lux' : slow.kind === 'solar-flare' ? 'leona' : 'ashe')) ||
+          target.deadAt !== null ||
+          ['turret', 'inhibitor', 'nexus'].includes(target.kind) ||
+          slow.startTick > state.tick + (extra?.delay ?? 0) ||
+          slow.endTick <= state.tick ||
+          (extra !== null &&
+            ((extra.champion !== null && source.champion !== extra.champion) ||
+              (slow.kind === 'hextech-soul' &&
+                (target.kind !== 'champion' ||
+                  state.riftObjectives?.dragon.soulTeam !== source.team ||
+                  state.riftObjectives.dragon.soulElement !== 'hextech')) ||
+              slow.endTick !== slow.startTick + extra.duration ||
+              slow.startMultiplier !== extra.multiplier ||
+              slow.endMultiplier !== extra.multiplier)) ||
+          (slow.kind === 'original' &&
+            (!isOriginalChampion(source.champion) ||
+              slow.startMultiplier !== ORIGINAL_SLOW_MULTIPLIER ||
+              slow.endMultiplier !== ORIGINAL_SLOW_MULTIPLIER ||
+              !Object.values(ORIGINAL_LINEUP[source.champion].spells).some(
+                (spell) => spell.slow !== undefined && slow.endTick - slow.startTick <= spell.slow
               ))) ||
-        shield.endTick <= state.tick ||
-        (shield.prismaticCastTick !== undefined &&
-          (source.champion !== 'lux' ||
-            shield.prismaticCastTick > state.tick ||
-            shield.endTick > state.tick + LUX_W.shieldSeconds * TICK_RATE ||
-            prismaticGrants.has(key)))
-      )
-        throw new Error('Saved match contains an invalid shield.');
-      if (shield.prismaticCastTick !== undefined) prismaticGrants.add(key);
+          (slow.kind === 'solar-flare' &&
+            (![state.player, ...state.otherChampions].find((o) => o.id === source.id)?.spellRanks
+              .r ||
+              slow.endTick - slow.startTick >
+                Math.round(LEONA_SPELLS.r.crowdControlSeconds * TICK_RATE) ||
+              slow.startMultiplier !== 1 - LEONA_SPELLS.r.slowFraction ||
+              slow.endMultiplier !== slow.startMultiplier)) ||
+          (slow.kind === 'scorchclaw' &&
+            (!state.companions.some(
+              (p) =>
+                p.ownerId === source.id &&
+                p.passive?.kind === 'scorchclaw' &&
+                p.fullGrownTick !== null &&
+                p.fullGrownTick <= slow.startTick
+            ) ||
+              slow.startMultiplier !== 1 - COMPANION_PASSIVES.scorchclaw.slowFraction ||
+              slow.endMultiplier !== 1 ||
+              slow.endTick - slow.startTick > COMPANION_PASSIVES.scorchclaw.slowTicks)) ||
+          (slow.kind === 'smite' &&
+            (!state.companions.some((p) => p.ownerId === source.id && companionStage(p.fed) > 0) ||
+              slow.startMultiplier !== 0.8 ||
+              slow.endMultiplier !== 0.8 ||
+              slow.endTick - slow.startTick > 120)) ||
+          (slow.kind === 'cinders' &&
+            (slow.endTick - slow.startTick > CREST_OF_CINDERS.slowDurationSeconds * TICK_RATE ||
+              slow.endMultiplier !== slow.startMultiplier ||
+              !CREST_OF_CINDERS.slowTiers.some(
+                (t) =>
+                  slow.startMultiplier ===
+                  1 - (isMeleeChampion(source.champion) ? t.melee : t.ranged)
+              ))) ||
+          slows.has(key)
+        )
+          throw new Error('Saved match contains invalid independent slows.');
+        slows.add(key);
+      }
     }
-    const scorchedBy = new Set<number>();
-    for (const burn of target.scorchclawBurns) {
-      const source = state.units.find((u) => u.id === burn.sourceId),
-        companion = state.companions.find((p) => p.ownerId === burn.sourceId),
-        interval = COMPANION_PASSIVE_POLICY.burnIntervalTicks;
-      if (
-        !source ||
-        source.kind !== 'champion' ||
-        source.team === target.team ||
-        !companion ||
-        companion.passive?.kind !== 'scorchclaw' ||
-        burn.startTick < companion.fullGrownTick! ||
-        scorchedBy.has(source.id) ||
-        target.deadAt !== null ||
-        ['turret', 'inhibitor', 'nexus'].includes(target.kind) ||
-        (target.kind === 'monster' && target.monster.phase === 'returning') ||
-        burn.startTick > state.tick ||
-        burn.endTick <= state.tick ||
-        burn.endTick !== burn.startTick + COMPANION_PASSIVES.scorchclaw.burnTicks ||
-        burn.nextTick > burn.endTick ||
-        burn.nextTick !==
-          burn.startTick + (Math.floor((state.tick - burn.startTick) / interval) + 1) * interval ||
-        burn.damagePerTick !==
-          (burn.capturedMaxHp * COMPANION_PASSIVES.scorchclaw.healthFraction) /
-            (COMPANION_PASSIVES.scorchclaw.burnTicks / interval)
-      )
-        throw new Error('Saved Scorchclaw contains invalid burn ownership, damage or clocks.');
-      scorchedBy.add(source.id);
+    if (target.shields.length) {
+      if (!Number.isFinite(target.shields.reduce((sum, shield) => sum + shield.amount, 0)))
+        throw new Error('Saved match contains excessive shields.');
+      const prismaticGrants = new Set<string>();
+      let mossGrants = 0;
+      for (const shield of target.shields) {
+        const key = `${shield.sourceId}:${shield.prismaticCastTick}`;
+        const source = unitById.get(shield.sourceId);
+        if (
+          target.kind !== 'champion' ||
+          target.deadAt !== null ||
+          !source ||
+          source.kind !== 'champion' ||
+          source.team !== target.team ||
+          (shield.companionGrantTick !== undefined &&
+            (++mossGrants > 1 ||
+              shield.prismaticCastTick !== undefined ||
+              source.id !== target.id ||
+              shield.endTick !== Number.MAX_SAFE_INTEGER ||
+              shield.companionGrantTick > state.tick ||
+              !state.companions.some(
+                (p) =>
+                  p.ownerId === target.id &&
+                  p.passive?.kind === 'mosstomper' &&
+                  p.fullGrownTick !== null &&
+                  p.fullGrownTick <= shield.companionGrantTick!
+              ) ||
+              shield.amount >
+                mosstomperShield(
+                  [state.player, ...state.otherChampions].find((p) => p.id === target.id)!.level
+                ))) ||
+          shield.endTick <= state.tick ||
+          (shield.prismaticCastTick !== undefined &&
+            (source.champion !== 'lux' ||
+              shield.prismaticCastTick > state.tick ||
+              shield.endTick > state.tick + LUX_W.shieldSeconds * TICK_RATE ||
+              prismaticGrants.has(key)))
+        )
+          throw new Error('Saved match contains an invalid shield.');
+        if (shield.prismaticCastTick !== undefined) prismaticGrants.add(key);
+      }
     }
-    const sources = new Set<number>();
+    if (target.scorchclawBurns.length) {
+      const scorchedBy = new Set<number>();
+      for (const burn of target.scorchclawBurns) {
+        const source = unitById.get(burn.sourceId),
+          companion = state.companions.find((p) => p.ownerId === burn.sourceId),
+          interval = COMPANION_PASSIVE_POLICY.burnIntervalTicks;
+        if (
+          !source ||
+          source.kind !== 'champion' ||
+          source.team === target.team ||
+          !companion ||
+          companion.passive?.kind !== 'scorchclaw' ||
+          burn.startTick < companion.fullGrownTick! ||
+          scorchedBy.has(source.id) ||
+          target.deadAt !== null ||
+          ['turret', 'inhibitor', 'nexus'].includes(target.kind) ||
+          (target.kind === 'monster' && target.monster.phase === 'returning') ||
+          burn.startTick > state.tick ||
+          burn.endTick <= state.tick ||
+          burn.endTick !== burn.startTick + COMPANION_PASSIVES.scorchclaw.burnTicks ||
+          burn.nextTick > burn.endTick ||
+          burn.nextTick !==
+            burn.startTick +
+              (Math.floor((state.tick - burn.startTick) / interval) + 1) * interval ||
+          burn.damagePerTick !==
+            (burn.capturedMaxHp * COMPANION_PASSIVES.scorchclaw.healthFraction) /
+              (COMPANION_PASSIVES.scorchclaw.burnTicks / interval)
+        )
+          throw new Error('Saved Scorchclaw contains invalid burn ownership, damage or clocks.');
+        scorchedBy.add(source.id);
+      }
+    }
     if (target.sunlight) {
       const mark = target.sunlight,
-        source = state.units.find((unit) => unit.id === mark.sourceId);
+        source = unitById.get(mark.sourceId);
       if (
         !source ||
         source.champion !== 'leona' ||
@@ -5290,42 +5300,48 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
       )
         throw new Error('Saved match contains invalid Sunlight ownership or timing.');
     }
-    for (const mark of target.illumination) {
-      const source = state.units.find((unit) => unit.id === mark.sourceId);
-      if (
-        !source ||
-        source.champion !== 'lux' ||
-        source.team === target.team ||
-        target.deadAt !== null ||
-        ['turret', 'inhibitor', 'nexus'].includes(target.kind) ||
-        sources.has(mark.sourceId) ||
-        mark.endTick <= state.tick ||
-        mark.endTick > state.tick + LUX_ILLUMINATION.durationSeconds * TICK_RATE
-      )
-        throw new Error('Saved match contains invalid Illumination marks.');
-      sources.add(mark.sourceId);
+    if (target.illumination.length) {
+      const sources = new Set<number>();
+      for (const mark of target.illumination) {
+        const source = unitById.get(mark.sourceId);
+        if (
+          !source ||
+          source.champion !== 'lux' ||
+          source.team === target.team ||
+          target.deadAt !== null ||
+          ['turret', 'inhibitor', 'nexus'].includes(target.kind) ||
+          sources.has(mark.sourceId) ||
+          mark.endTick <= state.tick ||
+          mark.endTick > state.tick + LUX_ILLUMINATION.durationSeconds * TICK_RATE
+        )
+          throw new Error('Saved match contains invalid Illumination marks.');
+        sources.add(mark.sourceId);
+      }
     }
-    const shredSources = new Set<number>();
-    for (const shred of target.garenEShreds) {
-      const source = state.units.find((u) => u.id === shred.sourceId);
-      if (
-        target.kind !== 'champion' ||
-        target.deadAt !== null ||
-        source?.champion !== 'garen' ||
-        source.team === target.team ||
-        ![state.player, ...state.otherChampions].some(
-          (owner) => owner.id === source.id && owner.spellRanks.e > 0
-        ) ||
-        shredSources.has(shred.sourceId) ||
-        shred.startTick > state.tick ||
-        shred.endTick <= state.tick ||
-        shred.endTick !== shred.startTick + Math.round(GAREN_E.shredSeconds * TICK_RATE)
-      )
-        throw new Error('Saved match contains invalid Judgment armor reduction.');
-      shredSources.add(shred.sourceId);
+    if (target.garenEShreds.length) {
+      const shredSources = new Set<number>();
+      for (const shred of target.garenEShreds) {
+        const source = unitById.get(shred.sourceId);
+        if (
+          target.kind !== 'champion' ||
+          target.deadAt !== null ||
+          source?.champion !== 'garen' ||
+          source.team === target.team ||
+          ![state.player, ...state.otherChampions].some(
+            (owner) => owner.id === source.id && owner.spellRanks.e > 0
+          ) ||
+          shredSources.has(shred.sourceId) ||
+          shred.startTick > state.tick ||
+          shred.endTick <= state.tick ||
+          shred.endTick !== shred.startTick + Math.round(GAREN_E.shredSeconds * TICK_RATE)
+        )
+          throw new Error('Saved match contains invalid Judgment armor reduction.');
+        shredSources.add(shred.sourceId);
+      }
     }
   }
   const owners = [state.player, ...state.otherChampions];
+  const nonUnitIds = ids.filter((id) => !unitById.has(id) && !historicalUnitIds.has(id));
   validateDoubleStrikes(owners, state.units, state.tick, state.winner);
   validateWujuStyles(owners, state.units, state.tick, state.winner);
   validateMeditates(owners, state.units, state.tick, state.winner);
@@ -5339,7 +5355,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     state.tick,
     state.nextId,
     state.winner,
-    ids.filter((id) => !state.units.some((u) => u.id === id) && !historicalUnitIds.has(id))
+    nonUnitIds
   );
   validateSpiritRushes(
     state.ahriRushes,
@@ -5348,13 +5364,10 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     state.tick,
     state.nextId,
     state.winner,
-    ids.filter((id) => !state.units.some((u) => u.id === id) && !historicalUnitIds.has(id)),
+    nonUnitIds,
     state.ahriEssences
   );
-  validateRVisuals(
-    state,
-    ids.filter((id) => !state.units.some((u) => u.id === id) && !historicalUnitIds.has(id))
-  );
+  validateRVisuals(state, nonUnitIds);
   validateFoxFireCasts(
     state.ahriFoxFires,
     state.units,
@@ -6410,17 +6423,99 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
   return state;
 }
 
+function isArrayIndexKey(key: string): boolean {
+  const len = key.length;
+  if (len === 0 || len > 10) return false;
+  const c0 = key.charCodeAt(0);
+  if (c0 < 48 || c0 > 57) return false;
+  if (c0 === 48) return len === 1;
+  for (let i = 1; i < len; i++) {
+    const c = key.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  const n = Number(key);
+  return n < 0xffffffff;
+}
+
+function encodeString(s: string): string {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x20 || c === 0x22 || c === 0x5c || c >= 0xd800) return JSON.stringify(s);
+  }
+  return `"${s}"`;
+}
+
+function encodeCanonical(value: unknown, key: string): string | undefined {
+  if (value !== null && typeof value === 'object') {
+    const withToJson = value as { toJSON?: (k: string) => unknown };
+    if (typeof withToJson.toJSON === 'function') value = withToJson.toJSON(key);
+  }
+  if (value === null) return 'null';
+  const t = typeof value;
+  if (t === 'number') {
+    if (Number.isFinite(value as number)) return String(value);
+    if (value === Infinity) return '"Infinity"';
+    throw new Error('Cannot save invalid numeric state.');
+  }
+  if (t === 'string') return encodeString(value as string);
+  if (t === 'boolean') return value ? 'true' : 'false';
+  if (t !== 'object') return undefined;
+  if (Array.isArray(value)) {
+    const len = value.length;
+    if (len === 0) return '[]';
+    let out = '[';
+    for (let i = 0; i < len; i++) {
+      if (i > 0) out += ',';
+      const encoded = encodeCanonical(value[i], String(i));
+      out += encoded === undefined ? 'null' : encoded;
+    }
+    return out + ']';
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  const len = keys.length;
+  if (len === 0) return '{}';
+  // Match Object.fromEntries(Object.entries(obj).sort(...)) key order:
+  // array-index keys stay first in ascending numeric order (as Object.keys returns them),
+  // followed by remaining string keys in UTF-16 code unit order.
+  let split = 0;
+  while (split < len && isArrayIndexKey(keys[split])) split++;
+  const tailLen = len - split;
+  if (tailLen === 2) {
+    if (keys[split] > keys[split + 1]) {
+      const tmp = keys[split];
+      keys[split] = keys[split + 1];
+      keys[split + 1] = tmp;
+    }
+  } else if (tailLen > 2 && tailLen <= 16) {
+    for (let i = split + 1; i < len; i++) {
+      const cur = keys[i];
+      let j = i - 1;
+      while (j >= split && keys[j] > cur) {
+        keys[j + 1] = keys[j];
+        j--;
+      }
+      keys[j + 1] = cur;
+    }
+  } else if (tailLen > 16) {
+    const tail = keys.slice(split).sort();
+    for (let i = 0; i < tailLen; i++) keys[split + i] = tail[i];
+  }
+  let out = '{';
+  let first = true;
+  for (let i = 0; i < len; i++) {
+    const k = keys[i];
+    const encoded = encodeCanonical(obj[k], k);
+    if (encoded === undefined) continue;
+    if (!first) out += ',';
+    first = false;
+    out += encodeString(k) + ':' + encoded;
+  }
+  return out + '}';
+}
+
 /** Infinity is an explicit disabled deadline, never JSON's ambiguous null. */
 export function encodeSnapshot(value: unknown): string {
-  return JSON.stringify(value, (_key, item) => {
-    if (typeof item === 'number' && !Number.isFinite(item)) {
-      if (item === Infinity) return 'Infinity';
-      throw new Error('Cannot save invalid numeric state.');
-    }
-    if (item && typeof item === 'object' && !Array.isArray(item))
-      return Object.fromEntries(
-        Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      );
-    return item;
-  });
+  const result = encodeCanonical(value, '');
+  return result === undefined ? (JSON.stringify(value) as string) : result;
 }

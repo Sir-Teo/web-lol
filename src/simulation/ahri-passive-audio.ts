@@ -72,6 +72,7 @@ export function passiveAudioExpiry(r: Pick<AhriPassiveAudioRecord, 'startTick' |
 export function advancePassiveAudio(
   w: PassiveAudioWorld & { ahriPassiveAudio: AhriPassiveAudioRecord[]; ahriEssences: AhriEssence[] }
 ) {
+  if (!w.ahriPassiveAudio.length) return;
   for (const r of w.ahriPassiveAudio) {
     const e = w.ahriEssences.find((e) => e.id === r.id);
     if (e && !r.end) {

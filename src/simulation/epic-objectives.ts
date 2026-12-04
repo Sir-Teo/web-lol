@@ -105,10 +105,17 @@ function shouldDespawnFromTopPit(tick: number, deadline: number, unit: Unit): bo
   );
 }
 
+function countDragonElement(stacks: readonly DragonElement[], element: DragonElement): number {
+  let count = 0;
+  for (let i = 0; i < stacks.length; i++) if (stacks[i] === element) count++;
+  return count;
+}
+
 export function advanceRiftObjectives(w: World): void {
   const obj = w.riftObjectives;
   if (!obj || w.winner) return;
-  const avgLvl = averageChampionLevel(w);
+  let cachedAvgLvl = -1;
+  const getAvgLvl = () => (cachedAvgLvl < 0 ? (cachedAvgLvl = averageChampionLevel(w)) : cachedAvgLvl);
 
   // 1. Expire Elder buff and Herald charge
   if (obj.dragon.elderBuff && w.tick >= obj.dragon.elderBuff.endTick) {
@@ -119,18 +126,25 @@ export function advanceRiftObjectives(w: World): void {
   }
 
   // 2. Voidgrubs (08:00 -> 14:45)
-  obj.voidgrubs.unitIds = obj.voidgrubs.unitIds.filter((id) => {
-    const u = w.unit(id);
-    return !!u && w.alive(u);
-  });
+  if (obj.voidgrubs.unitIds.length) {
+    let write = 0;
+    for (let i = 0; i < obj.voidgrubs.unitIds.length; i++) {
+      const id = obj.voidgrubs.unitIds[i];
+      const u = w.unit(id);
+      if (u && w.alive(u)) obj.voidgrubs.unitIds[write++] = id;
+    }
+    obj.voidgrubs.unitIds.length = write;
+  }
   if (w.tick >= EPIC_OBJECTIVE_TIMING.voidgrubDespawnTick) {
     obj.voidgrubs.nextReadyTick = null;
-    for (const id of [...obj.voidgrubs.unitIds]) {
-      const u = w.unit(id);
-      if (u && shouldDespawnFromTopPit(w.tick, EPIC_OBJECTIVE_TIMING.voidgrubDespawnTick, u)) {
-        u.hp = 0;
-        u.deadAt = w.tick;
-        obj.voidgrubs.unitIds = obj.voidgrubs.unitIds.filter((x) => x !== id);
+    if (obj.voidgrubs.unitIds.length) {
+      for (const id of [...obj.voidgrubs.unitIds]) {
+        const u = w.unit(id);
+        if (u && shouldDespawnFromTopPit(w.tick, EPIC_OBJECTIVE_TIMING.voidgrubDespawnTick, u)) {
+          u.hp = 0;
+          u.deadAt = w.tick;
+          obj.voidgrubs.unitIds = obj.voidgrubs.unitIds.filter((x) => x !== id);
+        }
       }
     }
   } else if (
@@ -143,7 +157,7 @@ export function advanceRiftObjectives(w: World): void {
     const startTick = readyTick - lead;
     obj.voidgrubs.nextReadyTick = readyTick;
     obj.voidgrubs.spawnsCompleted++;
-    const scaled = scaleEpicMonsterAtLevel('voidgrub', avgLvl);
+    const scaled = scaleEpicMonsterAtLevel('voidgrub', getAvgLvl());
     for (const offset of VOIDGRUB_OFFSETS) {
       const point = w.battlefield.reachable(
         { x: TOP_PIT_POINT.x + offset.x, y: TOP_PIT_POINT.y + offset.y },
@@ -180,7 +194,7 @@ export function advanceRiftObjectives(w: World): void {
     obj.herald.spawned = true;
     const point = w.battlefield.reachable(TOP_PIT_POINT, 110);
     const herald = w.spawnMonster(point, { startTick, readyTick, clip: 'spawn' }, 'riftherald');
-    const scaled = scaleEpicMonsterAtLevel('riftherald', avgLvl);
+    const scaled = scaleEpicMonsterAtLevel('riftherald', getAvgLvl());
     Object.assign(herald, scaled, { hp: scaled.maxHp });
     obj.herald.unitId = herald.id;
   }
@@ -196,7 +210,7 @@ export function advanceRiftObjectives(w: World): void {
     const point = w.battlefield.reachable(DRAGON_PIT_POINT, 80);
     if (obj.dragon.soulTeam !== null) {
       const elder = w.spawnMonster(point, { startTick, readyTick, clip: 'spawn' }, 'elder-dragon');
-      const scaled = scaleEpicMonsterAtLevel('elder-dragon', avgLvl);
+      const scaled = scaleEpicMonsterAtLevel('elder-dragon', getAvgLvl());
       Object.assign(elder, scaled, { hp: scaled.maxHp });
       obj.dragon.unitId = elder.id;
       obj.dragon.activeKind = 'elder';
@@ -204,7 +218,7 @@ export function advanceRiftObjectives(w: World): void {
       const element = obj.dragon.lockedRiftElement ?? obj.dragon.nextElement;
       const species = `dragon-${element}` as const;
       const drake = w.spawnMonster(point, { startTick, readyTick, clip: 'spawn' }, species);
-      const scaled = scaleEpicMonsterAtLevel(species, avgLvl);
+      const scaled = scaleEpicMonsterAtLevel(species, getAvgLvl());
       Object.assign(drake, scaled, { hp: scaled.maxHp });
       obj.dragon.unitId = drake.id;
       obj.dragon.activeKind = element;
@@ -212,7 +226,16 @@ export function advanceRiftObjectives(w: World): void {
   }
 
   // 5. Periodic Dragon Slayer & Soul ticks (Ocean regen, Mountain shield) + Void/Elder burns
-  for (const u of w.units) {
+  const blueWater = countDragonElement(obj.dragon.stacks.blue, 'water');
+  const redWater = countDragonElement(obj.dragon.stacks.red, 'water');
+  const checkWater = (blueWater > 0 || redWater > 0) && w.tick > 0 && w.tick % (5 * TICK_RATE) === 0;
+  const checkEarth =
+    obj.dragon.soulElement === 'earth' &&
+    obj.dragon.soulTeam !== null &&
+    w.tick > 0 &&
+    w.tick % (TICK_RATE / 2) === 0;
+  for (let i = 0; i < w.units.length; i++) {
+    const u = w.units[i];
     if (u.voidTouchBurn) {
       if (!w.alive(u) || u.voidTouchBurn.endTick < w.tick) u.voidTouchBurn = undefined;
       else if (w.tick >= u.voidTouchBurn.nextTick) {
@@ -234,22 +257,19 @@ export function advanceRiftObjectives(w: World): void {
 
     if (u.kind !== 'champion' || !w.alive(u)) continue;
     const team = u.team;
-    const waterStacks = obj.dragon.stacks[team].filter((e) => e === 'water').length;
-    if (waterStacks > 0 && w.tick > 0 && w.tick % (5 * TICK_RATE) === 0) {
-      const missing = Math.max(0, u.maxHp - u.hp);
-      if (missing > 0) {
-        w.healUnit(
-          u,
-          missing * DRAGON_SLAYER_BUFFS.waterMissingHpRegenPer5sFractionPerStack * waterStacks
-        );
+    if (checkWater) {
+      const waterStacks = team === 'blue' ? blueWater : redWater;
+      if (waterStacks > 0) {
+        const missing = Math.max(0, u.maxHp - u.hp);
+        if (missing > 0) {
+          w.healUnit(
+            u,
+            missing * DRAGON_SLAYER_BUFFS.waterMissingHpRegenPer5sFractionPerStack * waterStacks
+          );
+        }
       }
     }
-    if (
-      obj.dragon.soulTeam === team &&
-      obj.dragon.soulElement === 'earth' &&
-      w.tick > 0 &&
-      w.tick % (TICK_RATE / 2) === 0
-    ) {
+    if (checkEarth && obj.dragon.soulTeam === team) {
       const lastCombat = u.lastCombatTick ?? -Infinity;
       const outOfCombat = w.tick - lastCombat >= DRAGON_SLAYER_BUFFS.mountainSoulOutOfCombatTicks;
       const hasMountainShield = u.shields.some((s) => s.mountainSoul && s.endTick > w.tick);
@@ -449,24 +469,29 @@ export function dragonDefenseMultiplier(w: World, team: Team): number {
 }
 
 export function dragonSlowResist(w: World, team: Team): number {
-  const stacks = w.riftObjectives?.dragon.stacks[team].filter((e) => e === 'air').length ?? 0;
-  return Math.min(0.5, stacks * DRAGON_SLAYER_BUFFS.airSlowResistPerStack);
+  const stacks = w.riftObjectives?.dragon.stacks[team];
+  if (!stacks || stacks.length === 0) return 0;
+  return Math.min(0.5, countDragonElement(stacks, 'air') * DRAGON_SLAYER_BUFFS.airSlowResistPerStack);
 }
 
 export function dragonBonusHaste(w: World, team: Team): number {
-  const stacks = w.riftObjectives?.dragon.stacks[team].filter((e) => e === 'hextech').length ?? 0;
-  return stacks * DRAGON_SLAYER_BUFFS.hextechAbilityHastePerStack;
+  const stacks = w.riftObjectives?.dragon.stacks[team];
+  if (!stacks || stacks.length === 0) return 0;
+  return countDragonElement(stacks, 'hextech') * DRAGON_SLAYER_BUFFS.hextechAbilityHastePerStack;
 }
 
 export function dragonBonusAttackSpeed(w: World, team: Team): number {
-  const stacks = w.riftObjectives?.dragon.stacks[team].filter((e) => e === 'hextech').length ?? 0;
-  return stacks * DRAGON_SLAYER_BUFFS.hextechAttackSpeedPerStack;
+  const stacks = w.riftObjectives?.dragon.stacks[team];
+  if (!stacks || stacks.length === 0) return 0;
+  return countDragonElement(stacks, 'hextech') * DRAGON_SLAYER_BUFFS.hextechAttackSpeedPerStack;
 }
 
 export function dragonBonusMoveSpeedMultiplier(w: World, u: Unit): number {
   const obj = w.riftObjectives;
   if (!obj || u.team === 'neutral') return 1;
-  const airStacks = obj.dragon.stacks[u.team].filter((e) => e === 'air').length;
+  const stacks = obj.dragon.stacks[u.team];
+  if (stacks.length === 0 && obj.dragon.soulTeam !== u.team) return 1;
+  const airStacks = countDragonElement(stacks, 'air');
   let mult = 1 + airStacks * DRAGON_SLAYER_BUFFS.airBonusMoveSpeedFractionPerStack;
   if (obj.dragon.soulTeam === u.team && obj.dragon.soulElement === 'air') {
     mult += DRAGON_SLAYER_BUFFS.cloudSoulPassiveSpeedFraction;
@@ -478,8 +503,9 @@ export function dragonBonusMoveSpeedMultiplier(w: World, u: Unit): number {
 }
 
 export function dragonTenacity(w: World, team: Team): number {
-  const stacks = w.riftObjectives?.dragon.stacks[team].filter((e) => e === 'chemtech').length ?? 0;
-  return stacks * DRAGON_SLAYER_BUFFS.chemtechTenacityPerStack;
+  const stacks = w.riftObjectives?.dragon.stacks[team];
+  if (!stacks || stacks.length === 0) return 0;
+  return countDragonElement(stacks, 'chemtech') * DRAGON_SLAYER_BUFFS.chemtechTenacityPerStack;
 }
 
 export function onUltimateCastDragonSoul(w: World, caster: Unit): void {

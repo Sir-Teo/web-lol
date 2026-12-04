@@ -42,9 +42,10 @@ export function captureSwordGlow(world: World, unit: Unit, condition: SwordCondi
 /** All source particles are fully bound/local. Keep only the finite live-birth
  * visibility window; current animation supplies the complete posed joint frame. */
 export function advanceSwordGlows(world: World): void {
-  for (const unit of world.units) {
+  for (const unit of world.championsOf('masteryi')) {
     if (unit.champion !== 'masteryi') continue;
-    const owner = world.championState(unit.id)!;
+    const owner = world.championStateOf(unit)!;
+    if (!owner.swordGlowVisuals.length) continue;
     for (const r of owner.swordGlowVisuals) {
       if (world.tick >= swordGlowExpiry(owner, r)) continue;
       appendActorRoot(r.frames, frame(world, unit));

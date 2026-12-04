@@ -1137,18 +1137,21 @@ function findFriendlyChampionTarget(
 }
 
 export function advanceMilestone6Champions(w: World): void {
+  const tick = w.tick;
+  const units = w.units;
   // 1. Hemorrhage bleed & Darius W kill-refund cleanup
-  for (const u of w.units) {
-    if (u.dariusWRefundPending && u.dariusWRefundPending.tick < w.tick) {
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i];
+    if (u.dariusWRefundPending && u.dariusWRefundPending.tick < tick) {
       u.dariusWRefundPending = undefined;
     }
     if (u.hemorrhage) {
-      if (!w.alive(u) || w.winner || u.hemorrhage.endTick < w.tick) {
+      if (u.hp <= 0 || w.winner || u.hemorrhage.endTick < tick) {
         u.hemorrhage = undefined;
-      } else if (w.tick >= u.hemorrhage.nextTick) {
+      } else if (tick >= u.hemorrhage.nextTick) {
         u.hemorrhage.nextTick += TICK_RATE;
         const owner = w.unit(u.hemorrhage.sourceId);
-        const st = owner ? w.championState(owner.id) : undefined;
+        const st = owner ? w.championStateOf(owner) : undefined;
         if (owner && st) {
           const per5 =
             DARIUS_KIT.passive.bleedBasePer5s +
@@ -1162,7 +1165,7 @@ export function advanceMilestone6Champions(w: World): void {
     }
 
     if (u.kind !== 'champion') continue;
-    const state = w.championState(u.id);
+    const state = w.championStateOf(u);
     if (!state) continue;
 
     // Darius R rank 1-2 20s recast reset window expiration
@@ -1449,24 +1452,27 @@ export function advanceMilestone6Champions(w: World): void {
     for (const m of w.m6Missiles) {
       if (w.winner || m.remaining <= 0) continue;
       const step = Math.min(m.remaining, m.speed / TICK_RATE);
-      m.previous = { x: m.x, y: m.y };
+      m.previous.x = m.x;
+      m.previous.y = m.y;
       m.x += m.direction.x * step;
       m.y += m.direction.y * step;
       m.remaining -= step;
 
       const caster = w.unit(m.sourceId);
-      const casterState = caster ? w.championState(caster.id) : undefined;
+      const casterState = caster ? w.championStateOf(caster) : undefined;
       if (!caster || !casterState) continue;
 
+      const minX = m.previous.x < m.x ? m.previous.x : m.x,
+        maxX = m.previous.x > m.x ? m.previous.x : m.x;
+      const minY = m.previous.y < m.y ? m.previous.y : m.y,
+        maxY = m.previous.y > m.y ? m.previous.y : m.y;
       let consumed = false;
-      for (const foe of w.units) {
-        if (
-          m.hitIds.includes(foe.id) ||
-          foe.team === m.team ||
-          foe.kind === 'ward' ||
-          !w.targetable(foe)
-        )
-          continue;
+      for (let i = 0; i < units.length; i++) {
+        const foe = units[i];
+        if (foe.hp <= 0 || foe.team === m.team || foe.kind === 'ward') continue;
+        const r = m.radius + foe.radius;
+        if (foe.x < minX - r || foe.x > maxX + r || foe.y < minY - r || foe.y > maxY + r) continue;
+        if (m.hitIds.includes(foe.id) || !w.targetable(foe)) continue;
         const isStruct = foe.kind === 'turret' || foe.kind === 'inhibitor' || foe.kind === 'nexus';
 
         if (m.kind === 'ezreal-w') {

@@ -44,5 +44,6 @@ export function ahriRecallAudioExpiry(r: AhriRecallAudioRecord) {
   );
 }
 export function advanceAhriRecallAudio(w: World) {
+  if (!w.ahriRecallAudio.length) return;
   w.ahriRecallAudio = w.ahriRecallAudio.filter((r) => w.tick < ahriRecallAudioExpiry(r));
 }

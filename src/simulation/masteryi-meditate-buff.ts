@@ -63,9 +63,9 @@ export function meditateBuffExpiry(record: MeditateBuffVisual): number {
   return (record.stopTick ?? record.endTick) + MEDITATE_BUFF_TAIL_TICKS;
 }
 export function advanceMeditateBuffs(world: World): void {
-  for (const unit of world.units) {
+  for (const unit of world.championsOf('masteryi')) {
     if (unit.champion !== 'masteryi') continue;
-    const owner = world.championState(unit.id);
+    const owner = world.championStateOf(unit);
     if (!owner?.meditateBuffVisuals.length) continue;
     const current = frame(world, unit, owner);
     for (const record of owner.meditateBuffVisuals) {

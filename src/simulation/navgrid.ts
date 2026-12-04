@@ -26,99 +26,85 @@ const HALF = 7425;
 export const fromRiot = (x: number, z: number): Vec2 => ({ x: x - HALF, y: HALF - z });
 export const toRiot = (point: Vec2): Vec2 => ({ x: point.x + HALF, y: HALF - point.y });
 
-class Heap {
-  private entries: { index: number; score: number; cost: number }[] = [];
-  get length(): number {
-    return this.entries.length;
-  }
-  push(entry: { index: number; score: number; cost: number }): void {
-    let i = this.entries.length;
-    this.entries.push(entry);
-    while (i > 0) {
-      const parent = (i - 1) >> 1;
-      if (!this.before(entry, this.entries[parent])) break;
-      this.entries[i] = this.entries[parent];
-      i = parent;
-    }
-    this.entries[i] = entry;
-  }
-  pop(): { index: number; score: number; cost: number } {
-    const first = this.entries[0],
-      last = this.entries.pop()!;
-    if (!this.entries.length) return first;
-    let i = 0;
-    while (i * 2 + 1 < this.entries.length) {
-      let child = i * 2 + 1;
-      if (
-        child + 1 < this.entries.length &&
-        this.before(this.entries[child + 1], this.entries[child])
-      )
-        child++;
-      if (!this.before(this.entries[child], last)) break;
-      this.entries[i] = this.entries[child];
-      i = child;
-    }
-    this.entries[i] = last;
-    return first;
-  }
-  private before(
-    a: { index: number; score: number },
-    b: { index: number; score: number }
-  ): boolean {
-    return a.score < b.score || (a.score === b.score && a.index < b.index);
-  }
-}
-
 /** Exact squared distance between a segment and an axis-aligned cell rectangle. */
-function segmentBoxDistance(a: Vec2, b: Vec2, x: number, y: number, size: number): number {
-  const dx = b.x - a.x,
-    dy = b.y - a.y;
+function segmentBoxDistance(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  x: number,
+  y: number,
+  size: number
+): number {
+  const dx = bx - ax,
+    dy = by - ay;
+  const xMax = x + size,
+    yMax = y + size;
   let lo = 0,
     hi = 1;
-  for (const [origin, delta, min, max] of [
-    [a.x, dx, x, x + size],
-    [a.y, dy, y, y + size],
-  ]) {
-    if (delta === 0) {
-      if (origin < min || origin > max) {
-        lo = 2;
-        break;
-      }
+  if (dx === 0) {
+    if (ax < x || ax > xMax) lo = 2;
+  } else {
+    const t1 = (x - ax) / dx,
+      t2 = (xMax - ax) / dx;
+    lo = Math.max(lo, Math.min(t1, t2));
+    hi = Math.min(hi, Math.max(t1, t2));
+  }
+  if (lo !== 2) {
+    if (dy === 0) {
+      if (ay < y || ay > yMax) lo = 2;
     } else {
-      const t1 = (min - origin) / delta,
-        t2 = (max - origin) / delta;
+      const t1 = (y - ay) / dy,
+        t2 = (yMax - ay) / dy;
       lo = Math.max(lo, Math.min(t1, t2));
       hi = Math.min(hi, Math.max(t1, t2));
     }
   }
   if (lo <= hi) return 0;
-  const pointBox = (p: Vec2) =>
-    (p.x - clamp(p.x, x, x + size)) ** 2 + (p.y - clamp(p.y, y, y + size)) ** 2;
-  let best = Math.min(pointBox(a), pointBox(b));
+  const acx = ax < x ? x : ax > xMax ? xMax : ax;
+  const acy = ay < y ? y : ay > yMax ? yMax : ay;
+  const bcx = bx < x ? x : bx > xMax ? xMax : bx;
+  const bcy = by < y ? y : by > yMax ? yMax : by;
+  const da = (ax - acx) ** 2 + (ay - acy) ** 2;
+  const db = (bx - bcx) ** 2 + (by - bcy) ** 2;
+  let best = da < db ? da : db;
   const length = dx * dx + dy * dy;
-  for (const [cx, cy] of [
-    [x, y],
-    [x + size, y],
-    [x, y + size],
-    [x + size, y + size],
-  ]) {
-    const t = length ? clamp(((cx - a.x) * dx + (cy - a.y) * dy) / length, 0, 1) : 0;
-    best = Math.min(best, (cx - a.x - dx * t) ** 2 + (cy - a.y - dy * t) ** 2);
-  }
+  let t = length ? clamp(((x - ax) * dx + (y - ay) * dy) / length, 0, 1) : 0;
+  let d = (x - ax - dx * t) ** 2 + (y - ay - dy * t) ** 2;
+  if (d < best) best = d;
+  t = length ? clamp(((xMax - ax) * dx + (y - ay) * dy) / length, 0, 1) : 0;
+  d = (xMax - ax - dx * t) ** 2 + (y - ay - dy * t) ** 2;
+  if (d < best) best = d;
+  t = length ? clamp(((x - ax) * dx + (yMax - ay) * dy) / length, 0, 1) : 0;
+  d = (x - ax - dx * t) ** 2 + (yMax - ay - dy * t) ** 2;
+  if (d < best) best = d;
+  t = length ? clamp(((xMax - ax) * dx + (yMax - ay) * dy) / length, 0, 1) : 0;
+  d = (xMax - ax - dx * t) ** 2 + (yMax - ay - dy * t) ** 2;
+  if (d < best) best = d;
   return best;
 }
 
 export class NavGrid implements TerrainQueries {
   readonly flags: Uint16Array;
   readonly heightRange: [number, number] = [Infinity, -Infinity];
+  private readonly width: number;
+  private readonly height: number;
+  private readonly cellSize: number;
+  private readonly minX: number;
+  private readonly minZ: number;
   private heights: Float32Array;
   private brush: Int32Array;
   private gates: Int32Array;
   private passability = new Map<string, Uint8Array>();
+  private edgePassability = new Map<string, Uint16Array>();
   private costs: Float64Array;
   private parents: Int32Array;
   private stamps: Uint32Array;
   private generation = 0;
+  private heapIndex = new Int32Array(256);
+  private heapScore = new Float64Array(256);
+  private heapCost = new Float64Array(256);
+  private heapLen = 0;
 
   constructor(
     readonly metadata: NavGridMetadata,
@@ -135,6 +121,11 @@ export class NavGrid implements TerrainQueries {
       m.heightSpacing.some((x) => !Number.isFinite(x) || x <= 0)
     )
       throw new Error('Invalid navigation dimensions');
+    this.width = m.width;
+    this.height = m.height;
+    this.cellSize = m.cellSize;
+    this.minX = m.minimum[0];
+    this.minZ = m.minimum[2];
     this.flags = Uint16Array.from({ length: count }, (_, i) =>
       view.getUint16(m.sections.flags[0] + i * 2, true)
     );
@@ -153,25 +144,80 @@ export class NavGrid implements TerrainQueries {
     this.parents = new Int32Array(count);
     this.stamps = new Uint32Array(count);
   }
-  private local(point: Vec2): Vec2 {
-    const p = toRiot(point);
-    return { x: p.x - this.metadata.minimum[0], y: p.y - this.metadata.minimum[2] };
+  private heapPush(index: number, score: number, cost: number): void {
+    let i = this.heapLen++;
+    if (this.heapLen > this.heapIndex.length) {
+      const nextCap = this.heapIndex.length * 2;
+      const ni = new Int32Array(nextCap);
+      const ns = new Float64Array(nextCap);
+      const nc = new Float64Array(nextCap);
+      ni.set(this.heapIndex);
+      ns.set(this.heapScore);
+      nc.set(this.heapCost);
+      this.heapIndex = ni;
+      this.heapScore = ns;
+      this.heapCost = nc;
+    }
+    const hi = this.heapIndex,
+      hs = this.heapScore,
+      hc = this.heapCost;
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      const ps = hs[parent];
+      if (!(score < ps || (score === ps && index < hi[parent]))) break;
+      hi[i] = hi[parent];
+      hs[i] = ps;
+      hc[i] = hc[parent];
+      i = parent;
+    }
+    hi[i] = index;
+    hs[i] = score;
+    hc[i] = cost;
+  }
+  private heapPopTop(): void {
+    const len = --this.heapLen;
+    if (len <= 0) return;
+    const hi = this.heapIndex,
+      hs = this.heapScore,
+      hc = this.heapCost;
+    const lastI = hi[len],
+      lastS = hs[len],
+      lastC = hc[len];
+    let i = 0;
+    while (true) {
+      let child = (i << 1) + 1;
+      if (child >= len) break;
+      const right = child + 1;
+      if (
+        right < len &&
+        (hs[right] < hs[child] || (hs[right] === hs[child] && hi[right] < hi[child]))
+      )
+        child = right;
+      const cs = hs[child];
+      if (!(cs < lastS || (cs === lastS && hi[child] < lastI))) break;
+      hi[i] = hi[child];
+      hs[i] = cs;
+      hc[i] = hc[child];
+      i = child;
+    }
+    hi[i] = lastI;
+    hs[i] = lastS;
+    hc[i] = lastC;
   }
   private index(x: number, z: number): number {
-    return x >= 0 && z >= 0 && x < this.metadata.width && z < this.metadata.height
-      ? z * this.metadata.width + x
-      : -1;
+    return x >= 0 && z >= 0 && x < this.width && z < this.height ? z * this.width + x : -1;
   }
   cell(point: Vec2): number {
-    const p = this.local(point),
-      size = this.metadata.cellSize;
-    return this.index(Math.floor(p.x / size), Math.floor(p.y / size));
+    const size = this.cellSize;
+    return this.index(
+      Math.floor((point.x + HALF - this.minX) / size),
+      Math.floor((HALF - point.y - this.minZ) / size)
+    );
   }
   center(index: number): Vec2 {
-    const m = this.metadata;
     return fromRiot(
-      m.minimum[0] + ((index % m.width) + 0.5) * m.cellSize,
-      m.minimum[2] + (Math.floor(index / m.width) + 0.5) * m.cellSize
+      this.minX + ((index % this.width) + 0.5) * this.cellSize,
+      this.minZ + (Math.floor(index / this.width) + 0.5) * this.cellSize
     );
   }
   flagsAt(point: Vec2): number {
@@ -182,19 +228,24 @@ export class NavGrid implements TerrainQueries {
     return (this.flagsAt(point) & BRUSH) !== 0;
   }
   heightAt(point: Vec2): number {
-    const p = this.local(point),
-      m = this.metadata;
-    const x = clamp(p.x / m.heightSpacing[0], 0, m.heightWidth - 1),
-      z = clamp(p.y / m.heightSpacing[1], 0, m.heightHeight - 1);
+    const m = this.metadata;
+    const lx = point.x + HALF - this.minX,
+      lz = HALF - point.y - this.minZ;
+    const x = clamp(lx / m.heightSpacing[0], 0, m.heightWidth - 1),
+      z = clamp(lz / m.heightSpacing[1], 0, m.heightHeight - 1);
     const ix = Math.floor(x),
       iz = Math.floor(z),
       tx = x - ix,
       tz = z - iz;
-    const at = (dx: number, dz: number) =>
-      this.heights[
-        Math.min(iz + dz, m.heightHeight - 1) * m.heightWidth + Math.min(ix + dx, m.heightWidth - 1)
-      ];
-    return lerp(lerp(at(0, 0), at(1, 0), tx), lerp(at(0, 1), at(1, 1), tx), tz);
+    const ix1 = Math.min(ix + 1, m.heightWidth - 1),
+      iz1 = Math.min(iz + 1, m.heightHeight - 1);
+    const row0 = iz * m.heightWidth,
+      row1 = iz1 * m.heightWidth;
+    return lerp(
+      lerp(this.heights[row0 + ix], this.heights[row0 + ix1], tx),
+      lerp(this.heights[row1 + ix], this.heights[row1 + ix1], tx),
+      tz
+    );
   }
   private blocked(index: number, team: Team): boolean {
     if (index < 0) return true;
@@ -213,8 +264,8 @@ export class NavGrid implements TerrainQueries {
       labels[start] = ++next;
       while (read < write) {
         const i = queue[read++],
-          x = i % this.metadata.width,
-          z = Math.floor(i / this.metadata.width);
+          x = i % this.width,
+          z = Math.floor(i / this.width);
         for (const [dx, dz] of [
           [-1, 0],
           [1, 0],
@@ -231,30 +282,112 @@ export class NavGrid implements TerrainQueries {
     }
     return labels;
   }
-  /** Supercover DDA includes both side cells when a ray crosses a grid corner. */
-  private trace(a: Vec2, b: Vec2, visit: (x: number, z: number) => boolean): boolean {
-    const s = this.metadata.cellSize,
-      dx = b.x - a.x,
-      dz = b.y - a.y;
-    let x = Math.floor(a.x / s),
-      z = Math.floor(a.y / s);
-    const ex = Math.floor(b.x / s),
-      ez = Math.floor(b.y / s),
+  walkable(point: Vec2, radius: number, team: Team = 'blue'): boolean {
+    const px = point.x,
+      py = point.y;
+    if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(radius) || radius < 0)
+      return false;
+    const ax = px + HALF - this.minX,
+      az = HALF - py - this.minZ;
+    const size = this.cellSize,
+      width = this.width,
+      height = this.height;
+    if (ax < radius || az < radius || ax > width * size - radius || az > height * size - radius)
+      return false;
+    const pad = Math.ceil(radius / size),
+      threshold = radius * radius;
+    const blockMask = WALL | STRUCTURE | (team === 'blue' ? RED_GATE : BLUE_GATE);
+    const flags = this.flags;
+    const cx = Math.floor(ax / size),
+      cz = Math.floor(az / size);
+    for (let dz = -pad; dz <= pad; dz++) {
+      const gz = cz + dz;
+      const inZ = gz >= 0 && gz < height;
+      const row = gz * width;
+      const bz0 = gz * size,
+        bz1 = bz0 + size;
+      const clampedZ = az < bz0 ? bz0 : az > bz1 ? bz1 : az;
+      const ez = az - clampedZ;
+      const ez2 = ez * ez;
+      for (let dx = -pad; dx <= pad; dx++) {
+        const gx = cx + dx;
+        if (inZ && gx >= 0 && gx < width && !(flags[row + gx] & blockMask)) continue;
+        const bx0 = gx * size,
+          bx1 = bx0 + size;
+        const clampedX = ax < bx0 ? bx0 : ax > bx1 ? bx1 : ax;
+        const ex = ax - clampedX;
+        if (ex * ex + ez2 <= threshold) return false;
+      }
+    }
+    return true;
+  }
+  lineWalkable(from: Vec2, to: Vec2, radius: number, team: Team = 'blue'): boolean {
+    if (
+      !Number.isFinite(from.x) ||
+      !Number.isFinite(from.y) ||
+      !Number.isFinite(to.x) ||
+      !Number.isFinite(to.y) ||
+      !Number.isFinite(radius) ||
+      radius < 0
+    )
+      return false;
+    const ax = from.x + HALF - this.minX,
+      az = HALF - from.y - this.minZ;
+    const bx = to.x + HALF - this.minX,
+      bz = HALF - to.y - this.minZ;
+    const size = this.cellSize,
+      width = this.width,
+      height = this.height;
+    const maxW = width * size - radius,
+      maxH = height * size - radius;
+    if (
+      ax < radius ||
+      az < radius ||
+      ax > maxW ||
+      az > maxH ||
+      bx < radius ||
+      bz < radius ||
+      bx > maxW ||
+      bz > maxH
+    )
+      return false;
+    const pad = Math.ceil(radius / size),
+      threshold = radius * radius;
+    const blockMask = WALL | STRUCTURE | (team === 'blue' ? RED_GATE : BLUE_GATE);
+    const flags = this.flags;
+    const cellClear = (cx: number, cz: number): boolean => {
+      for (let dz = -pad; dz <= pad; dz++) {
+        const gz = cz + dz;
+        const inZ = gz >= 0 && gz < height;
+        const row = gz * width;
+        const y0 = gz * size;
+        for (let dx = -pad; dx <= pad; dx++) {
+          const gx = cx + dx;
+          if (inZ && gx >= 0 && gx < width && !(flags[row + gx] & blockMask)) continue;
+          if (segmentBoxDistance(ax, az, bx, bz, gx * size, y0, size) <= threshold) return false;
+        }
+      }
+      return true;
+    };
+    // Supercover DDA includes both side cells when a ray crosses a grid corner.
+    const dx = bx - ax,
+      dz = bz - az;
+    let x = Math.floor(ax / size),
+      z = Math.floor(az / size);
+    const ex = Math.floor(bx / size),
+      ez = Math.floor(bz / size),
       sx = Math.sign(dx),
       sz = Math.sign(dz);
-    const stepX = dx ? s / Math.abs(dx) : Infinity,
-      stepZ = dz ? s / Math.abs(dz) : Infinity;
-    let tx = dx ? ((x + (sx > 0 ? 1 : 0)) * s - a.x) / dx : Infinity;
-    let tz = dz ? ((z + (sz > 0 ? 1 : 0)) * s - a.y) / dz : Infinity;
-    for (
-      let n = 0;
-      n <= Math.abs(ex - Math.floor(a.x / s)) + Math.abs(ez - Math.floor(a.y / s)) + 2;
-      n++
-    ) {
-      if (!visit(x, z)) return false;
+    const stepX = dx ? size / Math.abs(dx) : Infinity,
+      stepZ = dz ? size / Math.abs(dz) : Infinity;
+    let tx = dx ? ((x + (sx > 0 ? 1 : 0)) * size - ax) / dx : Infinity;
+    let tz = dz ? ((z + (sz > 0 ? 1 : 0)) * size - az) / dz : Infinity;
+    const maxSteps = Math.abs(ex - x) + Math.abs(ez - z) + 2;
+    for (let n = 0; n <= maxSteps; n++) {
+      if (!cellClear(x, z)) return false;
       if (x === ex && z === ez) return true;
       if (Math.abs(tx - tz) < 1e-12) {
-        if (!visit(x + sx, z) || !visit(x, z + sz)) return false;
+        if (!cellClear(x + sx, z) || !cellClear(x, z + sz)) return false;
         x += sx;
         z += sz;
         tx += stepX;
@@ -269,55 +402,87 @@ export class NavGrid implements TerrainQueries {
     }
     return false;
   }
-  walkable(point: Vec2, radius: number, team: Team = 'blue'): boolean {
-    return this.lineWalkable(point, point, radius, team);
-  }
-  lineWalkable(from: Vec2, to: Vec2, radius: number, team: Team = 'blue'): boolean {
-    if (![from.x, from.y, to.x, to.y, radius].every(Number.isFinite) || radius < 0) return false;
-    const a = this.local(from),
-      b = this.local(to),
-      size = this.metadata.cellSize;
+  lineOfSight(from: Vec2, to: Vec2): boolean {
     if (
-      [a, b].some(
-        (p) =>
-          p.x < radius ||
-          p.y < radius ||
-          p.x > this.metadata.width * size - radius ||
-          p.y > this.metadata.height * size - radius
-      )
+      !Number.isFinite(from.x) ||
+      !Number.isFinite(from.y) ||
+      !Number.isFinite(to.x) ||
+      !Number.isFinite(to.y)
     )
       return false;
-    const pad = Math.ceil(radius / size),
-      threshold = radius * radius;
-    return this.trace(a, b, (x, z) => {
-      for (let dz = -pad; dz <= pad; dz++)
-        for (let dx = -pad; dx <= pad; dx++) {
-          if (
-            this.blocked(this.index(x + dx, z + dz), team) &&
-            segmentBoxDistance(a, b, (x + dx) * size, (z + dz) * size, size) <= threshold
-          )
-            return false;
-        }
-      return true;
-    });
-  }
-  lineOfSight(from: Vec2, to: Vec2): boolean {
-    if (![from.x, from.y, to.x, to.y].every(Number.isFinite)) return false;
-    const start = this.cell(from),
-      end = this.cell(to);
-    if (start < 0 || end < 0) return false;
-    const brush = this.brush[start],
-      sourceGate = this.gates[start],
-      targetGate = this.gates[end];
-    return this.trace(this.local(from), this.local(to), (x, z) => {
-      const i = this.index(x, z);
-      if (i < 0) return false;
-      if (this.flags[i] & WALL && !(this.flags[i] & TRANSPARENT) && i !== end) return false;
-      if (this.brush[i] && this.brush[i] !== brush) return false;
-      if (this.gates[i] && this.gates[i] !== sourceGate && this.gates[i] !== targetGate)
-        return false;
-      return true;
-    });
+    const size = this.cellSize,
+      width = this.width,
+      height = this.height;
+    const ax = from.x + HALF - this.minX,
+      az = HALF - from.y - this.minZ;
+    const bx = to.x + HALF - this.minX,
+      bz = HALF - to.y - this.minZ;
+    let x = Math.floor(ax / size),
+      z = Math.floor(az / size);
+    const ex = Math.floor(bx / size),
+      ez = Math.floor(bz / size);
+    if (x < 0 || z < 0 || x >= width || z >= height || ex < 0 || ez < 0 || ex >= width || ez >= height)
+      return false;
+    const start = z * width + x,
+      end = ez * width + ex;
+    const flags = this.flags,
+      brushLabels = this.brush,
+      gateLabels = this.gates;
+    const brush = brushLabels[start],
+      sourceGate = gateLabels[start],
+      targetGate = gateLabels[end];
+    // Supercover DDA includes both side cells when a ray crosses a grid corner.
+    const dx = bx - ax,
+      dz = bz - az;
+    const sx = Math.sign(dx),
+      sz = Math.sign(dz);
+    const stepX = dx ? size / Math.abs(dx) : Infinity,
+      stepZ = dz ? size / Math.abs(dz) : Infinity;
+    let tx = dx ? ((x + (sx > 0 ? 1 : 0)) * size - ax) / dx : Infinity;
+    let tz = dz ? ((z + (sz > 0 ? 1 : 0)) * size - az) / dz : Infinity;
+    const maxSteps = Math.abs(ex - x) + Math.abs(ez - z) + 2;
+    for (let n = 0; n <= maxSteps; n++) {
+      if (x < 0 || z < 0 || x >= width || z >= height) return false;
+      const i = z * width + x;
+      const f = flags[i];
+      if (f & WALL && !(f & TRANSPARENT) && i !== end) return false;
+      const b = brushLabels[i];
+      if (b && b !== brush) return false;
+      const g = gateLabels[i];
+      if (g && g !== sourceGate && g !== targetGate) return false;
+      if (x === ex && z === ez) return true;
+      if (Math.abs(tx - tz) < 1e-12) {
+        const x1 = x + sx;
+        if (x1 < 0 || x1 >= width) return false;
+        const i1 = z * width + x1;
+        const f1 = flags[i1];
+        if (f1 & WALL && !(f1 & TRANSPARENT) && i1 !== end) return false;
+        const b1 = brushLabels[i1];
+        if (b1 && b1 !== brush) return false;
+        const g1 = gateLabels[i1];
+        if (g1 && g1 !== sourceGate && g1 !== targetGate) return false;
+        const z2 = z + sz;
+        if (z2 < 0 || z2 >= height) return false;
+        const i2 = z2 * width + x;
+        const f2 = flags[i2];
+        if (f2 & WALL && !(f2 & TRANSPARENT) && i2 !== end) return false;
+        const b2 = brushLabels[i2];
+        if (b2 && b2 !== brush) return false;
+        const g2 = gateLabels[i2];
+        if (g2 && g2 !== sourceGate && g2 !== targetGate) return false;
+        x = x1;
+        z = z2;
+        tx += stepX;
+        tz += stepZ;
+      } else if (tx < tz) {
+        x += sx;
+        tx += stepX;
+      } else {
+        z += sz;
+        tz += stepZ;
+      }
+    }
+    return false;
   }
   private passable(radius: number, team: Team): Uint8Array {
     const key = `${radius}:${team}`;
@@ -330,19 +495,27 @@ export class NavGrid implements TerrainQueries {
     }
     return result;
   }
+  private edgeCache(radius: number, team: Team): Uint16Array {
+    const key = `${radius}:${team}`;
+    let cache = this.edgePassability.get(key);
+    if (!cache) {
+      cache = new Uint16Array(this.flags.length);
+      this.edgePassability.set(key, cache);
+    }
+    return cache;
+  }
   reachable(point: Vec2, radius: number, team: Team = 'blue'): Vec2 {
     // Callers may pass a Unit as a Vec2. Navigation owns positions only: copying
     // the entire entity leaks combat state into paths and invalidates saves.
     if (this.walkable(point, radius, team)) return { x: point.x, y: point.y };
-    if (![point.x, point.y, radius].every(Number.isFinite) || radius < 0)
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || !Number.isFinite(radius) || radius < 0)
       throw new Error('Invalid navigation request');
     const passable = this.passable(radius, team);
-    const m = this.metadata,
-      width = m.width,
-      height = m.height,
-      size = m.cellSize,
-      minX = m.minimum[0],
-      minZ = m.minimum[2],
+    const width = this.width,
+      height = this.height,
+      size = this.cellSize,
+      minX = this.minX,
+      minZ = this.minZ,
       fx = (point.x + HALF - minX) / size - 0.5,
       fz = (HALF - point.y - minZ) / size - 0.5,
       cx = clamp(Math.round(fx), 0, width - 1),
@@ -397,18 +570,38 @@ export class NavGrid implements TerrainQueries {
     team: Team = 'blue',
     avoid: readonly NavigationCircle[] = []
   ): Vec2[] {
-    if (avoid.some((c) => ![c.x, c.y, c.radius].every(Number.isFinite) || c.radius < 0))
-      throw new Error('Invalid navigation exclusion');
+    const hasAvoid = avoid.length > 0;
+    if (hasAvoid) {
+      for (let i = 0; i < avoid.length; i++) {
+        const c = avoid[i];
+        if (!Number.isFinite(c.x) || !Number.isFinite(c.y) || !Number.isFinite(c.radius) || c.radius < 0)
+          throw new Error('Invalid navigation exclusion');
+      }
+    }
+    const avoidClear = (a: Vec2, b: Vec2) => {
+      for (let i = 0; i < avoid.length; i++)
+        if (segmentDistance(avoid[i], a, b) < avoid[i].radius) return false;
+      return true;
+    };
     const clear = (a: Vec2, b: Vec2) =>
-      this.lineWalkable(a, b, radius, team) &&
-      avoid.every((c) => segmentDistance(c, a, b) >= c.radius);
+      this.lineWalkable(a, b, radius, team) && (!hasAvoid || avoidClear(a, b));
     const start = this.reachable(from, radius, team),
       end = this.reachable(requested, radius, team);
-    if (avoid.some((c) => distance(start, c) < c.radius || distance(end, c) < c.radius)) return [];
+    if (hasAvoid) {
+      for (let i = 0; i < avoid.length; i++) {
+        const c = avoid[i];
+        if (distance(start, c) < c.radius || distance(end, c) < c.radius) return [];
+      }
+    }
     if (clear(start, end)) return [end];
     const passable = this.passable(radius, team),
+      edges = this.edgeCache(radius, team),
       ei = this.cell(end),
-      width = this.metadata.width;
+      width = this.width,
+      height = this.height,
+      size = this.cellSize,
+      minX = this.minX,
+      minZ = this.minZ;
     let si = this.cell(start);
     // Connect arbitrary endpoints to the grid without jumping through a wall.
     if (!passable[si] || !clear(start, this.center(si))) {
@@ -434,54 +627,91 @@ export class NavGrid implements TerrainQueries {
       this.stamps.fill(0);
       this.generation = 1;
     }
-    const stamp = this.generation,
-      open = new Heap();
-    this.costs[si] = 0;
-    this.stamps[si] = stamp;
-    this.parents[si] = -1;
-    open.push({ index: si, score: distance(start, end), cost: 0 });
+    const stamp = this.generation;
+    const costs = this.costs,
+      stamps = this.stamps,
+      parents = this.parents;
+    costs[si] = 0;
+    stamps[si] = stamp;
+    parents[si] = -1;
+    this.heapLen = 0;
+    const endX = end.x,
+      endY = end.y;
+    const initialDist = Math.hypot(start.x - endX, start.y - endY);
+    this.heapPush(si, initialDist, 0);
     let best = si,
-      nearest = distance(start, end),
+      nearest = initialDist,
       arrived = false;
-    while (open.length) {
-      const current = open.pop(),
-        i = current.index;
-      if (current.cost !== this.costs[i]) continue;
-      const point = this.center(i),
-        remaining = distance(point, end);
+    const goalSnap = size * 2;
+    const curPt: Vec2 = { x: 0, y: 0 };
+    const nextPt: Vec2 = { x: 0, y: 0 };
+    while (this.heapLen > 0) {
+      const i = this.heapIndex[0],
+        currentCost = this.heapCost[0];
+      this.heapPopTop();
+      if (currentCost !== costs[i]) continue;
+      const x = i % width,
+        z = (i - x) / width;
+      const curX = minX + (x + 0.5) * size - HALF,
+        curY = HALF - (minZ + (z + 0.5) * size);
+      const remaining = Math.hypot(curX - endX, curY - endY);
       if (remaining < nearest) {
         best = i;
         nearest = remaining;
       }
-      if ((i === ei || remaining < this.metadata.cellSize * 2) && clear(point, end)) {
-        best = i;
-        arrived = true;
-        break;
+      if (i === ei || remaining < goalSnap) {
+        curPt.x = curX;
+        curPt.y = curY;
+        if (clear(curPt, end)) {
+          best = i;
+          arrived = true;
+          break;
+        }
       }
-      const x = i % width,
-        z = Math.floor(i / width);
-      for (let dz = -1; dz <= 1; dz++)
+      let dir = 0;
+      for (let dz = -1; dz <= 1; dz++) {
+        const nz = z + dz;
         for (let dx = -1; dx <= 1; dx++) {
           if (!dx && !dz) continue;
-          const next = this.index(x + dx, z + dz);
+          const shift = dir++ << 1;
+          const nx = x + dx;
+          if (nx < 0 || nz < 0 || nx >= width || nz >= height) continue;
+          const next = nz * width + nx;
           if (
-            next < 0 ||
             !passable[next] ||
-            (dx && dz && (!passable[this.index(x + dx, z)] || !passable[this.index(x, z + dz)]))
+            (dx && dz && (!passable[z * width + nx] || !passable[nz * width + x]))
           )
             continue;
-          const cost = current.cost + this.metadata.cellSize * (dx && dz ? Math.SQRT2 : 1);
-          if (this.stamps[next] === stamp && cost >= this.costs[next]) continue;
-          const nextPoint = this.center(next);
-          if (!clear(point, nextPoint)) continue;
-          this.costs[next] = cost;
-          this.stamps[next] = stamp;
-          this.parents[next] = i;
-          open.push({ index: next, score: cost + distance(nextPoint, end), cost });
+          const cost = currentCost + size * (dx && dz ? Math.SQRT2 : 1);
+          if (stamps[next] === stamp && cost >= costs[next]) continue;
+          const nextX = minX + (nx + 0.5) * size - HALF,
+            nextY = HALF - (minZ + (nz + 0.5) * size);
+          let edgeState = (edges[i] >>> shift) & 3;
+          if (edgeState === 0) {
+            curPt.x = curX;
+            curPt.y = curY;
+            nextPt.x = nextX;
+            nextPt.y = nextY;
+            edgeState = this.lineWalkable(curPt, nextPt, radius, team) ? 2 : 1;
+            edges[i] |= edgeState << shift;
+          }
+          if (edgeState === 1) continue;
+          if (hasAvoid) {
+            curPt.x = curX;
+            curPt.y = curY;
+            nextPt.x = nextX;
+            nextPt.y = nextY;
+            if (!avoidClear(curPt, nextPt)) continue;
+          }
+          costs[next] = cost;
+          stamps[next] = stamp;
+          parents[next] = i;
+          this.heapPush(next, cost + Math.hypot(nextX - endX, nextY - endY), cost);
         }
+      }
     }
     const raw: Vec2[] = [];
-    for (let i = best; i !== -1; i = this.parents[i]) raw.push(this.center(i));
+    for (let i = best; i !== -1; i = parents[i]) raw.push(this.center(i));
     raw.reverse();
     if (arrived) raw.push(end);
     // Greedy visibility smoothing preserves continuous radius clearance.

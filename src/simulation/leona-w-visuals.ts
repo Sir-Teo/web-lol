@@ -108,8 +108,8 @@ export function advanceEclipseVisuals(world: World) {
     if (frames.at(-1)!.tick === f.tick) frames[frames.length - 1] = f;
     else frames.push(f);
   };
-  for (const source of world.units) {
-    const state = world.championState(source.id);
+  for (const source of world.championsOf('leona')) {
+    const state = world.championStateOf(source);
     if (!state?.leonaWVisuals.length) continue;
     state.leonaWVisuals = state.leonaWVisuals.filter((r) => world.tick < eclipseVisualExpiry(r));
     for (const r of state.leonaWVisuals) {

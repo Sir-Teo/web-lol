@@ -25,9 +25,9 @@ export function primaryTrailExpiry(record: MasterYiAttackAudio): number {
 /** Existing validated primary admissions own this rolling visibility history.
  * Cancellation/death cutoff and marker admission remain renderer policies. */
 export function advancePrimaryTrailRoots(world: World): void {
-  for (const unit of world.units) {
+  for (const unit of world.championsOf('masteryi')) {
     if (unit.champion !== 'masteryi') continue;
-    const owner = world.championState(unit.id)!;
+    const owner = world.championStateOf(unit)!;
     if (!owner.masterYiAAAudio.length) continue;
     const frame = {
       tick: world.tick,

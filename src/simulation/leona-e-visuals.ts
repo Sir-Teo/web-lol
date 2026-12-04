@@ -255,9 +255,9 @@ export function zenithExpiry(r: ZenithVisual) {
   return r.endTick === null ? Infinity : r.endTick + timing.bounds.history;
 }
 export function advanceZenithVisuals(world: World) {
-  for (const source of world.units) {
+  for (const source of world.championsOf('leona')) {
     if (source.champion !== 'leona') continue;
-    const state = world.championState(source.id);
+    const state = world.championStateOf(source);
     if (!state?.leonaEVisuals.length) continue;
     state.leonaEVisuals = state.leonaEVisuals.filter((r) => world.tick < zenithExpiry(r));
     for (const r of state.leonaEVisuals) {

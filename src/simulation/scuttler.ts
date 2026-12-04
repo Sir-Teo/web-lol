@@ -21,9 +21,14 @@ export function newRiverScuttlers(): RiverScuttlers {
     speedBuffs: [],
   };
 }
+const RIVER_POLYGONS: Record<RiverSide, readonly Vec2[]> = {
+  dragon: [...SOURCE.rivers.dragon.topBorder, ...[...SOURCE.rivers.dragon.bottomBorder].reverse()],
+  baron: [...SOURCE.rivers.baron.topBorder, ...[...SOURCE.rivers.baron.bottomBorder].reverse()],
+};
+const shrinePointCache = new WeakMap<Battlefield, Partial<Record<RiverSide, Vec2>>>();
+
 export function riverContains(side: RiverSide, p: Vec2): boolean {
-  const r = SOURCE.rivers[side],
-    polygon = [...r.topBorder, ...[...r.bottomBorder].reverse()];
+  const polygon = RIVER_POLYGONS[side];
   let inside = false;
   for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
     const a = polygon[i],
@@ -44,15 +49,34 @@ export function riverHome(side: RiverSide, b: Battlefield): Vec2 {
   );
 }
 export function shrinePoint(side: RiverSide, b: Battlefield): Vec2 {
-  return b.reachable(SOURCE.rivers[side].center, 0, 'blue');
+  let cached = shrinePointCache.get(b);
+  if (cached?.[side]) return cached[side]!;
+  const pt = b.reachable(SOURCE.rivers[side].center, 0, 'blue');
+  if (!cached) {
+    cached = {};
+    shrinePointCache.set(b, cached);
+  }
+  cached[side] = pt;
+  return pt;
 }
 export function advanceRiverScuttlers(w: World): void {
   const state = w.scuttlers;
   if (!state) return;
-  state.shrines = state.shrines.filter((s) => s.endTick > w.tick);
-  state.speedBuffs = state.speedBuffs.filter(
-    (s) => s.endTick > w.tick && !!w.unit(s.unitId) && w.alive(w.unit(s.unitId)!)
-  );
+  if (state.shrines.length) {
+    let write = 0;
+    for (let i = 0; i < state.shrines.length; i++)
+      if (state.shrines[i].endTick > w.tick) state.shrines[write++] = state.shrines[i];
+    state.shrines.length = write;
+  }
+  if (state.speedBuffs.length) {
+    let write = 0;
+    for (let i = 0; i < state.speedBuffs.length; i++) {
+      const s = state.speedBuffs[i];
+      const u = s.endTick > w.tick ? w.unit(s.unitId) : undefined;
+      if (u && w.alive(u)) state.speedBuffs[write++] = s;
+    }
+    state.speedBuffs.length = write;
+  }
   const spawn = state.pending;
   if (spawn && w.tick >= spawn.readyTick - P.leadupTicks) {
     for (const side of spawn.side === 'both' ? RIVER_SIDES : [spawn.side]) {
@@ -79,19 +103,31 @@ export function advanceRiverScuttlers(w: World): void {
 }
 export function grantRiverSpeed(w: World): void {
   const state = w.scuttlers;
-  if (!state) return;
-  for (const u of w.units) {
+  if (!state || state.shrines.length === 0) return;
+  const champs = w.championUnits();
+  for (let i = 0; i < champs.length; i++) {
+    const u = champs[i];
     if (u.kind !== 'champion' || !w.alive(u)) continue;
-    if (
-      !state.shrines.some(
-        (s) =>
-          s.team === u.team &&
-          s.endTick > w.tick &&
-          distance(u, shrinePoint(s.river, w.battlefield)) <= P.shrineSpeedRadius
-      )
-    )
-      continue;
-    const old = state.speedBuffs.find((s) => s.unitId === u.id);
+    let inShrine = false;
+    for (let j = 0; j < state.shrines.length; j++) {
+      const s = state.shrines[j];
+      if (
+        s.team === u.team &&
+        s.endTick > w.tick &&
+        distance(u, shrinePoint(s.river, w.battlefield)) <= P.shrineSpeedRadius
+      ) {
+        inShrine = true;
+        break;
+      }
+    }
+    if (!inShrine) continue;
+    let old: (typeof state.speedBuffs)[number] | undefined;
+    for (let j = 0; j < state.speedBuffs.length; j++) {
+      if (state.speedBuffs[j].unitId === u.id) {
+        old = state.speedBuffs[j];
+        break;
+      }
+    }
     if (old) old.endTick = w.tick + P.shrineLingerTicks;
     else
       state.speedBuffs.push({

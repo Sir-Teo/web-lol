@@ -77,9 +77,10 @@ export function resolvePassiveTrailMarkers(world: World, unit: Unit): void {
 }
 /** Fully bound finite particles need current roots and their birth visibility. */
 export function advancePassiveTrails(world: World): void {
-  for (const unit of world.units) {
+  for (const unit of world.championsOf('masteryi')) {
     if (unit.champion !== 'masteryi') continue;
-    const owner = world.championState(unit.id)!;
+    const owner = world.championStateOf(unit)!;
+    if (!owner.passiveTrailVisuals.length) continue;
     owner.passiveTrailVisuals = owner.passiveTrailVisuals.filter(
       (record) => world.tick < passiveTrailExpiry(record)
     );

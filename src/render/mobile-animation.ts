@@ -12,13 +12,31 @@ export function applyMobileAnimation(
   pose: MobilePose,
   layers: readonly PoseLayer[]
 ): void {
-  const clips = [pose.clip, ...layers.filter((l) => l.clip !== pose.clip).map((l) => l.clip)];
   const previous = activeClips.get(mixer);
-  if (!previous || clips.length !== previous.length || clips.some((c, i) => c !== previous[i])) {
+  let same = !!previous && previous.length > 0 && previous[0] === pose.clip;
+  if (same) {
+    let idx = 1;
+    for (let i = 0; i < layers.length; i++) {
+      const clip = layers[i].clip;
+      if (clip === pose.clip) continue;
+      if (idx >= previous!.length || previous![idx] !== clip) {
+        same = false;
+        break;
+      }
+      idx++;
+    }
+    if (same && idx !== previous!.length) same = false;
+  }
+  if (!same) {
+    const clips = [pose.clip];
+    for (let i = 0; i < layers.length; i++) {
+      const clip = layers[i].clip;
+      if (clip !== pose.clip) clips.push(clip);
+    }
     // Preserve the original accumulation order, including the zero-weight
     // primary during the first sample of a transition.
     mixer.stopAllAction();
-    for (const clip of clips) actions[clip].reset().play();
+    for (let i = 0; i < clips.length; i++) actions[clips[i]].reset().play();
     activeClips.set(mixer, clips);
   }
   const primary = actions[pose.clip];
@@ -29,7 +47,8 @@ export function applyMobileAnimation(
   primary.paused = true;
   primary.clampWhenFinished = !pose.loop;
   primary.timeScale = pose.kind === 'attack' ? pose.rate : 1;
-  for (const layer of layers) {
+  for (let i = 0; i < layers.length; i++) {
+    const layer = layers[i];
     const action = actions[layer.clip];
     action.enabled = true;
     action.setLoop(layer.loop ? THREE.LoopRepeat : THREE.LoopOnce, layer.loop ? Infinity : 1);

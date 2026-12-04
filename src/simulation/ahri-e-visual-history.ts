@@ -466,7 +466,7 @@ export function eVisualEndTick(record: AhriEVisualHistory) {
 export function pruneEVisualHistory(world: EVisualObserverWorld, retentionTicks: number) {
   if (!Number.isSafeInteger(retentionTicks) || retentionTicks <= 0)
     throw Error('Invalid Charm visual retention');
-  if (world.ahriEVisuals)
+  if (world.ahriEVisuals?.length)
     world.ahriEVisuals = world.ahriEVisuals.filter(
       (r) => world.tick < eVisualEndTick(r) + retentionTicks
     );

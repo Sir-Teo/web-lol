@@ -34,10 +34,16 @@ export function captureSunlightVisual(world: World, source: Unit, target: Unit) 
   });
 }
 export function advanceSunlightVisuals(world: World) {
-  world.sunlightVisuals = world.sunlightVisuals.filter(
-    (v) => world.tick < v.startTick + SUNLIGHT_VISUAL_HISTORY_TICKS
-  );
-  for (const v of world.sunlightVisuals) {
+  if (!world.sunlightVisuals.length) return;
+  let write = 0;
+  for (let i = 0; i < world.sunlightVisuals.length; i++) {
+    const v = world.sunlightVisuals[i];
+    if (world.tick < v.startTick + SUNLIGHT_VISUAL_HISTORY_TICKS)
+      world.sunlightVisuals[write++] = v;
+  }
+  world.sunlightVisuals.length = write;
+  for (let i = 0; i < world.sunlightVisuals.length; i++) {
+    const v = world.sunlightVisuals[i];
     const target = world.unit(v.targetId),
       previous = v.frames.at(-1)!;
     const current =

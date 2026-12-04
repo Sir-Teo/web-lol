@@ -31,11 +31,16 @@ export function resetTrinket(s: TrinketState): void {
   s.cooldownTick = 0;
 }
 export function averageChampionLevel(w: World): number {
-  const champions = w.units.filter((u) => u.kind === 'champion');
-  return (
-    champions.reduce((sum, u) => sum + w.championState(u.id)!.level, 0) /
-    Math.max(1, champions.length)
-  );
+  const list = w.championUnits();
+  let sum = 0;
+  let count = 0;
+  for (let i = 0; i < list.length; i++) {
+    const u = list[i];
+    if (u.kind !== 'champion') continue;
+    sum += w.championStateOf(u)!.level;
+    count++;
+  }
+  return sum / Math.max(1, count);
 }
 export function rechargeProgress(s: TrinketState, tick: number): number {
   return s.rechargeStartTick === null

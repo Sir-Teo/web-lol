@@ -117,9 +117,10 @@ export function advanceLeonaAttacks(world: World) {
     if (frames.at(-1)!.tick === f.tick) frames[frames.length - 1] = f;
     else frames.push(f);
   };
-  for (const u of world.units) {
+  for (const u of world.championsOf('leona')) {
     if (u.champion !== 'leona') continue;
-    const state = world.championState(u.id)!;
+    const state = world.championStateOf(u)!;
+    if (!state.leonaAAVisuals.length) continue;
     state.leonaAAVisuals = state.leonaAAVisuals.filter((r) => world.tick < leonaAttackExpiry(r));
     for (const r of state.leonaAAVisuals) {
       if (r.stopTick === null && world.tick >= r.endTick) {

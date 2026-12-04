@@ -59,9 +59,9 @@ export function captureAlphaEnd(world: World, unit: Unit, q: AlphaStrikeState): 
   });
 }
 export function advanceAlphaEnds(world: World): void {
-  for (const unit of world.units) {
+  for (const unit of world.championsOf('masteryi')) {
     if (unit.champion !== 'masteryi') continue;
-    const records = world.championState(unit.id)?.alphaEndVisuals;
+    const records = world.championStateOf(unit)?.alphaEndVisuals;
     if (!records?.length) continue;
     for (const r of records) {
       if (world.tick >= r.startTick + ALPHA_END_HISTORY_TICKS) continue;

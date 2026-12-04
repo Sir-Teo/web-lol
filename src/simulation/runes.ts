@@ -175,9 +175,11 @@ export function runeAdaptiveStats(
 }
 
 export function advanceRunes(w: World): void {
-  for (const u of w.units) {
+  const champs = w.championUnits();
+  for (let i = 0; i < champs.length; i++) {
+    const u = champs[i];
     if (u.kind !== 'champion') continue;
-    const state = w.championState(u.id);
+    const state = w.championStateOf(u);
     const rs = state?.runeState;
     if (!state || !rs) continue;
     if (rs.conquerorEndTick <= w.tick) rs.conquerorStacks = 0;

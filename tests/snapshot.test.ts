@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest';
 import { readFileSync } from 'node:fs';
+import { encodeSnapshot } from '../src/simulation/snapshot';
 import { World } from '../src/simulation/world';
 import { PRACTICE_FIXTURE } from '../src/content/practice-fixture';
 import { createRift } from '../src/content/rift';
@@ -151,4 +152,52 @@ test('rejects wrong battlefields, malformed JSON and invalid numeric simulation 
   expect(() => World.fromSnapshot('{', PRACTICE_FIXTURE)).toThrow('Saved match could not be read.');
   w.hero.x = NaN;
   expect(() => w.snapshot()).toThrow(/numeric/);
+});
+
+test('encodeSnapshot matches canonical sorted JSON.stringify across numeric keys, escapes, Infinity and undefined', () => {
+  const referenceEncode = (value: unknown): string =>
+    JSON.stringify(value, (_key, item) => {
+      if (typeof item === 'number' && !Number.isFinite(item)) {
+        if (item === Infinity) return 'Infinity';
+        throw new Error('Cannot save invalid numeric state.');
+      }
+      if (item && typeof item === 'object' && !Array.isArray(item))
+        return Object.fromEntries(
+          Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        );
+      return item;
+    });
+  const sample = {
+    z: 1,
+    '10': 'ten',
+    '2': [Infinity, undefined, null, true, false, -0, 3.5, 'a"b\\c\n\u0001\ud800'],
+    '0': { b: 2, a: undefined, c: 3 },
+    '4294967295': 'not-array-index',
+    '01': 'leading-zero',
+    nested: {
+      s: 19,
+      r: 18,
+      q: 17,
+      p: 16,
+      o: 15,
+      n: 14,
+      m: 13,
+      l: 12,
+      k: 11,
+      j: 10,
+      i: 9,
+      h: 8,
+      g: 7,
+      f: 6,
+      e: 5,
+      d: 4,
+      c: 3,
+      b: 2,
+      a: 1,
+    },
+    withToJson: { toJSON: () => ({ beta: 2, alpha: 1 }) },
+  };
+  expect(encodeSnapshot(sample)).toBe(referenceEncode(sample));
+  expect(() => encodeSnapshot({ bad: -Infinity })).toThrow(/numeric/);
+  expect(() => encodeSnapshot({ bad: NaN })).toThrow(/numeric/);
 });

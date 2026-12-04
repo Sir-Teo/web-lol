@@ -74,28 +74,83 @@ const MOBILE_DURATIONS_BY_KEY = new Map<string, Readonly<Record<string, number>>
     ([key, value]) => [key, value]
   )
 );
-const NON_MOBILE_KINDS = new Set(['turret', 'inhibitor', 'nexus', 'ward', 'dummy']);
+const CHAMPION_RIG_BY_ID = new Map<string, MobileRig>();
+const CHAMPION_DURATIONS_BY_ID = new Map<string, Readonly<Record<string, number>>>();
+for (const [key, value] of MOBILE_DURATIONS_BY_KEY) {
+  if (key.endsWith('-base')) {
+    const id = key.slice(0, -5);
+    CHAMPION_RIG_BY_ID.set(id, key as MobileRig);
+    CHAMPION_DURATIONS_BY_ID.set(id, value);
+  }
+}
+const MONSTER_RIG_BY_SPECIES = new Map<string, MobileRig>();
+const MONSTER_DURATIONS_BY_SPECIES = new Map<string, Readonly<Record<string, number>>>();
+for (const [species, spec] of Object.entries(MONSTERS)) {
+  const rig = MOBILE_RIG_BY_KEY.get(spec.rig);
+  if (rig) {
+    MONSTER_RIG_BY_SPECIES.set(species, rig);
+    MONSTER_DURATIONS_BY_SPECIES.set(species, MOBILE_DURATIONS_BY_KEY.get(rig)!);
+  }
+}
+const BLUE_MINION_RIG: Record<string, MobileRig | undefined> = {
+  melee: MOBILE_RIG_BY_KEY.get('blue-melee'),
+  caster: MOBILE_RIG_BY_KEY.get('blue-caster'),
+  siege: MOBILE_RIG_BY_KEY.get('blue-siege'),
+  super: MOBILE_RIG_BY_KEY.get('blue-super'),
+};
+const RED_MINION_RIG: Record<string, MobileRig | undefined> = {
+  melee: MOBILE_RIG_BY_KEY.get('red-melee'),
+  caster: MOBILE_RIG_BY_KEY.get('red-caster'),
+  siege: MOBILE_RIG_BY_KEY.get('red-siege'),
+  super: MOBILE_RIG_BY_KEY.get('red-super'),
+};
+const BLUE_MINION_DURATIONS: Record<string, Readonly<Record<string, number>> | undefined> = {
+  melee: MOBILE_DURATIONS_BY_KEY.get('blue-melee'),
+  caster: MOBILE_DURATIONS_BY_KEY.get('blue-caster'),
+  siege: MOBILE_DURATIONS_BY_KEY.get('blue-siege'),
+  super: MOBILE_DURATIONS_BY_KEY.get('blue-super'),
+};
+const RED_MINION_DURATIONS: Record<string, Readonly<Record<string, number>> | undefined> = {
+  melee: MOBILE_DURATIONS_BY_KEY.get('red-melee'),
+  caster: MOBILE_DURATIONS_BY_KEY.get('red-caster'),
+  siege: MOBILE_DURATIONS_BY_KEY.get('red-siege'),
+  super: MOBILE_DURATIONS_BY_KEY.get('red-super'),
+};
 export function mobileRig(
   unit: Pick<Unit, 'kind' | 'champion' | 'team' | 'monster'>
 ): MobileRig | null {
-  if (NON_MOBILE_KINDS.has(unit.kind)) return null;
-  const key =
-    unit.kind === 'monster'
-      ? MONSTERS[unit.monster!.species].rig
-      : unit.kind === 'champion'
-        ? `${unit.champion}-base`
-        : `${unit.team}-${unit.kind}`;
-  return MOBILE_RIG_BY_KEY.get(key) ?? null;
+  switch (unit.kind) {
+    case 'melee':
+    case 'caster':
+    case 'siege':
+    case 'super':
+      return (unit.team === 'blue' ? BLUE_MINION_RIG[unit.kind] : unit.team === 'red' ? RED_MINION_RIG[unit.kind] : undefined) ?? null;
+    case 'champion':
+      return (unit.champion ? CHAMPION_RIG_BY_ID.get(unit.champion) : undefined) ?? null;
+    case 'monster':
+      return MONSTER_RIG_BY_SPECIES.get(unit.monster!.species) ?? null;
+    default:
+      return null;
+  }
 }
 export function mobileClipDurations(
   unit: Pick<Unit, 'kind' | 'champion' | 'team' | 'monster'>
 ): Readonly<Record<string, number>> | undefined {
-  if (NON_MOBILE_KINDS.has(unit.kind)) return undefined;
-  const key =
-    unit.kind === 'monster'
-      ? MONSTERS[unit.monster!.species].rig
-      : unit.kind === 'champion'
-        ? `${unit.champion}-base`
-        : `${unit.team}-${unit.kind}`;
-  return MOBILE_DURATIONS_BY_KEY.get(key);
+  switch (unit.kind) {
+    case 'melee':
+    case 'caster':
+    case 'siege':
+    case 'super':
+      return unit.team === 'blue'
+        ? BLUE_MINION_DURATIONS[unit.kind]
+        : unit.team === 'red'
+          ? RED_MINION_DURATIONS[unit.kind]
+          : undefined;
+    case 'champion':
+      return unit.champion ? CHAMPION_DURATIONS_BY_ID.get(unit.champion) : undefined;
+    case 'monster':
+      return MONSTER_DURATIONS_BY_SPECIES.get(unit.monster!.species);
+    default:
+      return undefined;
+  }
 }
