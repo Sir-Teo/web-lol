@@ -102,6 +102,8 @@ const pinnedData = [
   'public/assets/effects/leona_base_z_solar_tag.png',
   'src/content/lux-e-burst.json',
   'src/content/lux-e-field.json',
+  'src/content/lux-e-particles.json',
+  'src/content/leona-sunlight-particles.json',
   'src/content/gromp-death.json',
   'src/content/gromp-attack.json',
   'src/content/garen-aa-particles.json',

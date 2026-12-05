@@ -162,7 +162,7 @@ import {
   LUX_ATTACK_PATH_FRAMES,
   LUX_ATTACK_VISUAL_TAIL_TICKS,
 } from '../content/lux-attack-presentation';
-import { z } from 'zod';
+import { z } from './fast-schema';
 import { ITEMS, RECALL_DURATION_TICKS, TICK_RATE } from '../content/rules';
 import { ASHE_CASTS } from '../content/ashe-casting';
 import { LUX_ILLUMINATION } from '../content/lux-illumination';
@@ -3818,6 +3818,7 @@ const legacySnapshot = snapshot.extend({
     )
     .max(RIFT_CAMPS.length),
 });
+const RIFT_CAMP_BY_ID = new Map(RIFT_CAMPS.map((c) => [c.id, c]));
 export function decodeSnapshot(text: string, battlefield: Battlefield) {
   if (text.length > 16 * 1024 * 1024) throw new Error('Saved match is too large.');
   let parsed: unknown;
@@ -4327,9 +4328,10 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
       throw new Error('Saved Scuttler has an invalid peaceful timeline.');
   }
   const ownedMonsters = new Set<number>();
+  const campByMonsterId = new Map<number, (typeof state.jungleCamps)[number]>();
   const splitParents = new Set<number>();
   for (const camp of state.jungleCamps) {
-    const definition = RIFT_CAMPS.find((c) => c.id === camp.id)!;
+    const definition = RIFT_CAMP_BY_ID.get(camp.id)!;
     const leadup = campLeadupTicks(definition);
     const observed = Object.values(camp.knownRespawnTicks).filter((value) => value !== null);
     if (observed.length) {
@@ -4445,6 +4447,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
       )
         throw new Error('Saved jungle camp has an invalid active monster.');
       ownedMonsters.add(id);
+      campByMonsterId.set(id, camp);
     }
   }
   if (
@@ -4608,12 +4611,12 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     if (unit.kind === 'monster') {
       const spawn = unit.monster.spawn;
       const profile = MONSTERS[unit.monster.species];
-      const owner = state.jungleCamps.find((c) => c.unitIds.includes(unit.id));
+      const owner = campByMonsterId.get(unit.id);
       const leadup =
         unit.id === objective?.unitId
           ? BARON.spawnClipTicks
           : owner
-            ? campLeadupTicks(RIFT_CAMPS.find((c) => c.id === owner.id)!)
+            ? campLeadupTicks(RIFT_CAMP_BY_ID.get(owner.id)!)
             : profile.spawnLeadupTicks;
       if (
         (unit.monster.phase === 'spawning' && !spawn) ||
@@ -5852,6 +5855,8 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     }
   }
   const champions = state.units.filter((u) => u.kind === 'champion');
+  const championById = new Map<number, (typeof state.units)[number]>();
+  for (let i = 0; i < champions.length; i++) championById.set(champions[i].id, champions[i]);
   if (
     ownerIds.size !== owners.length ||
     owners.length !== champions.length ||
@@ -5860,7 +5865,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     throw new Error('Saved match contains invalid champion ownership.');
   if (state.matchMode === 'lanes') {
     for (const team of ['blue', 'red'] as const) {
-      const teamOwners = owners.filter((o) => champions.find((u) => u.id === o.id)?.team === team);
+      const teamOwners = owners.filter((o) => championById.get(o.id)?.team === team);
       if (
         teamOwners.length !== 5 ||
         MATCH_ROLES.some((role) => teamOwners.filter((o) => o.role === role).length !== 1)
@@ -5880,7 +5885,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
       )
         throw new Error('Saved team strategy has invalid refresh or assignment clocks.');
       for (const g of plan.assignments) {
-        const actor = champions.find((u) => u.id === g.unitId),
+        const actor = championById.get(g.unitId),
           target = unitById.get(g.targetId);
         const validTarget =
           g.kind === 'defend'
@@ -5925,7 +5930,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
       }
     }
   for (const owner of owners) {
-    const champion = champions.find((u) => u.id === owner.id)!;
+    const champion = championById.get(owner.id)!;
     if (state.matchMode === 'lanes' && champion.ai && owner.role !== 'jungle') {
       const laneName = owner.role === 'carry' || owner.role === 'support' ? 'bot' : owner.role;
       if (champion.lane !== battlefield.lanes.findIndex((lane) => lane.name === laneName))
@@ -5964,11 +5969,11 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     const contributors = new Set<number>();
     let previousDamageTick = -1;
     for (const contribution of owner.damageContributors) {
-      const source = champions.find((u) => u.id === contribution.sourceId);
+      const source = championById.get(contribution.sourceId);
       const credit =
         contribution.creditSourceId === undefined
           ? undefined
-          : champions.find((u) => u.id === contribution.creditSourceId);
+          : championById.get(contribution.creditSourceId);
       if (
         !source ||
         source.team === champion.team ||
@@ -5988,7 +5993,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     }
     const markSources = new Set<number>();
     for (const entry of owner.alphaMarkContributors) {
-      const source = champions.find((u) => u.id === entry.sourceId);
+      const source = championById.get(entry.sourceId);
       const sourceState = owners.find((s) => s.id === entry.sourceId);
       if (
         !source ||
@@ -6005,7 +6010,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
     const revealers = new Set<number>();
     const supporters = new Set<number>();
     for (const entry of owner.supportContributors) {
-      const source = champions.find((u) => u.id === entry.sourceId);
+      const source = championById.get(entry.sourceId);
       if (
         !source ||
         source.id === champion.id ||
@@ -6018,7 +6023,7 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
       supporters.add(source.id);
     }
     for (const entry of owner.revealContributors) {
-      const source = champions.find((u) => u.id === entry.sourceId);
+      const source = championById.get(entry.sourceId);
       if (
         !source ||
         source.team === champion.team ||
@@ -6763,13 +6768,13 @@ export function decodeSnapshot(text: string, battlefield: Battlefield) {
   }
   for (const area of state.visionAreas) {
     if (area.sourceId === undefined) continue;
-    const source = champions.find((u) => u.id === area.sourceId);
+    const source = championById.get(area.sourceId);
     if (area.kind !== 'scout' || !source || source.team !== area.team)
       throw new Error('Saved match contains invalid scout ownership.');
   }
   for (const command of state.commands) {
     if (command.type !== 'cast' || command.targetId === undefined) continue;
-    const source = champions.find((u) => u.id === command.unit);
+    const source = championById.get(command.unit);
     const owner = owners.find((s) => s.id === command.unit);
     if (
       !(source?.champion === 'garen' && command.ability === 'r') &&
@@ -6869,6 +6874,45 @@ function classifyFastShape(sorted: string[]): number {
   ) {
     return 3; // AhriQProjFrame
   }
+  if (
+    len === 3 &&
+    sorted[0] === 'primary' &&
+    sorted[1] === 'tick' &&
+    sorted[2] === 'transition'
+  ) {
+    return 4; // AnimationTimeline
+  }
+  if (
+    len === 8 &&
+    sorted[0] === 'clip' &&
+    sorted[1] === 'cut' &&
+    sorted[2] === 'kind' &&
+    sorted[3] === 'loop' &&
+    sorted[4] === 'rate' &&
+    sorted[5] === 'settled' &&
+    sorted[6] === 'time' &&
+    sorted[7] === 'unclampedTime'
+  ) {
+    return 5; // PrimaryPose
+  }
+  if (
+    len === 3 &&
+    sorted[0] === 'current' &&
+    sorted[1] === 'previous' &&
+    sorted[2] === 'startTick'
+  ) {
+    return 6; // RunClock / IdleClock
+  }
+  if (
+    len === 5 &&
+    sorted[0] === 'kind' &&
+    sorted[1] === 'lane' &&
+    sorted[2] === 'offset' &&
+    sorted[3] === 'team' &&
+    sorted[4] === 'tick'
+  ) {
+    return 7; // PendingSpawn
+  }
   return 0;
 }
 
@@ -6941,13 +6985,49 @@ function appendCanonicalObject(obj: Record<string, unknown>): void {
     encodeBuf += '{}';
     return;
   }
-  // Monomorphic fast-path for { x, y } points (hundreds per snapshot).
-  if (len === 2 && keys[0] === 'x' && keys[1] === 'y') {
-    const x = obj.x;
-    const y = obj.y;
-    if (typeof x === 'number' && typeof y === 'number' && Number.isFinite(x) && Number.isFinite(y)) {
-      encodeBuf += `{"x":${x},"y":${y}}`;
+  // Monomorphic fast-paths for ultra-frequent 1-key and 2-key snapshot objects.
+  if (len === 1 && keys[0] === 'type') {
+    const tv = obj.type;
+    if (typeof tv === 'string') {
+      encodeBuf += `{"type":${encodeString(tv)}}`;
       return;
+    }
+  }
+  if (len === 2) {
+    const k0 = keys[0];
+    const k1 = keys[1];
+    if (k0 === 'x' && k1 === 'y') {
+      const x = obj.x;
+      const y = obj.y;
+      if (typeof x === 'number' && typeof y === 'number' && Number.isFinite(x) && Number.isFinite(y)) {
+        encodeBuf += `{"x":${x},"y":${y}}`;
+        return;
+      }
+    } else if (k0 === 'blue' && k1 === 'red') {
+      const bv = obj.blue;
+      const rv = obj.red;
+      if (
+        (bv === null || (typeof bv === 'number' && Number.isFinite(bv))) &&
+        (rv === null || (typeof rv === 'number' && Number.isFinite(rv)))
+      ) {
+        encodeBuf += `{"blue":${bv},"red":${rv}}`;
+        return;
+      }
+    } else if ((k0 === 'type' && k1 === 'point') || (k0 === 'point' && k1 === 'type')) {
+      const tv = obj.type;
+      const pv = obj.point;
+      if (
+        typeof tv === 'string' &&
+        pv !== null &&
+        typeof pv === 'object' &&
+        !Array.isArray(pv) &&
+        typeof (pv as { toJSON?: unknown }).toJSON !== 'function'
+      ) {
+        encodeBuf += '{"point":';
+        appendCanonicalObject(pv as Record<string, unknown>);
+        encodeBuf += `,"type":${encodeString(tv)}}`;
+        return;
+      }
     }
   }
   // Match Object.fromEntries(Object.entries(obj).sort(...)) key order:
@@ -7042,6 +7122,92 @@ function appendCanonicalObject(obj: Record<string, unknown>): void {
           encodeBuf += `{"audience":${aud},"facing":${facing},"sourcePoint":`;
           appendCanonicalObject(sp);
           encodeBuf += `,"tick":${tickV},"x":${x},"y":${y}}`;
+          return;
+        }
+      } else if (tag === 4) {
+        const primary = obj.primary;
+        const tickV = obj.tick;
+        const tr = obj.transition;
+        if (
+          primary !== null &&
+          typeof primary === 'object' &&
+          !Array.isArray(primary) &&
+          typeof (primary as { toJSON?: unknown }).toJSON !== 'function' &&
+          typeof tickV === 'number' &&
+          Number.isFinite(tickV) &&
+          (tr === null ||
+            (typeof tr === 'object' &&
+              !Array.isArray(tr) &&
+              typeof (tr as { toJSON?: unknown }).toJSON !== 'function'))
+        ) {
+          encodeBuf += '{"primary":';
+          appendCanonicalObject(primary as Record<string, unknown>);
+          if (tr === null) {
+            encodeBuf += `,"tick":${tickV},"transition":null}`;
+          } else {
+            encodeBuf += `,"tick":${tickV},"transition":`;
+            appendCanonicalObject(tr as Record<string, unknown>);
+            encodeBuf += '}';
+          }
+          return;
+        }
+      } else if (tag === 5) {
+        const clip = obj.clip;
+        const cut = obj.cut;
+        const kind = obj.kind;
+        const loop = obj.loop;
+        const rate = obj.rate;
+        const settled = obj.settled;
+        const time = obj.time;
+        const unclampedTime = obj.unclampedTime;
+        if (
+          typeof clip === 'string' &&
+          typeof cut === 'boolean' &&
+          typeof kind === 'string' &&
+          typeof loop === 'boolean' &&
+          typeof rate === 'number' &&
+          Number.isFinite(rate) &&
+          typeof settled === 'boolean' &&
+          typeof time === 'number' &&
+          Number.isFinite(time) &&
+          typeof unclampedTime === 'number' &&
+          Number.isFinite(unclampedTime)
+        ) {
+          encodeBuf += `{"clip":${encodeString(clip)},"cut":${cut},"kind":${encodeString(kind)},"loop":${loop},"rate":${rate},"settled":${settled},"time":${time},"unclampedTime":${unclampedTime}}`;
+          return;
+        }
+      } else if (tag === 6) {
+        const cur = obj.current;
+        const prev = obj.previous;
+        const st = obj.startTick;
+        if (
+          typeof cur === 'number' &&
+          Number.isFinite(cur) &&
+          typeof prev === 'number' &&
+          Number.isFinite(prev) &&
+          typeof st === 'number' &&
+          Number.isFinite(st)
+        ) {
+          encodeBuf += `{"current":${cur},"previous":${prev},"startTick":${st}}`;
+          return;
+        }
+      } else if (tag === 7) {
+        const kind = obj.kind;
+        const lane = obj.lane;
+        const offset = obj.offset;
+        const team = obj.team;
+        const tickV = obj.tick;
+        if (
+          typeof kind === 'string' &&
+          typeof lane === 'number' &&
+          Number.isFinite(lane) &&
+          typeof offset === 'number' &&
+          Number.isFinite(offset) &&
+          typeof team === 'string' &&
+          typeof tickV === 'number' &&
+          Number.isFinite(tickV)
+        ) {
+          encodeBuf += `{"kind":${encodeString(kind)},"lane":${lane},"offset":${offset},"team":${encodeString(team)},"tick":${tickV}}`;
           return;
         }
       }

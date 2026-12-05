@@ -3,7 +3,7 @@ import { ABILITIES, TICK_RATE } from '../content/rules';
 import { hastedCooldownTicks, totalAbilityHaste } from './ability-haste';
 import { championBaseAd, championItemBonusAd } from './champion-stats';
 import { consumeItemOnHitDamage, primeSpellbladeOnCast } from './item-effects';
-import { direction, distance, segmentDistance, type Vec2 } from './math';
+import { direction, distance, distanceLeq, segmentDistance, type Vec2 } from './math';
 import { statPrecision } from './progression';
 import { runeAdaptiveStats } from './runes';
 import type { ChampionIdentity, ChampionState, Team, Unit } from './types';
@@ -138,10 +138,12 @@ export function markBlackShieldBrokenOnTick(unit: Unit, tick: number): void {
 }
 
 export function hasBlackShield(unit: Unit, tick: number): boolean {
-  return (
-    unit.shields.some((s) => s.blackShield && s.endTick > tick && s.amount > 0) ||
-    brokenBlackShieldAtTick.get(unit) === tick
-  );
+  const shields = unit.shields;
+  for (let i = 0; i < shields.length; i++) {
+    const s = shields[i];
+    if (s.blackShield && s.endTick > tick && s.amount > 0) return true;
+  }
+  return brokenBlackShieldAtTick.get(unit) === tick;
 }
 
 export function isViUnstoppable(state: ChampionState | undefined): boolean {
@@ -397,8 +399,14 @@ function triggerViBlastShield(w: World, u: Unit, state: ChampionState): void {
   });
 }
 
-/** WeakSet of worlds where no unit currently carries Darius hemorrhage or W-refund marks. */
-const dariusMarksQuiet = new WeakSet<World>();
+/** Tracked units carrying Darius hemorrhage or W-refund marks per world.
+ * Undefined means uninitialized (scan once on first tick to pick up restored snapshots). */
+const dariusMarkedUnits = new WeakMap<World, Set<Unit>>();
+
+function trackDariusMark(w: World, target: Unit): void {
+  const set = dariusMarkedUnits.get(w);
+  if (set) set.add(target);
+}
 
 export function applyDariusHemorrhage(
   w: World,
@@ -415,7 +423,7 @@ export function applyDariusHemorrhage(
     target.kind === 'nexus'
   )
     return;
-  dariusMarksQuiet.delete(w);
+  trackDariusMark(w, target);
   const mightActive = (dariusState.darius?.noxianMightUntil ?? 0) > w.tick;
   const prev =
     target.hemorrhage &&
@@ -549,7 +557,7 @@ export function onMilestone6BasicAttackLanded(
       extraPhysical += totalAd * (DARIUS_KIT.w.totalAdMultiplierByRank[rank - 1] - 1);
       w.applyExtraSlow(attacker, target, 'crippling-strike');
       // Check post-hit refund if target is low enough to die from this strike
-      dariusMarksQuiet.delete(w);
+      trackDariusMark(w, target);
       target.dariusWRefundPending = { casterId: attacker.id, tick: w.tick, rank };
     }
   } else if (attacker.champion === 'vi') {
@@ -1146,200 +1154,222 @@ export function advanceMilestone6Champions(w: World): void {
   if (!hasM6 && !w.morganaPools?.length && !w.m6Missiles?.length) return;
   const tick = w.tick;
   const units = w.units;
-  // 1. Hemorrhage bleed & Darius W kill-refund cleanup (only scan all units when active)
-  if (w.hasDarius() && !dariusMarksQuiet.has(w)) {
-    let anyActive = false;
-    for (let i = 0; i < units.length; i++) {
-      const u = units[i];
-      if (u.dariusWRefundPending) {
-        if (u.dariusWRefundPending.tick < tick) {
-          u.dariusWRefundPending = undefined;
-        } else {
-          anyActive = true;
-        }
+  const mobiles = w.mobileUnits();
+  // 1. Hemorrhage bleed & Darius W kill-refund cleanup (O(active marked units) instead of O(all units))
+  if (w.hasDarius()) {
+    let marked = dariusMarkedUnits.get(w);
+    if (!marked) {
+      marked = new Set<Unit>();
+      for (let i = 0; i < mobiles.length; i++) {
+        const u = mobiles[i];
+        if (u.dariusWRefundPending || u.hemorrhage) marked.add(u);
       }
-      if (u.hemorrhage) {
-        if (u.hp <= 0 || w.winner || u.hemorrhage.endTick < tick) {
-          u.hemorrhage = undefined;
-        } else {
-          anyActive = true;
-          if (tick >= u.hemorrhage.nextTick) {
-            u.hemorrhage.nextTick += TICK_RATE;
-            const owner = w.unit(u.hemorrhage.sourceId);
-            const st = owner ? w.championStateOf(owner) : undefined;
-            if (owner && st) {
-              const per5 =
-                DARIUS_KIT.passive.bleedBasePer5s +
-                (st.level - 1) * DARIUS_KIT.passive.bleedPerLevelPer5s +
-                dariusBonusAd(w, owner, st) * DARIUS_KIT.passive.bleedBonusAdRatio;
-              const dps = (per5 / 5) * u.hemorrhage.stacks;
-              const mult = u.kind === 'monster' ? 2.5 : 1;
-              w.damage(owner, u, dps * mult, 'physical', 'ability');
+      dariusMarkedUnits.set(w, marked);
+    }
+    if (marked.size > 0) {
+      for (const u of marked) {
+        let keep = false;
+        if (u.dariusWRefundPending) {
+          if (u.dariusWRefundPending.tick < tick) {
+            u.dariusWRefundPending = undefined;
+          } else {
+            keep = true;
+          }
+        }
+        if (u.hemorrhage) {
+          if (u.hp <= 0 || w.winner || u.hemorrhage.endTick < tick) {
+            u.hemorrhage = undefined;
+          } else {
+            keep = true;
+            if (tick >= u.hemorrhage.nextTick) {
+              u.hemorrhage.nextTick += TICK_RATE;
+              const owner = w.unit(u.hemorrhage.sourceId);
+              const st = owner ? w.championStateOf(owner) : undefined;
+              if (owner && st) {
+                const per5 =
+                  DARIUS_KIT.passive.bleedBasePer5s +
+                  (st.level - 1) * DARIUS_KIT.passive.bleedPerLevelPer5s +
+                  dariusBonusAd(w, owner, st) * DARIUS_KIT.passive.bleedBonusAdRatio;
+                const dps = (per5 / 5) * u.hemorrhage.stacks;
+                const mult = u.kind === 'monster' ? 2.5 : 1;
+                w.damage(owner, u, dps * mult, 'physical', 'ability');
+              }
             }
           }
         }
+        if (!keep) marked.delete(u);
       }
     }
-    if (!anyActive) dariusMarksQuiet.add(w);
   }
-  const champs = w.activeChampions();
+  const champs = w.m6Champions();
   for (let i = 0; i < champs.length; i++) {
     const u = champs[i];
-    if (!isMilestone6Champion(u.champion)) continue;
     const state = w.championStateOf(u);
     if (!state) continue;
 
     // Darius R rank 1-2 20s recast reset window expiration
-    if (state.darius && state.darius.rResetUntil > 0 && w.tick >= state.darius.rResetUntil) {
-      state.darius.rResetUntil = 0;
-      const rRank = state.spellRanks.r;
-      if (rRank > 0 && rRank < 3 && state.cooldowns.r <= w.tick) {
-        const baseCd = DARIUS_KIT.r.cooldownSecondsByRank[rRank - 1];
-        state.cooldowns.r =
-          w.tick + hastedCooldownTicks(baseCd, totalAbilityHaste(state, w.tick));
+    if (state.darius) {
+      if (state.darius.rResetUntil > 0 && tick >= state.darius.rResetUntil) {
+        state.darius.rResetUntil = 0;
+        const rRank = state.spellRanks.r;
+        if (rRank > 0 && rRank < 3 && state.cooldowns.r <= tick) {
+          const baseCd = DARIUS_KIT.r.cooldownSecondsByRank[rRank - 1];
+          state.cooldowns.r =
+            tick + hastedCooldownTicks(baseCd, totalAbilityHaste(state, tick));
+        }
       }
-    }
 
-    // Darius Q windup completion
-    if (state.darius?.qWindupEndTick !== null && state.darius?.qWindupEndTick !== undefined) {
-      if (!w.alive(u) || w.winner) {
-        state.darius.qWindupEndTick = null;
-      } else if (w.tick >= state.darius.qWindupEndTick) {
-        const rank = state.darius.qRank;
-        state.darius.qWindupEndTick = null;
-        const totalAd = u.damage + dariusNoxianMightBonusAd(w, state);
-        const bladeDmg =
-          DARIUS_KIT.q.baseDamageByRank[rank - 1] +
-          totalAd * DARIUS_KIT.q.totalAdRatioByRank[rank - 1];
-        let champsOuterHit = 0;
-        for (const foe of w.units) {
-          if (
-            foe.team === u.team ||
-            foe.kind === 'ward' ||
-            !w.targetable(foe) ||
-            foe.kind === 'turret' ||
-            foe.kind === 'inhibitor' ||
-            foe.kind === 'nexus'
-          )
-            continue;
-          const d = distance(u, foe);
-          if (d > DARIUS_KIT.q.outerRadius + foe.radius) continue;
-          if (d >= DARIUS_KIT.q.innerRadius - foe.radius * 0.4) {
-            if (foe.kind === 'champion') champsOuterHit++;
-            applyDariusHemorrhage(w, u, state, foe, 1);
-            w.damage(u, foe, bladeDmg, 'physical', 'ability');
-          } else {
-            w.damage(u, foe, bladeDmg * DARIUS_KIT.q.hiltMultiplier, 'physical', 'ability');
+      // Darius Q windup completion
+      if (state.darius.qWindupEndTick !== null && state.darius.qWindupEndTick !== undefined) {
+        if (!w.alive(u) || w.winner) {
+          state.darius.qWindupEndTick = null;
+        } else if (tick >= state.darius.qWindupEndTick) {
+          const rank = state.darius.qRank;
+          state.darius.qWindupEndTick = null;
+          const totalAd = u.damage + dariusNoxianMightBonusAd(w, state);
+          const bladeDmg =
+            DARIUS_KIT.q.baseDamageByRank[rank - 1] +
+            totalAd * DARIUS_KIT.q.totalAdRatioByRank[rank - 1];
+          let champsOuterHit = 0;
+          const ux = u.x,
+            uy = u.y;
+          const outer = DARIUS_KIT.q.outerRadius;
+          for (let fi = 0; fi < mobiles.length; fi++) {
+            const foe = mobiles[fi];
+            if (foe.hp <= 0 || foe.team === u.team) continue;
+            const lim = outer + foe.radius;
+            const dx = foe.x - ux;
+            if (dx > lim || dx < -lim) continue;
+            const dy = foe.y - uy;
+            if (dy > lim || dy < -lim) continue;
+            if (dx * dx + dy * dy > lim * lim * 1.000001) continue;
+            if (!w.targetable(foe)) continue;
+            const d = Math.hypot(dx, dy);
+            if (d > lim) continue;
+            if (d >= DARIUS_KIT.q.innerRadius - foe.radius * 0.4) {
+              if (foe.kind === 'champion') champsOuterHit++;
+              applyDariusHemorrhage(w, u, state, foe, 1);
+              w.damage(u, foe, bladeDmg, 'physical', 'ability');
+            } else {
+              w.damage(u, foe, bladeDmg * DARIUS_KIT.q.hiltMultiplier, 'physical', 'ability');
+            }
+          }
+          if (champsOuterHit > 0 && w.alive(u)) {
+            const frac = Math.min(
+              DARIUS_KIT.q.maxMissingHpHeal,
+              champsOuterHit * DARIUS_KIT.q.missingHpHealPerChamp
+            );
+            w.healUnit(u, Math.max(0, u.maxHp - u.hp) * frac);
           }
         }
-        if (champsOuterHit > 0 && w.alive(u)) {
-          const frac = Math.min(
-            DARIUS_KIT.q.maxMissingHpHeal,
-            champsOuterHit * DARIUS_KIT.q.missingHpHealPerChamp
-          );
-          w.healUnit(u, Math.max(0, u.maxHp - u.hp) * frac);
-        }
       }
+      continue;
     }
 
     // Vi Q & R dashes
-    if (state.vi?.qDash) {
-      const ccInterrupted =
-        !hasBlackShield(u, w.tick) &&
-        (u.stunUntil > w.tick || u.rootUntil > w.tick || (u.charm && u.charm.endTick > w.tick));
-      if (!w.alive(u) || w.winner || ccInterrupted) {
-        state.vi.qDash = null;
-      } else {
-        const dash = state.vi.qDash;
-        const stepDist = dash.speed / TICK_RATE;
-        const rem = distance(u, dash.destination);
-        const dir = rem > 1e-3 ? direction(u, dash.destination) : { x: 0, y: 0 };
-        const move = Math.min(stepDist, rem);
-        const nextPos = w.battlefield.reachable(
-          { x: u.x + dir.x * move, y: u.y + dir.y * move },
-          u.radius,
-          u.team
-        );
-        const prevPos = { x: u.x, y: u.y };
-        u.previous = prevPos;
-        u.x = nextPos.x;
-        u.y = nextPos.y;
-        const bonusAd = m6BonusAd(w, u, state);
-        const dmg = VI_KIT.q.baseDamageByRank[dash.rank - 1] + bonusAd * VI_KIT.q.bonusAdRatio;
-        let stoppedOnChamp = false;
-        for (const foe of w.units) {
-          if (
-            dash.hitIds.includes(foe.id) ||
-            foe.team === u.team ||
-            foe.kind === 'ward' ||
-            !w.targetable(foe) ||
-            foe.kind === 'turret' ||
-            foe.kind === 'inhibitor' ||
-            foe.kind === 'nexus'
-          )
-            continue;
-          if (distance(u, foe) <= VI_KIT.q.hitRadius + foe.radius) {
-            dash.hitIds.push(foe.id);
-            triggerViBlastShield(w, u, state);
-            w.damage(u, foe, dmg, 'physical', 'ability');
-            applyViDentingHit(w, u, state, foe);
-            if (foe.kind === 'champion') {
-              if (!hasBlackShield(foe, w.tick)) {
-                foe.stunUntil = Math.max(foe.stunUntil, w.tick + VI_KIT.q.knockbackStunTicks);
+    if (state.vi) {
+      if (state.vi.qDash) {
+        const ccInterrupted =
+          !hasBlackShield(u, tick) &&
+          (u.stunUntil > tick || u.rootUntil > tick || (u.charm && u.charm.endTick > tick));
+        if (!w.alive(u) || w.winner || ccInterrupted) {
+          state.vi.qDash = null;
+        } else {
+          const dash = state.vi.qDash;
+          const stepDist = dash.speed / TICK_RATE;
+          const rem = distance(u, dash.destination);
+          const dir = rem > 1e-3 ? direction(u, dash.destination) : { x: 0, y: 0 };
+          const move = Math.min(stepDist, rem);
+          const nextPos = w.battlefield.reachable(
+            { x: u.x + dir.x * move, y: u.y + dir.y * move },
+            u.radius,
+            u.team
+          );
+          const prevPos = { x: u.x, y: u.y };
+          u.previous = prevPos;
+          u.x = nextPos.x;
+          u.y = nextPos.y;
+          const bonusAd = m6BonusAd(w, u, state);
+          const dmg = VI_KIT.q.baseDamageByRank[dash.rank - 1] + bonusAd * VI_KIT.q.bonusAdRatio;
+          let stoppedOnChamp = false;
+          const ux = u.x,
+            uy = u.y;
+          const hitRad = VI_KIT.q.hitRadius;
+          for (let fi = 0; fi < mobiles.length; fi++) {
+            const foe = mobiles[fi];
+            if (foe.hp <= 0 || foe.team === u.team) continue;
+            const lim = hitRad + foe.radius;
+            const dx = foe.x - ux;
+            if (dx > lim || dx < -lim) continue;
+            const dy = foe.y - uy;
+            if (dy > lim || dy < -lim) continue;
+            const sq = dx * dx + dy * dy;
+            if (sq > lim * lim * 1.000001) continue;
+            if (dash.hitIds.includes(foe.id) || !w.targetable(foe)) continue;
+            if (sq < lim * lim * 0.999999 || Math.hypot(dx, dy) <= lim) {
+              dash.hitIds.push(foe.id);
+              triggerViBlastShield(w, u, state);
+              w.damage(u, foe, dmg, 'physical', 'ability');
+              applyViDentingHit(w, u, state, foe);
+              if (foe.kind === 'champion') {
+                if (!hasBlackShield(foe, tick)) {
+                  foe.stunUntil = Math.max(foe.stunUntil, tick + VI_KIT.q.knockbackStunTicks);
+                }
+                stoppedOnChamp = true;
+                break;
               }
-              stoppedOnChamp = true;
-              break;
             }
           }
-        }
-        if (stoppedOnChamp || move >= rem - 1 || distance(prevPos, nextPos) < 0.5) {
-          state.vi.qDash = null;
+          if (stoppedOnChamp || move >= rem - 1 || distance(prevPos, nextPos) < 0.5) {
+            state.vi.qDash = null;
+          }
         }
       }
-    }
 
-    if (state.vi?.rDash) {
-      const rDash = state.vi.rDash;
-      const target = w.unit(rDash.targetId);
-      if (!w.alive(u) || w.winner || !target || !w.alive(target)) {
-        state.vi.rDash = null;
-      } else {
-        const rem = distance(u, target);
-        const stepDist = rDash.speed / TICK_RATE;
-        const bonusAd = m6BonusAd(w, u, state);
-        const fullDmg = VI_KIT.r.baseDamageByRank[rDash.rank - 1] + bonusAd * VI_KIT.r.bonusAdRatio;
-        if (rem <= stepDist + u.radius + target.radius) {
-          const land = w.battlefield.reachable({ x: target.x, y: target.y }, u.radius, u.team);
-          u.previous = { x: u.x, y: u.y };
-          u.x = land.x;
-          u.y = land.y;
+      if (state.vi.rDash) {
+        const rDash = state.vi.rDash;
+        const target = w.unit(rDash.targetId);
+        if (!w.alive(u) || w.winner || !target || !w.alive(target)) {
           state.vi.rDash = null;
-          triggerViBlastShield(w, u, state);
-          if (!hasBlackShield(target, w.tick)) {
-            target.stunUntil = Math.max(target.stunUntil, w.tick + VI_KIT.r.stunTicks);
-          }
-          w.damage(u, target, fullDmg, 'physical', 'ability');
         } else {
-          const dir = direction(u, target);
-          u.previous = { x: u.x, y: u.y };
-          u.x += dir.x * stepDist;
-          u.y += dir.y * stepDist;
-          u.facing = Math.atan2(dir.x, dir.y);
-          // Knock aside secondary enemy champions in Vi's unstoppable path
-          const knockasideIds = (rDash.knockasideIds ??= []);
-          for (const foe of w.units) {
-            if (
-              foe.id === target.id ||
-              foe.kind !== 'champion' ||
-              foe.team === u.team ||
-              knockasideIds.includes(foe.id) ||
-              !w.targetable(foe)
-            )
-              continue;
-            if (distance(u, foe) <= VI_KIT.q.hitRadius + foe.radius) {
+          const rem = distance(u, target);
+          const stepDist = rDash.speed / TICK_RATE;
+          const bonusAd = m6BonusAd(w, u, state);
+          const fullDmg = VI_KIT.r.baseDamageByRank[rDash.rank - 1] + bonusAd * VI_KIT.r.bonusAdRatio;
+          if (rem <= stepDist + u.radius + target.radius) {
+            const land = w.battlefield.reachable({ x: target.x, y: target.y }, u.radius, u.team);
+            u.previous = { x: u.x, y: u.y };
+            u.x = land.x;
+            u.y = land.y;
+            state.vi.rDash = null;
+            triggerViBlastShield(w, u, state);
+            if (!hasBlackShield(target, tick)) {
+              target.stunUntil = Math.max(target.stunUntil, tick + VI_KIT.r.stunTicks);
+            }
+            w.damage(u, target, fullDmg, 'physical', 'ability');
+          } else {
+            const dir = direction(u, target);
+            u.previous = { x: u.x, y: u.y };
+            u.x += dir.x * stepDist;
+            u.y += dir.y * stepDist;
+            u.facing = Math.atan2(dir.x, dir.y);
+            // Knock aside secondary enemy champions in Vi's unstoppable path
+            const knockasideIds = (rDash.knockasideIds ??= []);
+            const allChamps = w.activeChampions();
+            for (let fi = 0; fi < allChamps.length; fi++) {
+              const foe = allChamps[fi];
+              if (
+                foe.hp <= 0 ||
+                foe.id === target.id ||
+                foe.team === u.team ||
+                !distanceLeq(u, foe, VI_KIT.q.hitRadius + foe.radius) ||
+                knockasideIds.includes(foe.id) ||
+                !w.targetable(foe)
+              )
+                continue;
               knockasideIds.push(foe.id);
               w.damage(u, foe, fullDmg * 0.75, 'physical', 'ability');
-              if (!hasBlackShield(foe, w.tick) && !isViUnstoppable(w.championState(foe.id))) {
+              if (!hasBlackShield(foe, tick) && !isViUnstoppable(w.championStateOf(foe))) {
                 const side = (foe.x - u.x) * -dir.y + (foe.y - u.y) * dir.x >= 0 ? 1 : -1;
                 const pushed = w.battlefield.reachable(
                   { x: foe.x - dir.y * 120 * side, y: foe.y + dir.x * 120 * side },
@@ -1349,44 +1379,48 @@ export function advanceMilestone6Champions(w: World): void {
                 foe.x = pushed.x;
                 foe.y = pushed.y;
                 w.invalidateSpatialGrid();
-                foe.stunUntil = Math.max(foe.stunUntil, w.tick + Math.round(0.5 * TICK_RATE));
+                foe.stunUntil = Math.max(foe.stunUntil, tick + Math.round(0.5 * TICK_RATE));
               }
             }
           }
         }
       }
+      continue;
     }
 
     // Ezreal R channel release
-    if (state.ezreal?.rChannel) {
-      const ch = state.ezreal.rChannel;
-      if (!w.alive(u) || w.winner) {
-        state.ezreal.rChannel = null;
-      } else if (w.tick >= ch.endTick) {
-        state.ezreal.rChannel = null;
-        const bonusAd = m6BonusAd(w, u, state);
-        const dmg =
-          EZREAL_KIT.r.baseDamageByRank[ch.rank - 1] +
-          bonusAd * EZREAL_KIT.r.bonusAdRatio +
-          w.abilityPower(u) * EZREAL_KIT.r.apRatio;
-        w.m6Missiles ??= [];
-        w.m6Missiles.push({
-          id: w.nextId++,
-          kind: 'ezreal-r',
-          sourceId: u.id,
-          team: u.team,
-          x: u.x,
-          y: u.y,
-          previous: { x: u.x, y: u.y },
-          direction: ch.direction,
-          speed: EZREAL_KIT.r.speed,
-          radius: EZREAL_KIT.r.radius,
-          remaining: EZREAL_KIT.r.range,
-          rank: ch.rank,
-          damage: dmg,
-          hitIds: [],
-        });
+    if (state.ezreal) {
+      if (state.ezreal.rChannel) {
+        const ch = state.ezreal.rChannel;
+        if (!w.alive(u) || w.winner) {
+          state.ezreal.rChannel = null;
+        } else if (tick >= ch.endTick) {
+          state.ezreal.rChannel = null;
+          const bonusAd = m6BonusAd(w, u, state);
+          const dmg =
+            EZREAL_KIT.r.baseDamageByRank[ch.rank - 1] +
+            bonusAd * EZREAL_KIT.r.bonusAdRatio +
+            w.abilityPower(u) * EZREAL_KIT.r.apRatio;
+          w.m6Missiles ??= [];
+          w.m6Missiles.push({
+            id: w.nextId++,
+            kind: 'ezreal-r',
+            sourceId: u.id,
+            team: u.team,
+            x: u.x,
+            y: u.y,
+            previous: { x: u.x, y: u.y },
+            direction: ch.direction,
+            speed: EZREAL_KIT.r.speed,
+            radius: EZREAL_KIT.r.radius,
+            remaining: EZREAL_KIT.r.range,
+            rank: ch.rank,
+            damage: dmg,
+            hitIds: [],
+          });
+        }
       }
+      continue;
     }
 
     // Morgana R Soul Shackles tether evaluation
@@ -1395,23 +1429,26 @@ export function advanceMilestone6Champions(w: World): void {
       if (!w.alive(u) || w.winner) {
         state.morgana.shackles = null;
       } else {
-        sh.targetIds = sh.targetIds.filter((tid) => {
+        let tw = 0;
+        for (let ti = 0; ti < sh.targetIds.length; ti++) {
+          const tid = sh.targetIds[ti];
           const t = w.unit(tid);
-          return !!t && w.alive(t) && distance(u, t) <= MORGANA_KIT.r.breakRadius;
-        });
-        if (!sh.targetIds.length) {
+          if (t && w.alive(t) && distanceLeq(u, t, MORGANA_KIT.r.breakRadius)) sh.targetIds[tw++] = tid;
+        }
+        sh.targetIds.length = tw;
+        if (!tw) {
           state.morgana.shackles = null;
-        } else if (w.tick >= sh.endTick) {
+        } else if (tick >= sh.endTick) {
           const rank = sh.rank;
-          const ids = [...sh.targetIds];
+          const ids = sh.targetIds;
           state.morgana.shackles = null;
           const endDmg =
             MORGANA_KIT.r.baseDamageByRank[rank - 1] + w.abilityPower(u) * MORGANA_KIT.r.apRatio;
-          for (const tid of ids) {
-            const t = w.unit(tid);
+          for (let ti = 0; ti < ids.length; ti++) {
+            const t = w.unit(ids[ti]);
             if (!t || !w.alive(t)) continue;
-            if (!hasBlackShield(t, w.tick)) {
-              t.stunUntil = Math.max(t.stunUntil, w.tick + MORGANA_KIT.r.stunTicks);
+            if (!hasBlackShield(t, tick)) {
+              t.stunUntil = Math.max(t.stunUntil, tick + MORGANA_KIT.r.stunTicks);
             }
             const beforeHp = t.hp;
             w.damage(u, t, endDmg, 'magic', 'ability');
@@ -1424,33 +1461,43 @@ export function advanceMilestone6Champions(w: World): void {
 
   // 2. Morgana W pools
   if (w.morganaPools?.length) {
-    const keepPools: MorganaPool[] = [];
-    for (const pool of w.morganaPools) {
-      if (w.winner || w.tick >= pool.endTick) continue;
-      if (w.tick >= pool.nextTick) {
+    const pools = w.morganaPools;
+    let pw = 0;
+    for (let pi = 0; pi < pools.length; pi++) {
+      const pool = pools[pi];
+      if (w.winner || tick >= pool.endTick) continue;
+      if (tick >= pool.nextTick) {
         pool.nextTick += MORGANA_KIT.w.tickIntervalTicks;
         const caster = w.unit(pool.sourceId);
-        const casterState = caster ? w.championState(caster.id) : undefined;
+        const casterState = caster ? w.championStateOf(caster) : undefined;
         if (caster && casterState) {
           const baseHalfSec =
             (MORGANA_KIT.w.dpsByRank[pool.rank - 1] +
               w.abilityPower(caster) * MORGANA_KIT.w.apRatioPerSecond) *
             0.5;
-          for (const foe of w.units) {
+          const px = pool.x,
+            py = pool.y,
+            pr = pool.radius;
+          for (let fi = 0; fi < mobiles.length; fi++) {
+            const foe = mobiles[fi];
             if (
+              foe.hp <= 0 ||
               foe.team === pool.team ||
-              foe.kind === 'ward' ||
-              !w.targetable(foe) ||
-              foe.kind === 'turret' ||
-              foe.kind === 'inhibitor' ||
-              foe.kind === 'nexus' ||
               (foe.kind === 'monster' &&
                 foe.monster.phase === 'idle' &&
                 caster.team !== 'blue' &&
                 caster.team !== 'red')
             )
               continue;
-            if (distance(pool, foe) <= pool.radius + foe.radius) {
+            const lim = pr + foe.radius;
+            const dx = foe.x - px;
+            if (dx > lim || dx < -lim) continue;
+            const dy = foe.y - py;
+            if (dy > lim || dy < -lim) continue;
+            const sq = dx * dx + dy * dy;
+            if (sq > lim * lim * 1.000001) continue;
+            if (!w.targetable(foe)) continue;
+            if (sq < lim * lim * 0.999999 || Math.hypot(dx, dy) <= lim) {
               const missingFrac = Math.max(0, Math.min(1, 1 - foe.hp / foe.maxHp));
               let dmg =
                 baseHalfSec * (1 + missingFrac * (MORGANA_KIT.w.maxMissingHpBonusMultiplier - 1));
@@ -1462,15 +1509,17 @@ export function advanceMilestone6Champions(w: World): void {
           }
         }
       }
-      keepPools.push(pool);
+      pools[pw++] = pool;
     }
-    w.morganaPools = keepPools;
+    pools.length = pw;
   }
 
   // 3. Milestone 6 Skillshot Missiles (Ezreal Q/W/R, Morgana Q)
   if (w.m6Missiles?.length) {
-    const keepMissiles: Milestone6Missile[] = [];
-    for (const m of w.m6Missiles) {
+    const missiles = w.m6Missiles;
+    let mw = 0;
+    for (let mi = 0; mi < missiles.length; mi++) {
+      const m = missiles[mi];
       if (w.winner || m.remaining <= 0) continue;
       const step = Math.min(m.remaining, m.speed / TICK_RATE);
       m.previous.x = m.x;
@@ -1488,8 +1537,9 @@ export function advanceMilestone6Champions(w: World): void {
       const minY = m.previous.y < m.y ? m.previous.y : m.y,
         maxY = m.previous.y > m.y ? m.previous.y : m.y;
       let consumed = false;
-      for (let i = 0; i < units.length; i++) {
-        const foe = units[i];
+      const candList = m.kind === 'ezreal-w' ? units : mobiles;
+      for (let i = 0; i < candList.length; i++) {
+        const foe = candList[i];
         if (foe.hp <= 0 || foe.team === m.team || foe.kind === 'ward') continue;
         const r = m.radius + foe.radius;
         if (foe.x < minX - r || foe.x > maxX + r || foe.y < minY - r || foe.y > maxY + r) continue;
@@ -1511,7 +1561,7 @@ export function advanceMilestone6Champions(w: World): void {
             foe.essenceFlux = {
               sourceId: caster.id,
               rank: m.rank,
-              endTick: w.tick + EZREAL_KIT.w.markDurationTicks,
+              endTick: tick + EZREAL_KIT.w.markDurationTicks,
             };
             consumed = true;
             break;
@@ -1526,9 +1576,9 @@ export function advanceMilestone6Champions(w: World): void {
           m.hitIds.push(foe.id);
           grantEzrealRisingStack(w, casterState, 1);
           for (const slot of ['q', 'w', 'e', 'r'] as const) {
-            if (casterState.cooldowns[slot] > w.tick) {
+            if (casterState.cooldowns[slot] > tick) {
               casterState.cooldowns[slot] = Math.max(
-                w.tick,
+                tick,
                 casterState.cooldowns[slot] - EZREAL_KIT.q.cooldownRefundTicks
               );
             }
@@ -1565,9 +1615,9 @@ export function advanceMilestone6Champions(w: World): void {
 
         if (m.kind === 'morgana-q') {
           m.hitIds.push(foe.id);
-          if (!hasBlackShield(foe, w.tick) && foe.monster?.species !== 'baron') {
+          if (!hasBlackShield(foe, tick) && foe.monster?.species !== 'baron') {
             const rootTicks = Math.round(MORGANA_KIT.q.rootSecondsByRank[m.rank - 1] * TICK_RATE);
-            foe.rootUntil = Math.max(foe.rootUntil, w.tick + rootTicks);
+            foe.rootUntil = Math.max(foe.rootUntil, tick + rootTicks);
           }
           const beforeHp = foe.hp;
           w.damage(caster, foe, m.damage, 'magic', 'ability');
@@ -1583,10 +1633,10 @@ export function advanceMilestone6Champions(w: World): void {
         Math.abs(m.x) <= w.battlefield.half + 500 &&
         Math.abs(m.y) <= w.battlefield.half + 500
       ) {
-        keepMissiles.push(m);
+        missiles[mw++] = m;
       }
     }
-    w.m6Missiles = keepMissiles;
+    missiles.length = mw;
   }
 }
 

@@ -173,6 +173,7 @@ export function endWard(w: World, u: Unit): void {
   if (u.kind !== 'ward' || !w.alive(u)) return;
   u.hp = 0;
   u.deadAt = w.tick;
+  w.noteExpiringCorpse(u);
   u.order = { type: 'idle' };
   w.emit('death', u, { unit: u.id, team: u.team });
 }
@@ -197,13 +198,20 @@ export function advanceWards(w: World): void {
     if (u.kind === 'ward' && u.hp > 0 && u.ward!.expireTick <= w.tick) endWard(w, u);
   }
   const champs = w.championUnits();
+  const tick = w.tick;
   for (let i = 0; i < champs.length; i++) {
     const u = champs[i];
     if (u.kind !== 'champion') continue;
     const s = w.championStateOf(u)?.trinket;
     if (!s) continue;
-    advanceTrinket(w, u, s);
-    if (s.order && distance(u, s.order) <= S.range && !wardError(w, u)) requestWard(w, u, s.order);
+    if (
+      (s.rechargeEndTick !== null && tick >= s.rechargeEndTick) ||
+      s.order !== null ||
+      s.scan !== null
+    ) {
+      advanceTrinket(w, u, s);
+      if (s.order && distance(u, s.order) <= S.range && !wardError(w, u)) requestWard(w, u, s.order);
+    }
   }
   if (!w.pendingWards.length) return;
   const pending: typeof w.pendingWards = [];

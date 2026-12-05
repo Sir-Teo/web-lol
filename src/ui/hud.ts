@@ -9,8 +9,6 @@ import { isPlayerFeedback } from './player-feedback';
 import { alliedChampionIntent } from './allied-intent';
 import { cameraKeyTarget } from '../input/camera-targets';
 import { AHRI_R } from '../content/ahri-r';
-import { mountOfflinePack } from './offline-pack';
-import { itemSetManagerMarkup, mountItemSetManager } from './item-set-manager';
 import { mountShopCatalog, shopCatalogMarkup } from './shop-catalog';
 import { mountShopPing, SHOP_PING_KEYS } from './shop-ping';
 import {
@@ -88,10 +86,89 @@ import {
   hasHeraldEmpoweredRecall,
   isElementalRiftTransformed,
 } from '../simulation/epic-objectives';
-import {
-  REFERENCE_COVERAGE_LEDGER,
-  summarizeReferenceCoverage,
-} from '../content/reference-coverage';
+type ReferenceCoverageModule = typeof import('../content/reference-coverage');
+type ItemSetManagerModule = typeof import('./item-set-manager');
+type OfflinePackModule = typeof import('./offline-pack');
+
+let cachedReferenceCoverage: ReferenceCoverageModule | null = null;
+let loadingReferenceCoverage: Promise<ReferenceCoverageModule> | null = null;
+let cachedItemSetManager: ItemSetManagerModule | null = null;
+let loadingItemSetManager: Promise<ItemSetManagerModule> | null = null;
+let cachedOfflinePack: OfflinePackModule | null = null;
+let loadingOfflinePack: Promise<OfflinePackModule> | null = null;
+
+function loadReferenceCoverageModule(): Promise<ReferenceCoverageModule> {
+  if (cachedReferenceCoverage) return Promise.resolve(cachedReferenceCoverage);
+  return (loadingReferenceCoverage ??= import('../content/reference-coverage').then((mod) => {
+    cachedReferenceCoverage = mod;
+    return mod;
+  }));
+}
+
+function loadItemSetManagerModule(): Promise<ItemSetManagerModule> {
+  if (cachedItemSetManager) return Promise.resolve(cachedItemSetManager);
+  return (loadingItemSetManager ??= import('./item-set-manager').then((mod) => {
+    cachedItemSetManager = mod;
+    return mod;
+  }));
+}
+
+function loadOfflinePackModule(): Promise<OfflinePackModule> {
+  if (cachedOfflinePack) return Promise.resolve(cachedOfflinePack);
+  return (loadingOfflinePack ??= import('./offline-pack').then((mod) => {
+    cachedOfflinePack = mod;
+    return mod;
+  }));
+}
+
+function preloadPauseModalModules(): void {
+  void loadReferenceCoverageModule();
+  void loadItemSetManagerModule();
+  void loadOfflinePackModule();
+}
+
+function buildReferenceAuditInnerMarkup(mod: ReferenceCoverageModule): string {
+  const summary = mod.summarizeReferenceCoverage();
+  return `<div class="audit-summary" role="group" aria-label="Reference ledger summary">
+        <span class="audit-pill"><b>${summary.byCategory.champion}</b> champions (${summary.byCategory.ability} abilities)</span>
+        <span class="audit-pill"><b>${summary.byStatus['verified-behavior']}</b> verified behavior</span>
+        <span class="audit-pill"><b>${summary.byStatus['verified-data']}</b> verified data</span>
+        <span class="audit-pill"><b>${summary.byStatus.approximation}</b> approximations</span>
+        <span class="audit-pill"><b>${summary.byReferenceEvidence['pinned-wad-and-ddragon']}</b> WAD+DDragon pinned</span>
+        <span class="audit-pill"><b>${summary.byPresentationEvidence['pinned-wad-model-and-audio']}</b> pinned presentation</span>
+        <span class="audit-pill"><b>${summary.byStatus.unimplemented}</b> deferred</span>
+      </div>
+      <div class="shop-categories" role="group" aria-label="Filter reference ledger">
+        ${(['all', 'verified-behavior', 'verified-data', 'approximation', 'unimplemented'] as const).map((f) => `<button type="button" class="menu-button shop-category-btn" data-audit-filter="${f}" aria-pressed="${f === 'all'}">${f === 'all' ? 'All entries' : f}</button>`).join('')}
+      </div>
+      <div class="audit-scroll" id="audit-list" role="region" aria-label="Reference entries" tabindex="0">
+        ${mod.REFERENCE_COVERAGE_LEDGER.map((entry) => `<div class="audit-entry" data-audit-kind="${entry.status}" data-impl-evidence="${entry.implementationEvidence}" data-ref-evidence="${entry.referenceEvidence}" data-pres-evidence="${entry.presentationEvidence}"><div><span class="audit-badge">${entry.status}</span><strong>${entry.name}</strong></div><small>${entry.category} · Impl: ${entry.implementationEvidence} · Ref: ${entry.referenceEvidence} · Pres: ${entry.presentationEvidence} · Source: ${entry.sourceReference}${entry.playerDeviationNote ? ` · Deviation: ${entry.playerDeviationNote}` : ''}</small></div>`).join('')}
+        <p class="practice-note audit-empty" hidden>No entries in this category.</p>
+      </div>`;
+}
+
+function bindReferenceAuditFilters(backdrop: HTMLElement): void {
+  const entries = backdrop.querySelector<HTMLElement>('#audit-list');
+  if (!entries) return;
+  const empty = entries.querySelector<HTMLElement>('.audit-empty')!;
+  const rows = entries.querySelectorAll<HTMLElement>('[data-audit-kind]');
+  backdrop.querySelectorAll<HTMLButtonElement>('[data-audit-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const filter = btn.dataset.auditFilter!;
+      backdrop
+        .querySelectorAll<HTMLButtonElement>('[data-audit-filter]')
+        .forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.auditFilter === filter)));
+      let hasMatches = false;
+      rows.forEach((row) => {
+        row.hidden = filter !== 'all' && row.dataset.auditKind !== filter;
+        hasMatches ||= !row.hidden;
+      });
+      empty.hidden = hasMatches;
+      entries.scrollTop = 0;
+    });
+  });
+}
+
 import { MASTER_YI } from '../content/masteryi-progression';
 import {
   isMasterYiSpell,
@@ -1303,7 +1380,10 @@ export class Hud {
     });
     const on = (id: string, fn: () => void) =>
       this.root.querySelector(`#${id}`)!.addEventListener('click', fn);
-    on('pause-button', () => this.toggleModal('pause'));
+    const pauseBtn = this.root.querySelector('#pause-button')!;
+    pauseBtn.addEventListener('pointerenter', preloadPauseModalModules, { once: true });
+    pauseBtn.addEventListener('focus', preloadPauseModalModules, { once: true });
+    pauseBtn.addEventListener('click', () => this.toggleModal('pause'));
     on('shop-button', () => {
       if (this.replaying) return;
       if (this.modal !== 'shop' && this.queuedShopItem)
@@ -1679,7 +1759,9 @@ export class Hud {
     } else if (which === 'item-sets') {
       title = 'Item Sets';
       subtitle = 'Create or import a build to use in the shop. Sets are saved only in this browser.';
-      content = itemSetManagerMarkup;
+      content = cachedItemSetManager
+        ? cachedItemSetManager.itemSetManagerMarkup
+        : '<div class="item-set-manager"><p class="practice-note" role="status">Loading item sets…</p><button class="menu-button" data-action="back">Back to pause menu</button></div>';
     } else if (which === 'settings') {
       const base = this.currentSettings();
       const champion = this.editingChampion();
@@ -1836,26 +1918,14 @@ export class Hud {
       </div>
       <div class="settings-footer"><button type="button" class="menu-button" data-action="reset-settings">${champion ? `Reset ${championName} controls` : 'Reset defaults'}</button><button type="button" class="menu-button" data-action="back">Back to pause menu</button></div>`;
     } else if (which === 'reference-audit') {
-      const summary = summarizeReferenceCoverage();
       title = 'Reference & Patch 26.18';
       subtitle =
         'Separated implementation, reference-source, and presentation evidence with explicit player deviations.';
-      content = `<div class="audit-content"><div class="audit-summary" role="group" aria-label="Reference ledger summary">
-        <span class="audit-pill"><b>${summary.byCategory.champion}</b> champions (${summary.byCategory.ability} abilities)</span>
-        <span class="audit-pill"><b>${summary.byStatus['verified-behavior']}</b> verified behavior</span>
-        <span class="audit-pill"><b>${summary.byStatus['verified-data']}</b> verified data</span>
-        <span class="audit-pill"><b>${summary.byStatus.approximation}</b> approximations</span>
-        <span class="audit-pill"><b>${summary.byReferenceEvidence['pinned-wad-and-ddragon']}</b> WAD+DDragon pinned</span>
-        <span class="audit-pill"><b>${summary.byPresentationEvidence['pinned-wad-model-and-audio']}</b> pinned presentation</span>
-        <span class="audit-pill"><b>${summary.byStatus.unimplemented}</b> deferred</span>
-      </div>
-      <div class="shop-categories" role="group" aria-label="Filter reference ledger">
-        ${(['all', 'verified-behavior', 'verified-data', 'approximation', 'unimplemented'] as const).map((f) => `<button type="button" class="menu-button shop-category-btn" data-audit-filter="${f}" aria-pressed="${f === 'all'}">${f === 'all' ? 'All entries' : f}</button>`).join('')}
-      </div>
-      <div class="audit-scroll" id="audit-list" role="region" aria-label="Reference entries" tabindex="0">
-        ${REFERENCE_COVERAGE_LEDGER.map((entry) => `<div class="audit-entry" data-audit-kind="${entry.status}" data-impl-evidence="${entry.implementationEvidence}" data-ref-evidence="${entry.referenceEvidence}" data-pres-evidence="${entry.presentationEvidence}"><div><span class="audit-badge">${entry.status}</span><strong>${entry.name}</strong></div><small>${entry.category} · Impl: ${entry.implementationEvidence} · Ref: ${entry.referenceEvidence} · Pres: ${entry.presentationEvidence} · Source: ${entry.sourceReference}${entry.playerDeviationNote ? ` · Deviation: ${entry.playerDeviationNote}` : ''}</small></div>`).join('')}
-        <p class="practice-note audit-empty" hidden>No entries in this category.</p>
-      </div></div>
+      content = `<div class="audit-content">${
+        cachedReferenceCoverage
+          ? buildReferenceAuditInnerMarkup(cachedReferenceCoverage)
+          : '<p class="practice-note" role="status">Loading reference ledger…</p>'
+      }</div>
       <button class="menu-button" data-action="back">Back to pause menu</button>`;
     } else if (which === 'replay') {
       title = 'Match replay';
@@ -2908,27 +2978,20 @@ export class Hud {
         );
       });
     }
+    if (which === 'pause') preloadPauseModalModules();
     if (which === 'reference-audit') {
-      const entries = backdrop.querySelector<HTMLElement>('#audit-list')!;
-      const empty = entries.querySelector<HTMLElement>('.audit-empty')!;
-      const rows = entries.querySelectorAll<HTMLElement>('[data-audit-kind]');
-      backdrop.querySelectorAll<HTMLButtonElement>('[data-audit-filter]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const filter = btn.dataset.auditFilter!;
-          backdrop
-            .querySelectorAll<HTMLButtonElement>('[data-audit-filter]')
-            .forEach((b) =>
-              b.setAttribute('aria-pressed', String(b.dataset.auditFilter === filter))
-            );
-          let hasMatches = false;
-          rows.forEach((row) => {
-            row.hidden = filter !== 'all' && row.dataset.auditKind !== filter;
-            hasMatches ||= !row.hidden;
+      if (cachedReferenceCoverage) {
+        bindReferenceAuditFilters(backdrop);
+      } else {
+        const host = backdrop.querySelector<HTMLElement>('.audit-content');
+        if (host) {
+          void loadReferenceCoverageModule().then((mod) => {
+            if (this.modal !== 'reference-audit' || !backdrop.isConnected) return;
+            host.innerHTML = buildReferenceAuditInnerMarkup(mod);
+            bindReferenceAuditFilters(backdrop);
           });
-          empty.hidden = hasMatches;
-          entries.scrollTop = 0;
-        });
-      });
+        }
+      }
     }
     if (which === 'audio') {
       backdrop.querySelectorAll<HTMLButtonElement>('[data-mix-channel]').forEach((preset) => {
@@ -3267,12 +3330,37 @@ export class Hud {
       });
       this.updateShopPurchases();
     }
-    if (which === 'item-sets')
-      mountItemSetManager(backdrop.querySelector<HTMLElement>('.game-dialog')!, setApplies);
-    if (which === 'offline')
-      this.offlineCleanup = mountOfflinePack(
-        backdrop.querySelector<HTMLElement>('.offline-panel')!
-      );
+    if (which === 'item-sets') {
+      const dialog = backdrop.querySelector<HTMLElement>('.game-dialog')!;
+      if (cachedItemSetManager) {
+        cachedItemSetManager.mountItemSetManager(dialog, setApplies);
+      } else {
+        void loadItemSetManagerModule().then(({ itemSetManagerMarkup, mountItemSetManager }) => {
+          if (this.modal !== 'item-sets' || !backdrop.isConnected) return;
+          const placeholder = dialog.querySelector<HTMLElement>('.item-set-manager');
+          if (!placeholder) return;
+          placeholder.outerHTML = itemSetManagerMarkup;
+          dialog
+            .querySelector<HTMLButtonElement>('.item-set-manager [data-action="back"]')
+            ?.addEventListener('click', () => {
+              if (!this.replacingMatch) this.toggleModal('pause');
+            });
+          mountItemSetManager(dialog, setApplies);
+          dialog.querySelector<HTMLButtonElement>('.primary-button:not([hidden])')?.focus();
+        });
+      }
+    }
+    if (which === 'offline') {
+      const panel = backdrop.querySelector<HTMLElement>('.offline-panel')!;
+      if (cachedOfflinePack) {
+        this.offlineCleanup = cachedOfflinePack.mountOfflinePack(panel);
+      } else {
+        void loadOfflinePackModule().then(({ mountOfflinePack }) => {
+          if (this.modal !== 'offline' || !backdrop.isConnected) return;
+          this.offlineCleanup = mountOfflinePack(panel);
+        });
+      }
+    }
     const initialFocus =
       (which === 'graphics' ||
       which === 'offline' ||

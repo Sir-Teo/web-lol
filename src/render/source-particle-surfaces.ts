@@ -155,6 +155,12 @@ export class SourceParticleSurfaces<G extends SurfaceGroup> {
   private inverseCameraRotation = new THREE.Quaternion();
   private vector = new THREE.Vector3();
   private eye = new THREE.Vector3();
+  private position = new THREE.Vector3();
+  private orbitCenter = new THREE.Vector3();
+  private orbitAccel = new THREE.Vector3();
+  private activeIds = new Set<string>();
+  private originPt: Vec2 = { x: 0, y: 0 };
+  private visPt: Vec2 = { x: 0, y: 0 };
   private ray = {
     center: new THREE.Vector3(),
     axis: new THREE.Vector3(),
@@ -288,34 +294,44 @@ export class SourceParticleSurfaces<G extends SurfaceGroup> {
     return mesh;
   }
   update(world: World, alpha: number, camera: THREE.Camera, terminalAge = 0) {
-    const active = new Set<string>(),
-      assets = this.resources ?? this.program.assets(),
-      tick = world.tick - 1 + alpha + (world.winner ? terminalAge * 60 : 0);
+    const assets = this.resources ?? this.program.assets();
+    if (!assets && this.models.size === 0) return;
+    const active = this.activeIds;
+    active.clear();
+    const tick = world.tick - 1 + alpha + (world.winner ? terminalAge * 60 : 0);
     let inverseCameraReady = false;
-    camera.getWorldQuaternion(this.cameraRotation);
-    camera.getWorldPosition(this.eye);
+    let cameraReady = false;
+    const position = this.position;
+    const origin = this.originPt;
+    const visPt = this.visPt;
+    const degToRad = THREE.MathUtils.DEG2RAD;
     if (assets)
       for (const { sourceId, castTick, group } of this.program.records(world)) {
+        if (!cameraReady) {
+          camera.getWorldQuaternion(this.cameraRotation);
+          camera.getWorldPosition(this.eye);
+          cameraReady = true;
+        }
         const attachmentFrame = this.program.attachmentFrame?.(group);
         if (this.program.attachmentFrame && !attachmentFrame) continue;
-        for (const p of this.program.particles(group, tick)) {
+        const particles = this.program.particles(group, tick);
+        for (let pi = 0; pi < particles.length; pi++) {
+          const p = particles[pi];
           const profile = this.program.profiles[p.profileIndex];
           if (!this.program.accepts(p.profileIndex)) continue;
           const birth = this.program.birthVisible(group, p.bornTick, !!world.winner);
           if (!birth) continue;
           const born = group.origin ?? this.program.pose(group, group.startTick + p.bornTick),
             now = group.origin ?? this.program.pose(group, tick),
-            bind = Math.max(0, Math.min(1, p.bind));
+            bind = p.bind < 0 ? 0 : p.bind > 1 ? 1 : p.bind;
           if (!born || !now) continue;
-          const origin = {
-              x: born.x + (now.x - born.x) * bind,
-              y: born.y + (now.y - born.y) * bind,
-            },
-            facing = profile.local
-              ? (this.program.particleFacing?.(profile, born.facing, now.facing, bind) ??
-                (bind === 1 ? now.facing : born.facing))
-              : 0,
-            missileFrame = profile.local && !!this.program.missileFrame?.(group);
+          origin.x = born.x + (now.x - born.x) * bind;
+          origin.y = born.y + (now.y - born.y) * bind;
+          const facing = profile.local
+            ? (this.program.particleFacing?.(profile, born.facing, now.facing, bind) ??
+              (bind === 1 ? now.facing : born.facing))
+            : 0;
+          const missileFrame = profile.local && !!this.program.missileFrame?.(group);
           if (attachmentFrame) {
             if (bind !== 1 || !profile.local || !profile.particleLocal)
               throw Error('Joint surface requires fully bound local particles');
@@ -326,46 +342,36 @@ export class SourceParticleSurfaces<G extends SurfaceGroup> {
             .set(-p.offset[0], p.offset[1], p.offset[2])
             .multiplyScalar(0.01)
             .applyQuaternion(this.frameRotation);
-          const position = new THREE.Vector3(
-            (origin.x - (p.worldOffset?.[0] ?? 0)) * 0.01,
-            this.ground(origin) + (p.worldOffset?.[1] ?? 0) * 0.01,
-            (origin.y + (p.worldOffset?.[2] ?? 0)) * 0.01
+          const wo = p.worldOffset;
+          const wo0 = wo ? wo[0] : 0;
+          const wo1 = wo ? wo[1] : 0;
+          const wo2 = wo ? wo[2] : 0;
+          position.set(
+            (origin.x - wo0) * 0.01,
+            this.ground(origin) + wo1 * 0.01,
+            (origin.y + wo2) * 0.01
           );
           if (this.program.attachmentPoint) {
             const birthPoint = this.program.attachmentPoint(group, group.startTick + p.bornTick),
               currentPoint = this.program.attachmentPoint(group, tick);
             if (!birthPoint || !currentPoint) continue;
-            position
-              .copy(birthPoint)
-              .lerp(currentPoint, bind)
-              .add(
-                new THREE.Vector3(
-                  -(p.worldOffset?.[0] ?? 0),
-                  p.worldOffset?.[1] ?? 0,
-                  p.worldOffset?.[2] ?? 0
-                ).multiplyScalar(0.01)
-              );
+            position.copy(birthPoint).lerp(currentPoint, bind);
+            position.x -= wo0 * 0.01;
+            position.y += wo1 * 0.01;
+            position.z += wo2 * 0.01;
           }
-          if (attachmentFrame)
-            position
-              .copy(attachmentFrame.position)
-              .add(
-                new THREE.Vector3(
-                  -(p.worldOffset?.[0] ?? 0) * 0.01,
-                  (p.worldOffset?.[1] ?? 0) * 0.01,
-                  (p.worldOffset?.[2] ?? 0) * 0.01
-                )
-              );
+          if (attachmentFrame) {
+            position.copy(attachmentFrame.position);
+            position.x -= wo0 * 0.01;
+            position.y += wo1 * 0.01;
+            position.z += wo2 * 0.01;
+          }
           position.add(this.vector);
-          const orbit = p.orbitTurn?.some((v, i) => i < 3 && v !== 0);
+          const q = p.orbitTurn;
+          const orbit = q !== undefined && (q[0] !== 0 || q[1] !== 0 || q[2] !== 0);
           if (orbit) {
-            const q = p.orbitTurn!,
-              center = new THREE.Vector3(now.x * 0.01, this.ground(now), now.y * 0.01),
-              acceleration = new THREE.Vector3(
-                -(p.worldOffset?.[0] ?? 0),
-                p.worldOffset?.[1] ?? 0,
-                p.worldOffset?.[2] ?? 0
-              ).multiplyScalar(0.01);
+            const center = this.orbitCenter.set(now.x * 0.01, this.ground(now), now.y * 0.01);
+            const acceleration = this.orbitAccel.set(-wo0 * 0.01, wo1 * 0.01, wo2 * 0.01);
             // S R S is the exact change of coordinates for the source-X mirror.
             // Acceleration is added after orbit and never turned with the root.
             this.orbitRotation.set(q[0], -q[1], -q[2], q[3]);
@@ -376,11 +382,13 @@ export class SourceParticleSurfaces<G extends SurfaceGroup> {
               .add(center)
               .add(acceleration);
           }
-          if (!(
-            this.program.visible?.(group, p, tick, position) ??
-            world.pointVisible({ x: position.x * 100, y: position.z * 100 })
-          ))
-            continue;
+          if (this.program.visible) {
+            if (!this.program.visible(group, p, tick, position)) continue;
+          } else {
+            visPt.x = position.x * 100;
+            visPt.y = position.z * 100;
+            if (!world.pointVisible(visPt)) continue;
+          }
           const id = `${group.key}:${p.profileIndex}:${p.ordinal}`;
           active.add(id);
           let mesh = this.models.get(id);
@@ -393,7 +401,18 @@ export class SourceParticleSurfaces<G extends SurfaceGroup> {
           if (profile.kind !== 'billboard' || attachmentFrame) {
             if (p.sourceBasis) {
               const b = p.sourceBasis;
-              if (b.length !== 9 || !Array.from(b).every(Number.isFinite))
+              if (
+                b.length !== 9 ||
+                !Number.isFinite(b[0]) ||
+                !Number.isFinite(b[1]) ||
+                !Number.isFinite(b[2]) ||
+                !Number.isFinite(b[3]) ||
+                !Number.isFinite(b[4]) ||
+                !Number.isFinite(b[5]) ||
+                !Number.isFinite(b[6]) ||
+                !Number.isFinite(b[7]) ||
+                !Number.isFinite(b[8])
+              )
                 throw RangeError('Invalid source particle rotation basis');
               this.sourceBasisMatrix.set(
                 b[0],
@@ -414,13 +433,12 @@ export class SourceParticleSurfaces<G extends SurfaceGroup> {
                 1
               );
               this.sourceRotation.setFromRotationMatrix(this.sourceBasisMatrix).normalize();
-            } else
+            } else {
+              const rot = p.rotation;
               this.sourceRotation.setFromEuler(
-                this.euler.set(
-                  ...(p.rotation.map(THREE.MathUtils.degToRad) as [number, number, number]),
-                  'YXZ'
-                )
+                this.euler.set(rot[0] * degToRad, rot[1] * degToRad, rot[2] * degToRad, 'YXZ')
               );
+            }
             this.reflectedRotation.set(
               this.sourceRotation.x,
               -this.sourceRotation.y,
@@ -454,36 +472,37 @@ export class SourceParticleSurfaces<G extends SurfaceGroup> {
             projectGroundQuad(
               mesh.geometry,
               {
-                origin: p.worldOffset
-                  ? { x: origin.x - p.worldOffset[0], y: origin.y + p.worldOffset[2] }
-                  : origin,
+                origin: wo ? { x: origin.x - wo0, y: origin.y + wo2 } : origin,
                 target: { x: origin.x + Math.sin(facing), y: origin.y + Math.cos(facing) },
                 offset: p.offset,
                 halfSize: p.size,
                 rotation: p.rotation,
                 ...(missileFrame ? { attachment: 'missile' as const } : {}),
               },
-              (q) => this.ground(q) * 100,
+              (pt) => this.ground(pt) * 100,
               50,
               2
             );
             if (profile.navmesh)
-              maskGroundWalkability(mesh.geometry, (q) => world.battlefield.lineWalkable(q, q, 0));
+              maskGroundWalkability(mesh.geometry, (pt) => world.battlefield.lineWalkable(pt, pt, 0));
             mesh.position.set(0, 0, 0);
           } else if (profile.kind === 'billboard' && !attachmentFrame) {
             mesh.quaternion.copy(this.cameraRotation);
             let stretch = p.stretch;
+            const tr = p.travel;
+            const wt = p.worldTravel;
             if (
               profile.directionOriented &&
-              (Math.hypot(...p.travel) > 0 || p.worldTravel?.some((v) => v !== 0))
+              (tr[0] !== 0 ||
+                tr[1] !== 0 ||
+                tr[2] !== 0 ||
+                (wt !== undefined && (wt[0] !== 0 || wt[1] !== 0 || wt[2] !== 0)))
             ) {
-              this.vector
-                .set(-p.travel[0], p.travel[1], p.travel[2])
-                .applyQuaternion(this.frameRotation);
-              if (p.worldTravel) {
-                this.vector.x -= p.worldTravel[0];
-                this.vector.y += p.worldTravel[1];
-                this.vector.z += p.worldTravel[2];
+              this.vector.set(-tr[0], tr[1], tr[2]).applyQuaternion(this.frameRotation);
+              if (wt) {
+                this.vector.x -= wt[0];
+                this.vector.y += wt[1];
+                this.vector.z += wt[2];
                 if (!this.program.sampledStretch)
                   stretch = Math.max(1, this.vector.length() * profile.directionVelocityScale);
               }
@@ -494,7 +513,7 @@ export class SourceParticleSurfaces<G extends SurfaceGroup> {
               }
               this.vector.applyQuaternion(this.inverseCameraRotation);
               mesh.rotateZ(Math.atan2(-this.vector.x, this.vector.y));
-            } else mesh.rotateZ(-THREE.MathUtils.degToRad(p.rotation[0]));
+            } else mesh.rotateZ(-p.rotation[0] * degToRad);
             mesh.scale.set(p.size[0] * 0.01, p.size[1] * stretch * 0.01, 1);
           } else {
             mesh.quaternion.copy(this.frameRotation).multiply(this.reflectedRotation);
@@ -528,18 +547,19 @@ export class SourceParticleSurfaces<G extends SurfaceGroup> {
             uniforms.alphaRef.value = profile.alphaRef;
             if (profile.erosion) uniforms.erosionParameters.value.x = p.erosion;
           }
-          Object.assign(mesh.userData, {
-            sourceId,
-            castTick,
-            ordinal: p.ordinal,
-            bornTick: group.startTick + p.bornTick,
-            age: p.age,
-            phase: p.phase,
-            facing,
-          });
+          const ud = mesh.userData;
+          ud.sourceId = sourceId;
+          ud.castTick = castTick;
+          ud.ordinal = p.ordinal;
+          ud.bornTick = group.startTick + p.bornTick;
+          ud.age = p.age;
+          ud.phase = p.phase;
+          ud.facing = facing;
         }
       }
-    for (const [id, mesh] of this.models) if (!active.has(id)) this.retire(id, mesh);
+    if (this.models.size > 0) {
+      for (const [id, mesh] of this.models) if (!active.has(id)) this.retire(id, mesh);
+    }
   }
   prepareDepth(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera) {
     const materials = [...this.models.values()]

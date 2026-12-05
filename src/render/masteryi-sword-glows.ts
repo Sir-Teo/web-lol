@@ -74,12 +74,19 @@ interface JointFrame {
   position: THREE.Vector3;
   rotation: THREE.Quaternion;
 }
+const bindingsByCondition = new Map<number, (typeof data.bindings)[number][]>();
+for (const binding of data.bindings) {
+  let list = bindingsByCondition.get(binding.conditionIndex);
+  if (!list) bindingsByCondition.set(binding.conditionIndex, (list = []));
+  list.push(binding);
+}
 export class SwordGlows extends SourceParticleSurfaces<Group> {
   readonly instances: SwordParticleInstances;
   private readonly frames: Map<string, JointFrame | null>;
   private readonly context: { models: ReadonlyMap<number, UnitModel> };
   constructor(scene: THREE.Scene, ground: (p: Vec2) => number) {
     const frames = new Map<string, JointFrame | null>(),
+      framePool = new Map<string, JointFrame>(),
       context = { models: new Map<number, UnitModel>() as ReadonlyMap<number, UnitModel> },
       bones = new WeakMap<UnitModel, Map<string, THREE.Object3D | undefined>>();
     super(scene, scene, ground, {
@@ -89,23 +96,36 @@ export class SwordGlows extends SourceParticleSurfaces<Group> {
       assets: () => (ready ? assets : undefined),
       accepts: () => true,
       *records(world: World) {
-        for (const unit of world.units) {
+        const yis = world.championsOf('masteryi');
+        for (let ui = 0; ui < yis.length; ui++) {
+          const unit = yis[ui];
           if (unit.champion !== 'masteryi') continue;
-          const owner = world.championState(unit.id)!;
-          for (const record of owner.swordGlowVisuals) {
-            const audio = swordGlowAudio(owner, record.condition).find(
-              (a) => a.startTick === record.castTick
-            )!;
-            for (const binding of data.bindings.filter(
-              (b) => b.conditionIndex === record.condition
-            ))
+          const owner = world.championStateOf(unit);
+          if (!owner || owner.swordGlowVisuals.length === 0) continue;
+          for (let ri = 0; ri < owner.swordGlowVisuals.length; ri++) {
+            const record = owner.swordGlowVisuals[ri];
+            const audioList = swordGlowAudio(owner, record.condition);
+            let audio: (typeof audioList)[number] | undefined;
+            for (let ai = 0; ai < audioList.length; ai++) {
+              if (audioList[ai].startTick === record.castTick) {
+                audio = audioList[ai];
+                break;
+              }
+            }
+            if (!audio) continue;
+            const bindings = bindingsByCondition.get(record.condition);
+            if (!bindings) continue;
+            const stopTick = audio.stop ? audio.stop.tick + SWORD_GLOW_TAIL_TICKS : Infinity;
+            const emissionStop = audio.stop?.tick ?? Infinity;
+            for (let bi = 0; bi < bindings.length; bi++) {
+              const binding = bindings[bi];
               yield {
                 sourceId: unit.id,
                 castTick: record.castTick,
                 group: {
                   key: `${unit.id}:${record.condition}:${record.castTick}:${binding.index}`,
                   startTick: record.castTick,
-                  stopTick: audio.stop ? audio.stop.tick + SWORD_GLOW_TAIL_TICKS : Infinity,
+                  stopTick,
                   radius: unit.radius,
                   seed:
                     unit.id ^
@@ -115,9 +135,10 @@ export class SwordGlows extends SourceParticleSurfaces<Group> {
                   unitId: unit.id,
                   system: binding.effectKey,
                   bone: binding.sourceBone,
-                  emissionStop: audio.stop?.tick ?? Infinity,
+                  emissionStop,
                 },
               };
+            }
           }
         }
       },
@@ -156,10 +177,13 @@ export class SwordGlows extends SourceParticleSurfaces<Group> {
           frames.set(key, null);
           return null;
         }
-        const result = {
-          position: bone.getWorldPosition(new THREE.Vector3()),
-          rotation: bone.getWorldQuaternion(new THREE.Quaternion()).normalize(),
-        };
+        let result = framePool.get(key);
+        if (!result) {
+          result = { position: new THREE.Vector3(), rotation: new THREE.Quaternion() };
+          framePool.set(key, result);
+        }
+        bone.getWorldPosition(result.position);
+        bone.getWorldQuaternion(result.rotation).normalize();
         frames.set(key, result);
         return result;
       },

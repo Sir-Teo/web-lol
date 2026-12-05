@@ -509,6 +509,7 @@ import { CONTROL_WARD_POLICY, FARSIGHT_POLICY } from '../content/faelights';
 import { ITEM_EFFECT_TIMING, ROLE_BOT_BUILDS } from '../content/expanded-items';
 import {
   MID_EMPOWERED_RECALL_TICKS,
+  SUPPORT_QUEST_POLICY,
   isRoleQuestComplete,
   maxChampionLevelForQuest,
   maxInventorySlotsForQuest,
@@ -603,9 +604,14 @@ import {
 } from './milestone6-champions';
 import { requestFarsight } from './wards';
 import { experienceToNextLevel, growthAtLevel, statPrecision } from './progression';
+import { MASTER_YI_COMBAT_POLICY } from '../content/masteryi-combat-policy';
+import { AHRI_COMBAT_POLICY } from '../content/ahri-combat-policy';
 import {
   direction,
   distance,
+  distanceGt,
+  distanceLeq,
+  distanceLt,
   segmentDistance,
   Random,
   sweepCircle,
@@ -703,12 +709,89 @@ export class World {
     sources: (readonly VisionSource[] | undefined)[];
     units: [Map<Unit, boolean>, Map<Unit, boolean>];
   };
+  private inStep = false;
+  private nextCorpseExpireTick = 0;
+  private hasActiveCharm = true;
+  private hasCinderBurn = true;
+  private hasCleaverOrLiandry = true;
+  private hasUnsyncedStructureObs = true;
+  private nonChampHasTimedEffect = true;
+  private hasVisionProjectile = true;
+  private blueDragonSpeedActive = false;
+  private redDragonSpeedActive = false;
+  noteExpiringCorpse(u?: Unit): void {
+    if (!u) {
+      this.nextCorpseExpireTick = 0;
+      return;
+    }
+    if (!isStructureKind(u.kind) && u.deadAt !== null && u.respawnTick === null) {
+      const exp = u.deadAt + (u.corpseLifetimeTicks ?? 4 * TICK_RATE);
+      if (exp < this.nextCorpseExpireTick) this.nextCorpseExpireTick = exp;
+    }
+  }
+  private lookupByIdFast(pool: World['unitLookupPool'], id: number): Unit | undefined {
+    if (id >= 1 && id <= 0x7fffffff) {
+      const keys = pool.idKeys;
+      const mask = pool.idMask;
+      let slot = (id ^ (id >>> 9)) & mask;
+      let k = keys[slot];
+      if (k === id) return pool.idVals[slot];
+      if (k === -1) return undefined;
+      while (true) {
+        slot = (slot + 1) & mask;
+        k = keys[slot];
+        if (k === id) return pool.idVals[slot];
+        if (k === -1) return undefined;
+      }
+    }
+    return pool.byId.get(id);
+  }
+  private insertByIdFast(pool: World['unitLookupPool'], id: number, u: Unit): void {
+    if (id >= 1 && id <= 0x7fffffff) {
+      if ((pool.idCount + 1) * 2 >= pool.idCap) {
+        const nextCap = pool.idCap << 1;
+        const nextMask = nextCap - 1;
+        const oldKeys = pool.idKeys;
+        const oldVals = pool.idVals;
+        const newKeys = new Int32Array(nextCap).fill(-1);
+        const newVals = new Array<Unit | undefined>(nextCap).fill(undefined);
+        for (let i = 0; i < oldKeys.length; i++) {
+          const ok = oldKeys[i];
+          if (ok === -1) continue;
+          let slot = (ok ^ (ok >>> 9)) & nextMask;
+          while (newKeys[slot] !== -1) slot = (slot + 1) & nextMask;
+          newKeys[slot] = ok;
+          newVals[slot] = oldVals[i];
+        }
+        pool.idKeys = newKeys;
+        pool.idVals = newVals;
+        pool.idCap = nextCap;
+        pool.idMask = nextMask;
+      }
+      const keys = pool.idKeys;
+      const mask = pool.idMask;
+      let slot = (id ^ (id >>> 9)) & mask;
+      while (keys[slot] !== -1) slot = (slot + 1) & mask;
+      keys[slot] = id;
+      pool.idVals[slot] = u;
+      pool.idCount++;
+    } else {
+      pool.byId.set(id, u);
+    }
+  }
   championState(id: number): ChampionState | undefined {
     const pool = this.unitLookup;
+    if (this.inStep && pool) {
+      if (id >= 0 && id < pool.champStateArr.length) return pool.champStateArr[id];
+      const record = this.player?.id === id ? this.player : this.championRecords.get(id);
+      if (!record) return undefined;
+      const u = this.lookupByIdFast(pool, id);
+      return u && u.kind === 'champion' ? record : undefined;
+    }
     if (
       pool &&
       id >= 0 &&
-      id < 65536 &&
+      id < pool.champStateArr.length &&
       pool.unitsRef === this.units &&
       pool.size === this.units.length
     )
@@ -722,10 +805,12 @@ export class World {
     if (u.kind !== 'champion') return undefined;
     const pool = this.unitLookup;
     const id = u.id;
+    if (this.inStep && pool && id >= 0 && id < pool.champStateArr.length)
+      return pool.champStateArr[id];
     if (
       pool &&
       id >= 0 &&
-      id < 65536 &&
+      id < pool.champStateArr.length &&
       pool.unitsRef === this.units &&
       pool.size === this.units.length
     )
@@ -734,6 +819,12 @@ export class World {
   }
   championUnits(): readonly Unit[] {
     return this.unitLookup ? this.unitLookup.champions : this.units;
+  }
+  mobileUnits(): readonly Unit[] {
+    return this.unitLookup ? this.unitLookup.mobiles : this.units;
+  }
+  m6Champions(): readonly Extract<Unit, { team: Team }>[] {
+    return this.ensureUnitLookup().m6Champions as readonly Extract<Unit, { team: Team }>[];
   }
   wardUnits(): readonly Unit[] {
     return this.unitLookup ? this.unitLookup.wards : this.units;
@@ -767,22 +858,47 @@ export class World {
     size: -1,
     lastUnits: [] as Unit[],
     byId: new Map<number, Unit>(),
-    byIdArr: [] as (Unit | undefined)[],
-    byIdUsed: [] as number[],
-    champStateArr: [] as (ChampionState | undefined)[],
+    idKeys: new Int32Array(512).fill(-1),
+    idVals: new Array<Unit | undefined>(512).fill(undefined),
+    idCap: 512,
+    idMask: 511,
+    idCount: 0,
+    champStateArr: new Array<ChampionState | undefined>(128).fill(undefined),
     champStateUsed: [] as number[],
-    orderById: new Int32Array(256),
+    mobiles: [] as Unit[],
+    mobileKindCode: new Uint8Array(256), // 0 = lane minion, 1 = non-scuttler monster, 2 = other
+    mobileDurations: [] as (Readonly<Record<string, number>> | undefined)[],
+    mobileIdleLen: new Float64Array(256),
+    mobileRunLen: new Float64Array(256),
+    mobileAttack1Len: new Float64Array(256),
+    mobileDeathLen: new Float64Array(256),
+    mobileF32Mask: new Uint8Array(256), // bit0=idle, bit1=run
+    mobileNominalSpeed: new Float64Array(256),
     champions: [] as Unit[],
+    m6Champions: [] as Unit[],
     championStates: [] as ChampionState[],
     blueChampions: [] as Unit[],
     redChampions: [] as Unit[],
+    blueChampOrder: new Int32Array(32),
+    redChampOrder: new Int32Array(32),
     structures: [] as Unit[],
     wards: [] as Unit[],
     blue: [] as Unit[],
     red: [] as Unit[],
+    blueOrder: new Int32Array(256),
+    redOrder: new Int32Array(256),
+    blueSpatialUnits: [] as Unit[],
+    blueSpatialIdx: new Int32Array(256),
+    redSpatialUnits: [] as Unit[],
+    redSpatialIdx: new Int32Array(256),
+    turretCy0: new Int32Array(64).fill(-1),
+    turretCy1: new Int32Array(64),
+    turretColMask: new Uint32Array(64),
+    turretMaskLen: 0,
     garenUnits: [] as Unit[],
     masterYiUnits: [] as Unit[],
     leonaUnits: [] as Unit[],
+    maxChampRadius: 35,
     hasGaren: false,
     hasMasterYi: false,
     hasLeona: false,
@@ -799,14 +915,18 @@ export class World {
   private unitLookup: World['unitLookupPool'] | null = null;
   private spatialHeadBlue = new Int32Array(1024).fill(-1);
   private spatialHeadRed = new Int32Array(1024).fill(-1);
-  private spatialNextBlue = new Int32Array(256);
-  private spatialNextRed = new Int32Array(256);
-  private spatialMaskBlue = new Uint32Array(32);
-  private spatialMaskRed = new Uint32Array(32);
   private spatialDirtyBlue = new Int32Array(1024);
   private spatialDirtyRed = new Int32Array(1024);
   private spatialDirtyBlueLen = 0;
   private spatialDirtyRedLen = 0;
+  private spatialNextBlue = new Int32Array(256);
+  private spatialNextRed = new Int32Array(256);
+  private spatialMaskBlue = new Uint32Array(32);
+  private spatialMaskRed = new Uint32Array(32);
+  private spatialChampMaskBlue = new Uint32Array(32);
+  private spatialChampMaskRed = new Uint32Array(32);
+  private spatialAnyMaskBlue = new Uint32Array(32);
+  private spatialAnyMaskRed = new Uint32Array(32);
   private spatialValid = false;
   private spatialMaxSight = 1000;
   private spatialMaxRadius = 65;
@@ -842,88 +962,183 @@ export class World {
     const c = (v + 8192) >> 9;
     return c < 0 ? 0 : c > 31 ? 31 : c;
   }
-  private setUnitOrder(pool: World['unitLookupPool'], id: number, order: number): void {
-    if (id < 0) return;
-    if (id >= pool.orderById.length) {
-      let nextCap = pool.orderById.length;
-      while (nextCap <= id) nextCap <<= 1;
-      const grown = new Int32Array(nextCap);
-      grown.set(pool.orderById);
-      pool.orderById = grown;
-    }
-    pool.orderById[id] = order;
-  }
   private buildSpatialGrid(): void {
-    if (!this.unitLookup) return;
+    const pool = this.unitLookup;
+    if (!pool) return;
     const headBlue = this.spatialHeadBlue;
-    const headRed = this.spatialHeadRed;
     const dirtyBlue = this.spatialDirtyBlue;
-    const dirtyRed = this.spatialDirtyRed;
     for (let i = 0; i < this.spatialDirtyBlueLen; i++) headBlue[dirtyBlue[i]] = -1;
+    this.spatialDirtyBlueLen = 0;
+    const headRed = this.spatialHeadRed;
+    const dirtyRed = this.spatialDirtyRed;
     for (let i = 0; i < this.spatialDirtyRedLen; i++) headRed[dirtyRed[i]] = -1;
-    let dBlue = 0;
-    let dRed = 0;
+    this.spatialDirtyRedLen = 0;
     const maskBlue = this.spatialMaskBlue;
     const maskRed = this.spatialMaskRed;
     maskBlue.fill(0);
     maskRed.fill(0);
+    const champMaskBlue = this.spatialChampMaskBlue;
+    const champMaskRed = this.spatialChampMaskRed;
+    champMaskBlue.fill(0);
+    champMaskRed.fill(0);
+    const anyMaskBlue = this.spatialAnyMaskBlue;
+    const anyMaskRed = this.spatialAnyMaskRed;
+    anyMaskBlue.fill(0);
+    anyMaskRed.fill(0);
+    const blueChamps = pool.blueChampions;
+    for (let i = 0; i < blueChamps.length; i++) {
+      const u = blueChamps[i];
+      if (u.hp <= 0) continue;
+      let cx = (u.x + 8192) >> 9;
+      if (cx < 0) cx = 0;
+      else if (cx > 31) cx = 31;
+      let cy = (u.y + 8192) >> 9;
+      if (cy < 0) cy = 0;
+      else if (cy > 31) cy = 31;
+      const bit = 1 << cx;
+      champMaskBlue[cy] |= bit;
+      anyMaskBlue[cy] |= bit;
+    }
+    const redChamps = pool.redChampions;
+    for (let i = 0; i < redChamps.length; i++) {
+      const u = redChamps[i];
+      if (u.hp <= 0) continue;
+      let cx = (u.x + 8192) >> 9;
+      if (cx < 0) cx = 0;
+      else if (cx > 31) cx = 31;
+      let cy = (u.y + 8192) >> 9;
+      if (cy < 0) cy = 0;
+      else if (cy > 31) cy = 31;
+      const bit = 1 << cx;
+      champMaskRed[cy] |= bit;
+      anyMaskRed[cy] |= bit;
+    }
     let maxSight = 1000;
     let maxRadius = 65;
-    const blue = this.unitLookup.blue;
-    const bLen = blue.length;
-    if (bLen > this.spatialNextBlue.length) {
+    const hasWards = pool.wards.length > 0;
+    if (pool.blue.length > this.spatialNextBlue.length) {
       let cap = this.spatialNextBlue.length;
-      while (cap < bLen) cap <<= 1;
+      while (cap < pool.blue.length) cap <<= 1;
       this.spatialNextBlue = new Int32Array(cap);
     }
     const nextBlue = this.spatialNextBlue;
-    for (let i = 0; i < bLen; i++) {
-      const u = blue[i];
-      if (u.hp <= 0 || u.kind === 'champion') continue;
-      const cx = this.spatialCoord(u.x);
-      const cy = this.spatialCoord(u.y);
+    const blueSp = pool.blueSpatialUnits;
+    const blueSpIdx = pool.blueSpatialIdx;
+    let dBlueLen = 0;
+    for (let k = 0; k < blueSp.length; k++) {
+      const u = blueSp[k];
+      if (u.hp <= 0) continue;
+      const idx = blueSpIdx[k];
+      let cx = (u.x + 8192) >> 9;
+      if (cx < 0) cx = 0;
+      else if (cx > 31) cx = 31;
+      let cy = (u.y + 8192) >> 9;
+      if (cy < 0) cy = 0;
+      else if (cy > 31) cy = 31;
       const cell = (cy << 5) | cx;
       const prev = headBlue[cell];
       if (prev === -1) {
-        dirtyBlue[dBlue++] = cell;
-        maskBlue[cy] |= 1 << cx;
+        dirtyBlue[dBlueLen++] = cell;
+        const bit = 1 << cx;
+        maskBlue[cy] |= bit;
+        anyMaskBlue[cy] |= bit;
       }
-      nextBlue[i] = prev;
-      headBlue[cell] = i;
+      nextBlue[idx] = prev;
+      headBlue[cell] = idx;
       if (u.radius > maxRadius) maxRadius = u.radius;
-      const r = sightRadius(u);
-      if (r > maxSight) maxSight = r;
+      if (hasWards && u.kind === 'ward') {
+        const r = sightRadius(u);
+        if (r > maxSight) maxSight = r;
+      }
     }
-    const red = this.unitLookup.red;
-    const rLen = red.length;
-    if (rLen > this.spatialNextRed.length) {
+    this.spatialDirtyBlueLen = dBlueLen;
+    if (pool.red.length > this.spatialNextRed.length) {
       let cap = this.spatialNextRed.length;
-      while (cap < rLen) cap <<= 1;
+      while (cap < pool.red.length) cap <<= 1;
       this.spatialNextRed = new Int32Array(cap);
     }
     const nextRed = this.spatialNextRed;
-    for (let i = 0; i < rLen; i++) {
-      const u = red[i];
-      if (u.hp <= 0 || u.kind === 'champion') continue;
-      const cx = this.spatialCoord(u.x);
-      const cy = this.spatialCoord(u.y);
+    const redSp = pool.redSpatialUnits;
+    const redSpIdx = pool.redSpatialIdx;
+    let dRedLen = 0;
+    for (let k = 0; k < redSp.length; k++) {
+      const u = redSp[k];
+      if (u.hp <= 0) continue;
+      const idx = redSpIdx[k];
+      let cx = (u.x + 8192) >> 9;
+      if (cx < 0) cx = 0;
+      else if (cx > 31) cx = 31;
+      let cy = (u.y + 8192) >> 9;
+      if (cy < 0) cy = 0;
+      else if (cy > 31) cy = 31;
       const cell = (cy << 5) | cx;
       const prev = headRed[cell];
       if (prev === -1) {
-        dirtyRed[dRed++] = cell;
-        maskRed[cy] |= 1 << cx;
+        dirtyRed[dRedLen++] = cell;
+        const bit = 1 << cx;
+        maskRed[cy] |= bit;
+        anyMaskRed[cy] |= bit;
       }
-      nextRed[i] = prev;
-      headRed[cell] = i;
+      nextRed[idx] = prev;
+      headRed[cell] = idx;
       if (u.radius > maxRadius) maxRadius = u.radius;
-      const r = sightRadius(u);
-      if (r > maxSight) maxSight = r;
+      if (hasWards && u.kind === 'ward') {
+        const r = sightRadius(u);
+        if (r > maxSight) maxSight = r;
+      }
     }
-    this.spatialDirtyBlueLen = dBlue;
-    this.spatialDirtyRedLen = dRed;
+    this.spatialDirtyRedLen = dRedLen;
     this.spatialMaxSight = maxSight;
     this.spatialMaxRadius = maxRadius;
     this.spatialValid = true;
+  }
+  private writeMobileMeta(pool: World['unitLookupPool'], mIdx: number, u: Unit): void {
+    if (mIdx >= pool.mobileNominalSpeed.length) {
+      let cap = pool.mobileNominalSpeed.length;
+      while (cap <= mIdx) cap <<= 1;
+      const growF = (a: Float64Array) => {
+        const n = new Float64Array(cap);
+        n.set(a);
+        return n;
+      };
+      const growU = (a: Uint8Array) => {
+        const n = new Uint8Array(cap);
+        n.set(a);
+        return n;
+      };
+      pool.mobileNominalSpeed = growF(pool.mobileNominalSpeed);
+      pool.mobileIdleLen = growF(pool.mobileIdleLen);
+      pool.mobileRunLen = growF(pool.mobileRunLen);
+      pool.mobileAttack1Len = growF(pool.mobileAttack1Len);
+      pool.mobileDeathLen = growF(pool.mobileDeathLen);
+      pool.mobileKindCode = growU(pool.mobileKindCode);
+      pool.mobileF32Mask = growU(pool.mobileF32Mask);
+    }
+    const durs = mobileClipDurations(u);
+    pool.mobileDurations.push(durs);
+    pool.mobileNominalSpeed[mIdx] = this.nominalSpeedOf(u);
+    pool.mobileKindCode[mIdx] = isLaneMinionKind(u.kind)
+      ? 0
+      : u.kind === 'monster' && u.monster.species !== 'scuttler'
+        ? 1
+        : 2;
+    const idleL = durs?.idle1 ?? -1;
+    const runL = durs?.run ?? -1;
+    pool.mobileIdleLen[mIdx] = Number.isFinite(idleL) && idleL >= 0 ? idleL : -1;
+    pool.mobileRunLen[mIdx] = Number.isFinite(runL) && runL >= 0 ? runL : -1;
+    const atkL = durs?.attack1 ?? -1;
+    pool.mobileAttack1Len[mIdx] = Number.isFinite(atkL) && atkL >= 0 ? atkL : -1;
+    const dthL = durs?.death ?? -1;
+    pool.mobileDeathLen[mIdx] = Number.isFinite(dthL) && dthL >= 0 ? dthL : -1;
+    let f32 = 0;
+    if (idleL > 0 && Math.fround(idleL) === idleL) f32 |= 1;
+    if (runL > 0 && Math.fround(runL) === runL) f32 |= 2;
+    pool.mobileF32Mask[mIdx] = f32;
+  }
+  private nominalSpeedOf(u: Unit): number {
+    if (u.champion === 'leona') return LEONA_NOMINAL_SPEED;
+    if (u.kind === 'monster') return MONSTERS[u.monster.species].stats.speed;
+    return this.battlefield.unitStats?.[u.kind]?.[u.team]?.speed ?? 325;
   }
   private ensureUnitLookup(): World['unitLookupPool'] {
     if (
@@ -952,15 +1167,39 @@ export class World {
     pool.size = len;
     pool.lastUnits.length = len;
     if (pool.byId.size > 0) pool.byId.clear();
-    const byIdArr = pool.byIdArr;
-    const byIdUsed = pool.byIdUsed;
-    for (let i = 0; i < byIdUsed.length; i++) byIdArr[byIdUsed[i]] = undefined;
-    byIdUsed.length = 0;
+    let targetCap = 512;
+    while (targetCap < len * 4) targetCap <<= 1;
+    if (pool.idCap !== targetCap) {
+      pool.idCap = targetCap;
+      pool.idMask = targetCap - 1;
+      pool.idKeys = new Int32Array(targetCap).fill(-1);
+      pool.idVals = new Array<Unit | undefined>(targetCap).fill(undefined);
+    } else {
+      pool.idKeys.fill(-1);
+      pool.idVals.fill(undefined);
+    }
+    pool.idCount = 0;
     const champStateArr = pool.champStateArr;
     const champStateUsed = pool.champStateUsed;
     for (let i = 0; i < champStateUsed.length; i++) champStateArr[champStateUsed[i]] = undefined;
     champStateUsed.length = 0;
+    pool.mobiles.length = 0;
+    pool.mobileDurations.length = 0;
+    if (len > pool.mobileNominalSpeed.length) {
+      let cap = pool.mobileNominalSpeed.length;
+      while (cap < len) cap <<= 1;
+      pool.mobileNominalSpeed = new Float64Array(cap);
+    }
+    if (len > pool.blueOrder.length) {
+      let cap = pool.blueOrder.length;
+      while (cap < len) cap <<= 1;
+      pool.blueOrder = new Int32Array(cap);
+      pool.redOrder = new Int32Array(cap);
+      pool.blueSpatialIdx = new Int32Array(cap);
+      pool.redSpatialIdx = new Int32Array(cap);
+    }
     pool.champions.length = 0;
+    pool.m6Champions.length = 0;
     pool.championStates.length = 0;
     pool.blueChampions.length = 0;
     pool.redChampions.length = 0;
@@ -968,9 +1207,16 @@ export class World {
     pool.wards.length = 0;
     pool.blue.length = 0;
     pool.red.length = 0;
+    pool.blueSpatialUnits.length = 0;
+    pool.redSpatialUnits.length = 0;
+    if (pool.turretMaskLen > 0) {
+      pool.turretCy0.fill(-1, 0, pool.turretMaskLen);
+      pool.turretMaskLen = 0;
+    }
     pool.garenUnits.length = 0;
     pool.masterYiUnits.length = 0;
     pool.leonaUnits.length = 0;
+    pool.maxChampRadius = 35;
     pool.hasGaren = false;
     pool.hasMasterYi = false;
     pool.hasLeona = false;
@@ -985,26 +1231,43 @@ export class World {
       const u = this.units[i];
       pool.lastUnits[i] = u;
       const id = u.id;
-      if (id >= 0 && id < 65536) {
-        byIdArr[id] = u;
-        byIdUsed.push(id);
-      } else {
-        pool.byId.set(id, u);
+      this.insertByIdFast(pool, id, u);
+      if (!isStructureKind(u.kind) && u.kind !== 'ward') {
+        const mIdx = pool.mobiles.length;
+        pool.mobiles.push(u);
+        this.writeMobileMeta(pool, mIdx, u);
       }
-      this.setUnitOrder(pool, id, i);
       if (u.kind === 'champion') {
         pool.champions.push(u);
+        if (u.radius > pool.maxChampRadius) pool.maxChampRadius = u.radius;
         const st = this.player?.id === id ? this.player : this.championRecords.get(id);
         if (st) {
           pool.championStates.push(st);
-          if (id >= 0 && id < 65536) {
+          if (id >= 0 && id < champStateArr.length) {
             champStateArr[id] = st;
             champStateUsed.push(id);
           }
           if (st.original) pool.hasOriginal = true;
         }
-        if (u.team === 'blue') pool.blueChampions.push(u);
-        else if (u.team === 'red') pool.redChampions.push(u);
+        if (u.team === 'blue') {
+          const ci = pool.blueChampions.length;
+          if (ci >= pool.blueChampOrder.length) {
+            const grown = new Int32Array(pool.blueChampOrder.length << 1);
+            grown.set(pool.blueChampOrder);
+            pool.blueChampOrder = grown;
+          }
+          pool.blueChampOrder[ci] = i;
+          pool.blueChampions.push(u);
+        } else if (u.team === 'red') {
+          const ci = pool.redChampions.length;
+          if (ci >= pool.redChampOrder.length) {
+            const grown = new Int32Array(pool.redChampOrder.length << 1);
+            grown.set(pool.redChampOrder);
+            pool.redChampOrder = grown;
+          }
+          pool.redChampOrder[ci] = i;
+          pool.redChampions.push(u);
+        }
         if (u.champion === 'garen') {
           pool.hasGaren = true;
           pool.garenUnits.push(u);
@@ -1022,14 +1285,62 @@ export class World {
           pool.hasAshe = true;
         } else if (isMilestone6Champion(u.champion)) {
           pool.hasM6 = true;
+          pool.m6Champions.push(u);
           if (u.champion === 'darius') pool.hasDarius = true;
         }
       } else if (u.kind === 'ward') {
         pool.wards.push(u);
       }
       if (u.structure || isStructureKind(u.kind)) pool.structures.push(u);
-      if (u.team === 'blue') pool.blue.push(u);
-      else if (u.team === 'red') pool.red.push(u);
+      if (u.kind === 'turret' && (u.team === 'blue' || u.team === 'red')) {
+        if (i >= pool.turretCy0.length) {
+          let cap = pool.turretCy0.length;
+          while (cap <= i) cap <<= 1;
+          const nCy0 = new Int32Array(cap).fill(-1);
+          nCy0.set(pool.turretCy0);
+          pool.turretCy0 = nCy0;
+          const nCy1 = new Int32Array(cap);
+          nCy1.set(pool.turretCy1);
+          pool.turretCy1 = nCy1;
+          const nMask = new Uint32Array(cap);
+          nMask.set(pool.turretColMask);
+          pool.turretColMask = nMask;
+        }
+        const pad = u.range + 314;
+        let cx0 = (u.x - pad + 8192) >> 9;
+        if (cx0 < 0) cx0 = 0;
+        else if (cx0 > 31) cx0 = 31;
+        let cx1 = (u.x + pad + 8192) >> 9;
+        if (cx1 < 0) cx1 = 0;
+        else if (cx1 > 31) cx1 = 31;
+        let cy0 = (u.y - pad + 8192) >> 9;
+        if (cy0 < 0) cy0 = 0;
+        else if (cy0 > 31) cy0 = 31;
+        let cy1 = (u.y + pad + 8192) >> 9;
+        if (cy1 < 0) cy1 = 0;
+        else if (cy1 > 31) cy1 = 31;
+        pool.turretCy0[i] = cy0;
+        pool.turretCy1[i] = cy1;
+        pool.turretColMask[i] = ((cx1 === 31 ? -1 : (1 << (cx1 + 1)) - 1) & ~((1 << cx0) - 1)) >>> 0;
+        if (i + 1 > pool.turretMaskLen) pool.turretMaskLen = i + 1;
+      }
+      if (u.team === 'blue') {
+        const bi = pool.blue.length;
+        pool.blueOrder[bi] = i;
+        pool.blue.push(u);
+        if (u.kind !== 'champion' && u.kind !== 'dummy') {
+          pool.blueSpatialIdx[pool.blueSpatialUnits.length] = bi;
+          pool.blueSpatialUnits.push(u);
+        }
+      } else if (u.team === 'red') {
+        const ri = pool.red.length;
+        pool.redOrder[ri] = i;
+        pool.red.push(u);
+        if (u.kind !== 'champion' && u.kind !== 'dummy') {
+          pool.redSpatialIdx[pool.redSpatialUnits.length] = ri;
+          pool.redSpatialUnits.push(u);
+        }
+      }
     }
     this.unitLookup = pool;
     return pool;
@@ -1046,26 +1357,65 @@ export class World {
     pool.size = this.units.length;
     pool.lastUnits.push(u);
     const id = u.id;
-    if (id >= 0 && id < 65536) {
-      pool.byIdArr[id] = u;
-      pool.byIdUsed.push(id);
-    } else {
-      pool.byId.set(id, u);
+    this.insertByIdFast(pool, id, u);
+    if (!isStructureKind(u.kind) && u.kind !== 'ward') {
+      const mIdx = pool.mobiles.length;
+      pool.mobiles.push(u);
+      this.writeMobileMeta(pool, mIdx, u);
     }
-    this.setUnitOrder(pool, id, order);
     if (u.kind === 'champion') {
       pool.champions.push(u);
+      if (u.radius > pool.maxChampRadius) pool.maxChampRadius = u.radius;
       const st = this.player?.id === id ? this.player : this.championRecords.get(id);
       if (st) {
         pool.championStates.push(st);
-        if (id >= 0 && id < 65536) {
+        if (id >= 0 && id < pool.champStateArr.length) {
           pool.champStateArr[id] = st;
           pool.champStateUsed.push(id);
         }
         if (st.original) pool.hasOriginal = true;
       }
-      if (u.team === 'blue') pool.blueChampions.push(u);
-      else if (u.team === 'red') pool.redChampions.push(u);
+      if (u.team === 'blue') {
+        const ci = pool.blueChampions.length;
+        if (ci >= pool.blueChampOrder.length) {
+          const grown = new Int32Array(pool.blueChampOrder.length << 1);
+          grown.set(pool.blueChampOrder);
+          pool.blueChampOrder = grown;
+        }
+        pool.blueChampOrder[ci] = order;
+        pool.blueChampions.push(u);
+        if (this.spatialValid && u.hp > 0) {
+          let cx = (u.x + 8192) >> 9;
+          if (cx < 0) cx = 0;
+          else if (cx > 31) cx = 31;
+          let cy = (u.y + 8192) >> 9;
+          if (cy < 0) cy = 0;
+          else if (cy > 31) cy = 31;
+          const bit = 1 << cx;
+          this.spatialChampMaskBlue[cy] |= bit;
+          this.spatialAnyMaskBlue[cy] |= bit;
+        }
+      } else if (u.team === 'red') {
+        const ci = pool.redChampions.length;
+        if (ci >= pool.redChampOrder.length) {
+          const grown = new Int32Array(pool.redChampOrder.length << 1);
+          grown.set(pool.redChampOrder);
+          pool.redChampOrder = grown;
+        }
+        pool.redChampOrder[ci] = order;
+        pool.redChampions.push(u);
+        if (this.spatialValid && u.hp > 0) {
+          let cx = (u.x + 8192) >> 9;
+          if (cx < 0) cx = 0;
+          else if (cx > 31) cx = 31;
+          let cy = (u.y + 8192) >> 9;
+          if (cy < 0) cy = 0;
+          else if (cy > 31) cy = 31;
+          const bit = 1 << cx;
+          this.spatialChampMaskRed[cy] |= bit;
+          this.spatialAnyMaskRed[cy] |= bit;
+        }
+      }
       if (u.champion === 'garen') {
         pool.hasGaren = true;
         pool.garenUnits.push(u);
@@ -1083,6 +1433,7 @@ export class World {
         pool.hasAshe = true;
       } else if (isMilestone6Champion(u.champion)) {
         pool.hasM6 = true;
+        pool.m6Champions.push(u);
         if (u.champion === 'darius') pool.hasDarius = true;
       }
     } else if (u.kind === 'ward') {
@@ -1092,18 +1443,95 @@ export class World {
       pool.structures.push(u);
       pool.structDirty = true;
     }
-    if (u.team === 'blue') pool.blue.push(u);
-    else if (u.team === 'red') pool.red.push(u);
+    if (u.kind === 'turret' && (u.team === 'blue' || u.team === 'red')) {
+      if (order >= pool.turretCy0.length) {
+        let cap = pool.turretCy0.length;
+        while (cap <= order) cap <<= 1;
+        const nCy0 = new Int32Array(cap).fill(-1);
+        nCy0.set(pool.turretCy0);
+        pool.turretCy0 = nCy0;
+        const nCy1 = new Int32Array(cap);
+        nCy1.set(pool.turretCy1);
+        pool.turretCy1 = nCy1;
+        const nMask = new Uint32Array(cap);
+        nMask.set(pool.turretColMask);
+        pool.turretColMask = nMask;
+      }
+      const pad = u.range + 314;
+      let cx0 = (u.x - pad + 8192) >> 9;
+      if (cx0 < 0) cx0 = 0;
+      else if (cx0 > 31) cx0 = 31;
+      let cx1 = (u.x + pad + 8192) >> 9;
+      if (cx1 < 0) cx1 = 0;
+      else if (cx1 > 31) cx1 = 31;
+      let cy0 = (u.y - pad + 8192) >> 9;
+      if (cy0 < 0) cy0 = 0;
+      else if (cy0 > 31) cy0 = 31;
+      let cy1 = (u.y + pad + 8192) >> 9;
+      if (cy1 < 0) cy1 = 0;
+      else if (cy1 > 31) cy1 = 31;
+      pool.turretCy0[order] = cy0;
+      pool.turretCy1[order] = cy1;
+      pool.turretColMask[order] = ((cx1 === 31 ? -1 : (1 << (cx1 + 1)) - 1) & ~((1 << cx0) - 1)) >>> 0;
+      if (order + 1 > pool.turretMaskLen) pool.turretMaskLen = order + 1;
+    }
+    if (u.team === 'blue') {
+      const bi = pool.blue.length;
+      if (bi >= pool.blueOrder.length) {
+        const grown = new Int32Array(pool.blueOrder.length << 1);
+        grown.set(pool.blueOrder);
+        pool.blueOrder = grown;
+        const gSp = new Int32Array(pool.blueSpatialIdx.length << 1);
+        gSp.set(pool.blueSpatialIdx);
+        pool.blueSpatialIdx = gSp;
+      }
+      pool.blueOrder[bi] = order;
+      pool.blue.push(u);
+      if (u.kind !== 'champion' && u.kind !== 'dummy') {
+        const spLen = pool.blueSpatialUnits.length;
+        if (spLen >= pool.blueSpatialIdx.length) {
+          const gSp = new Int32Array(pool.blueSpatialIdx.length << 1);
+          gSp.set(pool.blueSpatialIdx);
+          pool.blueSpatialIdx = gSp;
+        }
+        pool.blueSpatialIdx[spLen] = bi;
+        pool.blueSpatialUnits.push(u);
+      }
+    } else if (u.team === 'red') {
+      const ri = pool.red.length;
+      if (ri >= pool.redOrder.length) {
+        const grown = new Int32Array(pool.redOrder.length << 1);
+        grown.set(pool.redOrder);
+        pool.redOrder = grown;
+        const gSp = new Int32Array(pool.redSpatialIdx.length << 1);
+        gSp.set(pool.redSpatialIdx);
+        pool.redSpatialIdx = gSp;
+      }
+      pool.redOrder[ri] = order;
+      pool.red.push(u);
+      if (u.kind !== 'champion' && u.kind !== 'dummy') {
+        const spLen = pool.redSpatialUnits.length;
+        if (spLen >= pool.redSpatialIdx.length) {
+          const gSp = new Int32Array(pool.redSpatialIdx.length << 1);
+          gSp.set(pool.redSpatialIdx);
+          pool.redSpatialIdx = gSp;
+        }
+        pool.redSpatialIdx[spLen] = ri;
+        pool.redSpatialUnits.push(u);
+      }
+    }
     if (
       this.spatialValid &&
       u.hp > 0 &&
       u.kind !== 'champion' &&
+      u.kind !== 'dummy' &&
       (u.team === 'blue' || u.team === 'red')
     ) {
       const isBlue = u.team === 'blue';
       const head = isBlue ? this.spatialHeadBlue : this.spatialHeadRed;
       const dirty = isBlue ? this.spatialDirtyBlue : this.spatialDirtyRed;
       const masks = isBlue ? this.spatialMaskBlue : this.spatialMaskRed;
+      const anyMasks = isBlue ? this.spatialAnyMaskBlue : this.spatialAnyMaskRed;
       const teamArr = isBlue ? pool.blue : pool.red;
       const idx = teamArr.length - 1;
       let next = isBlue ? this.spatialNextBlue : this.spatialNextRed;
@@ -1121,13 +1549,17 @@ export class World {
       if (prev === -1) {
         if (isBlue) dirty[this.spatialDirtyBlueLen++] = cell;
         else dirty[this.spatialDirtyRedLen++] = cell;
-        masks[cy] |= 1 << cx;
+        const bit = 1 << cx;
+        masks[cy] |= bit;
+        anyMasks[cy] |= bit;
       }
       next[idx] = prev;
       head[cell] = idx;
       if (u.radius > this.spatialMaxRadius) this.spatialMaxRadius = u.radius;
-      const r = sightRadius(u);
-      if (r > this.spatialMaxSight) this.spatialMaxSight = r;
+      if (u.kind === 'ward') {
+        const r = sightRadius(u);
+        if (r > this.spatialMaxSight) this.spatialMaxSight = r;
+      }
     }
   }
   wave = 0;
@@ -1226,8 +1658,8 @@ export class World {
   }
   unit(id: number): Unit | undefined {
     const pool = this.unitLookup;
-    if (pool && pool.unitsRef === this.units && pool.size === this.units.length)
-      return id >= 0 && id < 65536 ? pool.byIdArr[id] : pool.byId.get(id);
+    if (pool && (this.inStep || (pool.unitsRef === this.units && pool.size === this.units.length)))
+      return this.lookupByIdFast(pool, id);
     for (let i = 0; i < this.units.length; i++) {
       const u = this.units[i];
       if (u.id === id) return u;
@@ -2002,6 +2434,7 @@ export class World {
   }
   step(count = 1): void {
     this.ensureUnitLookup();
+    this.inStep = true;
     try {
       for (let i = 0; i < count && !this.winner; i++) {
         this.spatialValid = false;
@@ -2032,6 +2465,7 @@ export class World {
         }
       }
     } finally {
+      this.inStep = false;
       this.unitLookup = null;
       this.spatialValid = false;
     }
@@ -2040,6 +2474,11 @@ export class World {
     const unseen = this.unseenBeforeHawkshot();
     this.tick++;
     const tick = this.tick;
+    const obj = this.riftObjectives;
+    this.blueDragonSpeedActive =
+      obj !== null && (obj.dragon.stacks.blue.length > 0 || obj.dragon.soulTeam === 'blue');
+    this.redDragonSpeedActive =
+      obj !== null && (obj.dragon.stacks.red.length > 0 || obj.dragon.soulTeam === 'red');
     this.updateExpireState(tick);
     if (this.commands.length) this.updateCommands();
     let waveInterval = this.battlefield.waves.intervalSeconds;
@@ -2068,11 +2507,26 @@ export class World {
     advanceRiftObjectives(this);
     grantRiverSpeed(this);
     this.advanceTeamPlans();
-    this.advanceCinderBurns();
+    if (this.hasCinderBurn) this.advanceCinderBurns();
     advanceScorchclawBurns(this);
-    advanceRoleQuests(this);
+    if (this.battlefield.publicRift && !this.winner && this.needsRoleQuestTick(tick))
+      advanceRoleQuests(this);
     advanceRunes(this);
-    advanceItemRuntime(this);
+    if (this.needsItemRuntimeTick(tick)) {
+      const checkCleaverLiandry = this.hasCleaverOrLiandry;
+      advanceItemRuntime(this);
+      if (checkCleaverLiandry) {
+        let anyCL = false;
+        for (let i = 0; i < this.units.length; i++) {
+          const u = this.units[i];
+          if ((u.cleaverUntilTick !== undefined && u.cleaverUntilTick > 0) || u.liandryBurn !== undefined) {
+            anyCL = true;
+            break;
+          }
+        }
+        this.hasCleaverOrLiandry = anyCL;
+      }
+    }
     advanceMilestone6Champions(this);
     if (!this.unitLookup || this.unitLookup.hasOriginal) {
       const states = this.activeChampionStates();
@@ -2084,6 +2538,40 @@ export class World {
     this.buildSpatialGrid();
     if (this.updateUnitsPhase()) return;
     this.updatePostUnits(unseen);
+  }
+  private needsRoleQuestTick(tick: number): boolean {
+    const states = this.activeChampionStates();
+    const isSec = tick > 0 && tick % 60 === 0;
+    const isSuppGold = tick > 0 && tick % SUPPORT_QUEST_POLICY.passiveGoldPerTickInterval === 0;
+    for (let i = 0; i < states.length; i++) {
+      const q = states[i].roleQuest;
+      if (!q) continue;
+      if (q.role === 'jungle') {
+        const pet = ownedCompanion(this, states[i].id);
+        if (pet && (q.completedTick === null || Math.min(q.target, pet.fed) !== q.progress))
+          return true;
+        continue;
+      }
+      if (q.completedTick !== null) continue;
+      if (q.role === 'support') {
+        if (isSuppGold || (q.charges < SUPPORT_QUEST_POLICY.maxCharges && tick >= q.nextChargeTick))
+          return true;
+      } else if (isSec) {
+        return true;
+      }
+    }
+    return false;
+  }
+  private needsItemRuntimeTick(tick: number): boolean {
+    if (tick % TICK_RATE === 0 || this.hasCleaverOrLiandry) return true;
+    const states = this.activeChampionStates();
+    const potionTick = tick % 15 === 0;
+    for (let i = 0; i < states.length; i++) {
+      const is = states[i].itemState;
+      if (!is) continue;
+      if (is.undoHistory.length > 0 || (potionTick && is.potionEndTick > tick)) return true;
+    }
+    return false;
   }
   private updateExpireState(tick: number): void {
     if (this.teamPlans) {
@@ -2144,38 +2632,61 @@ export class World {
       arr.length = w;
     }
     const units = this.units;
-    for (let i = 0; i < units.length; i++) {
-      const unit = units[i];
-      if (unit.slows.length) {
-        let w = 0;
-        for (let j = 0; j < unit.slows.length; j++)
-          if (unit.slows[j].endTick > tick) unit.slows[w++] = unit.slows[j];
-        unit.slows.length = w;
-      }
-      if (unit.shields.length) {
-        let w = 0;
-        for (let j = 0; j < unit.shields.length; j++)
-          if (unit.shields[j].endTick > tick) unit.shields[w++] = unit.shields[j];
-        unit.shields.length = w;
-      }
-      if (unit.illumination.length) {
-        let w = 0;
-        for (let j = 0; j < unit.illumination.length; j++)
-          if (unit.illumination[j].endTick > tick) unit.illumination[w++] = unit.illumination[j];
-        unit.illumination.length = w;
-      }
+    const statusList =
+      this.nonChampHasTimedEffect || !this.unitLookup ? units : this.unitLookup.champions;
+    const scanningAll = statusList === units;
+    let anyNonChamp = false;
+    for (let i = 0; i < statusList.length; i++) {
+      const unit = statusList[i];
       if (
-        unit.sunlight &&
-        (unit.sunlight.endTick <= tick || !this.championState(unit.sunlight.sourceId))
-      )
-        unit.sunlight = null;
-      if (unit.garenEShreds.length) {
-        let w = 0;
-        for (let j = 0; j < unit.garenEShreds.length; j++)
-          if (unit.garenEShreds[j].endTick > tick) unit.garenEShreds[w++] = unit.garenEShreds[j];
-        unit.garenEShreds.length = w;
+        (unit.slows.length |
+          unit.shields.length |
+          unit.illumination.length |
+          unit.garenEShreds.length) !==
+        0
+      ) {
+        if (unit.slows.length) {
+          let w = 0;
+          for (let j = 0; j < unit.slows.length; j++)
+            if (unit.slows[j].endTick > tick) unit.slows[w++] = unit.slows[j];
+          unit.slows.length = w;
+        }
+        if (unit.shields.length) {
+          let w = 0;
+          for (let j = 0; j < unit.shields.length; j++)
+            if (unit.shields[j].endTick > tick) unit.shields[w++] = unit.shields[j];
+          unit.shields.length = w;
+        }
+        if (unit.illumination.length) {
+          let w = 0;
+          for (let j = 0; j < unit.illumination.length; j++)
+            if (unit.illumination[j].endTick > tick) unit.illumination[w++] = unit.illumination[j];
+          unit.illumination.length = w;
+        }
+        if (unit.garenEShreds.length) {
+          let w = 0;
+          for (let j = 0; j < unit.garenEShreds.length; j++)
+            if (unit.garenEShreds[j].endTick > tick) unit.garenEShreds[w++] = unit.garenEShreds[j];
+          unit.garenEShreds.length = w;
+        }
+        if (
+          scanningAll &&
+          unit.kind !== 'champion' &&
+          (unit.slows.length |
+            unit.shields.length |
+            unit.illumination.length |
+            unit.garenEShreds.length) !==
+            0
+        )
+          anyNonChamp = true;
+      }
+      if (unit.sunlight !== null) {
+        if (unit.sunlight.endTick <= tick || !this.championState(unit.sunlight.sourceId))
+          unit.sunlight = null;
+        else if (scanningAll && unit.kind !== 'champion') anyNonChamp = true;
       }
     }
+    if (scanningAll) this.nonChampHasTimedEffect = anyNonChamp;
     const states = this.activeChampionStates();
     for (let si = 0; si < states.length; si++) {
       const state = states[si];
@@ -2427,10 +2938,12 @@ export class World {
       for (let i = 0; i < arr.length; i++) if (arr[i].endTick > tick) arr[w++] = arr[i];
       arr.length = w;
     }
-    for (let i = 0; i < units.length; i++) {
-      const unit = units[i];
-      unit.previous.x = unit.x;
-      unit.previous.y = unit.y;
+    const mobiles = this.unitLookup ? this.unitLookup.mobiles : units;
+    for (let i = 0; i < mobiles.length; i++) {
+      const unit = mobiles[i];
+      const prev = unit.previous;
+      if (prev.x !== unit.x) prev.x = unit.x;
+      if (prev.y !== unit.y) prev.y = unit.y;
     }
     if (this.singularities.length) {
       for (let i = 0; i < this.singularities.length; i++) {
@@ -2441,17 +2954,23 @@ export class World {
     }
     advanceWards(this);
     // Expiry precedes input acceptance; a finished Charm never leaves a move order behind.
-    if (!this.unitLookup || this.unitLookup.hasAhri) {
-      for (let i = 0; i < units.length; i++) {
-        const u = units[i];
-        if (u.charm && tick >= u.charm.endTick) {
-          endEVisualBuffForTarget(this, u, 'expired');
-          u.charm = null;
-          this.setOrder(u, { type: 'idle' });
+    if ((!this.unitLookup || this.unitLookup.hasAhri) && this.hasActiveCharm) {
+      let anyCharm = false;
+      for (let i = 0; i < mobiles.length; i++) {
+        const u = mobiles[i];
+        if (u.charm) {
+          if (tick >= u.charm.endTick) {
+            endEVisualBuffForTarget(this, u, 'expired');
+            u.charm = null;
+            this.setOrder(u, { type: 'idle' });
+          } else {
+            anyCharm = true;
+          }
         }
       }
-      expireSpiritRushes(this);
+      this.hasActiveCharm = anyCharm;
     }
+    if (!this.unitLookup || this.unitLookup.hasAhri) expireSpiritRushes(this);
   }
   private updateCommands(): void {
     const commands = this.commands.splice(0);
@@ -2541,7 +3060,8 @@ export class World {
   }
   private updateUnitsPhase(): boolean {
     const tick = this.tick;
-    const hasAhri = !this.unitLookup || this.unitLookup.hasAhri;
+    const pool = this.unitLookup;
+    const hasAhri = !pool || pool.hasAhri;
     for (let ui = 0; ui < this.units.length; ui++) {
       const u = this.units[ui];
       if (u.hp <= 0) {
@@ -2550,7 +3070,7 @@ export class World {
       }
       if (u.kind === 'ward') continue;
       if (u.kind !== 'champion') {
-        if (u.structure?.regenPerSecond)
+        if (u.structure !== undefined && u.structure.regenPerSecond && u.hp < u.maxHp)
           u.hp = Math.min(u.maxHp, u.hp + u.structure.regenPerSecond * DT);
         if (u.kind === 'monster' && this.advanceMonster(u)) continue;
         const thinkNow = u.ai && tick >= u.nextThink;
@@ -2569,7 +3089,25 @@ export class World {
           if (u.releaseTick === null) this.advanceCharm(u);
           continue;
         }
-        if (thinkNow) this.think(u);
+        if (u.releaseTick === null && u.order.type === 'idle') {
+          if (u.kind !== 'turret') continue;
+          if (
+            this.spatialValid &&
+            this.spatialMaxRadius <= 250 &&
+            pool &&
+            ui < pool.turretMaskLen
+          ) {
+            const cy0 = pool.turretCy0[ui];
+            if (cy0 >= 0) {
+              const cy1 = pool.turretCy1[ui];
+              const colMask = pool.turretColMask[ui];
+              const anyMasks = u.team === 'blue' ? this.spatialAnyMaskRed : this.spatialAnyMaskBlue;
+              let any = 0;
+              for (let cy = cy0; cy <= cy1; cy++) any |= anyMasks[cy] & colMask;
+              if (any === 0) continue;
+            }
+          }
+        }
         this.advanceUnit(u);
         if (this.winner) {
           this.advanceAttackVisuals();
@@ -2752,25 +3290,32 @@ export class World {
           };
       }
     }
-    const structList = pool ? pool.structures : this.units;
-    for (let i = 0; i < structList.length; i++) {
-      const unit = structList[i];
-      if (!unit.structureKnowledge) continue;
-      const alive = unit.hp > 0;
-      const expectedDeath = alive ? null : unit.deadAt;
-      for (let ti = 0; ti < 2; ti++) {
-        const team = ti === 0 ? 'blue' : 'red';
-        const needsKnowledge = unit.structureKnowledge[team] !== expectedDeath;
-        const needsIdle =
-          !!unit.structureIdle &&
-          alive &&
-          unit.structureIdle.observedStartTicks[team] !== unit.structureIdle.startTick;
-        if (!needsKnowledge && !needsIdle) continue;
-        if (unit.team !== team && !this.visible(unit, team)) continue;
-        unit.structureKnowledge[team] = expectedDeath;
-        if (unit.structureIdle && alive)
-          unit.structureIdle.observedStartTicks[team] = unit.structureIdle.startTick;
+    if (this.hasUnsyncedStructureObs) {
+      let anyUnsynced = false;
+      const structList = pool ? pool.structures : this.units;
+      for (let i = 0; i < structList.length; i++) {
+        const unit = structList[i];
+        if (!unit.structureKnowledge) continue;
+        const alive = unit.hp > 0;
+        const expectedDeath = alive ? null : unit.deadAt;
+        for (let ti = 0; ti < 2; ti++) {
+          const team = ti === 0 ? 'blue' : 'red';
+          const needsKnowledge = unit.structureKnowledge[team] !== expectedDeath;
+          const needsIdle =
+            !!unit.structureIdle &&
+            alive &&
+            unit.structureIdle.observedStartTicks[team] !== unit.structureIdle.startTick;
+          if (!needsKnowledge && !needsIdle) continue;
+          if (unit.team !== team && !this.visible(unit, team)) {
+            anyUnsynced = true;
+            continue;
+          }
+          unit.structureKnowledge[team] = expectedDeath;
+          if (unit.structureIdle && alive)
+            unit.structureIdle.observedStartTicks[team] = unit.structureIdle.startTick;
+        }
       }
+      this.hasUnsyncedStructureObs = anyUnsynced;
     }
     const states = this.activeChampionStates();
     for (let i = 0; i < states.length; i++) {
@@ -2804,7 +3349,7 @@ export class World {
         );
         if (tick >= enlighten.endTick) owner.enlighten = null;
       }
-      const fountain = distance(h, this.battlefield.spawns[h.team]) < 220;
+      const fountain = distanceLt(h, this.battlefield.spawns[h.team], 220);
       const growth = growthAtLevel(owner.level);
       const profile = championProfile(h.champion!);
       h.hp = Math.min(
@@ -2842,24 +3387,29 @@ export class World {
       while (drop < this.events.length && this.events[drop].tick <= cutoff) drop++;
       if (drop > 0) this.events.splice(0, drop);
     }
-    let write = 0;
-    const units = this.units;
-    for (let i = 0; i < units.length; i++) {
-      const u = units[i];
-      if (
-        isStructureKind(u.kind) ||
-        u.deadAt === null ||
-        u.respawnTick !== null ||
-        tick - u.deadAt < (u.corpseLifetimeTicks ?? 4 * TICK_RATE)
-      ) {
-        units[write++] = u;
+    if (tick >= this.nextCorpseExpireTick) {
+      let write = 0;
+      let nextExpire = Infinity;
+      const units = this.units;
+      for (let i = 0; i < units.length; i++) {
+        const u = units[i];
+        if (isStructureKind(u.kind) || u.deadAt === null || u.respawnTick !== null) {
+          units[write++] = u;
+        } else {
+          const exp = u.deadAt + (u.corpseLifetimeTicks ?? 4 * TICK_RATE);
+          if (tick < exp) {
+            units[write++] = u;
+            if (exp < nextExpire) nextExpire = exp;
+          }
+        }
       }
-    }
-    if (write !== units.length) {
-      units.length = write;
-      if (this.unitLookup) {
-        this.unitLookup = null;
-        this.ensureUnitLookup();
+      this.nextCorpseExpireTick = nextExpire;
+      if (write !== units.length) {
+        units.length = write;
+        if (this.unitLookup) {
+          this.unitLookup = null;
+          this.ensureUnitLookup();
+        }
       }
     }
     if (tick % 120 === 0)
@@ -3152,7 +3702,7 @@ export class World {
       if ((sq < r2 * 0.999999 || Math.hypot(dx, dy) <= r) && (a.unobstructed || sight(a, point)))
         return true;
     }
-    if (this.projectiles.length > 0 && (!this.unitLookup || this.unitLookup.hasAshe)) {
+    if (this.hasVisionProjectile && this.projectiles.length > 0 && (!this.unitLookup || this.unitLookup.hasAshe)) {
       for (let i = 0; i < this.projectiles.length; i++) {
         const p = this.projectiles[i];
         if (p.team !== team) continue;
@@ -3295,11 +3845,15 @@ export class World {
     }
   }
   private validTarget(u: Unit, target: Unit | undefined, retainAggro = false): target is Unit {
+    if (!target || target.team === u.team || target.hp <= 0) return false;
     if (
-      !target ||
-      target.team === u.team ||
-      target.hp <= 0 ||
-      !(retainAggro ? this.vulnerable(target) : this.targetable(target)) ||
+      target.kind === 'champion' ||
+      target.kind === 'monster' ||
+      target.structure !== undefined
+    ) {
+      if (!(retainAggro ? this.vulnerable(target) : this.targetable(target))) return false;
+    }
+    if (
       (target.kind === 'ward' && u.kind !== 'champion') ||
       (target.kind === 'monster' &&
         (target.monster.phase === 'returning' ||
@@ -3311,7 +3865,7 @@ export class World {
       return (
         target.kind !== 'monster' &&
         !isStructureKind(target.kind) &&
-        distance(u, target) <= MONSTERS[u.monster.species].policy.sightRadius &&
+        distanceLeq(u, target, MONSTERS[u.monster.species].policy.sightRadius) &&
         this.battlefield.lineOfSight(u, target)
       );
     // O(1) self-sight fast path: an alive non-ward attacker on u.team directly sees
@@ -3327,18 +3881,20 @@ export class World {
         this.tick < target.monster.spawn.startTick + SCUTTLER_POLICY.hiddenTicks
       )
     ) {
-      const r = sightRadius(u);
+      const r = u.kind === 'champion' ? 1300 : 1000;
       const dx = u.x - target.x;
-      const dy = u.y - target.y;
-      if (dx <= r && dx >= -r && dy <= r && dy >= -r) {
-        const sq = dx * dx + dy * dy;
-        const r2 = r * r;
-        if (
-          sq <= r2 * 1.000001 &&
-          (sq < r2 * 0.999999 || Math.hypot(dx, dy) <= r) &&
-          this.battlefield.lineOfSight(u, target)
-        )
-          return true;
+      if (dx <= r && dx >= -r) {
+        const dy = u.y - target.y;
+        if (dy <= r && dy >= -r) {
+          const sq = dx * dx + dy * dy;
+          const r2 = r * r;
+          if (
+            sq <= r2 * 1.000001 &&
+            (sq < r2 * 0.999999 || Math.hypot(dx, dy) <= r) &&
+            this.battlefield.lineOfSight(u, target)
+          )
+            return true;
+        }
       }
     }
     return this.visible(target, u.team);
@@ -3364,24 +3920,55 @@ export class World {
     ) {
       let bestOrder = 0x7fffffff;
       const pool = this.unitLookup;
-      const orderById = pool.orderById;
-      const orderLen = orderById.length;
       const enemyBlue = u.team !== 'blue';
+      const maxRadiusPad = this.spatialMaxRadius + 64;
+      let pad = range + maxRadiusPad;
+      let cx0 = (ux - pad + 8192) >> 9;
+      if (cx0 < 0) cx0 = 0;
+      else if (cx0 > 31) cx0 = 31;
+      let cx1 = (ux + pad + 8192) >> 9;
+      if (cx1 < 0) cx1 = 0;
+      else if (cx1 > 31) cx1 = 31;
+      let cy0 = (uy - pad + 8192) >> 9;
+      if (cy0 < 0) cy0 = 0;
+      else if (cy0 > 31) cy0 = 31;
+      let cy1 = (uy + pad + 8192) >> 9;
+      if (cy1 < 0) cy1 = 0;
+      else if (cy1 > 31) cy1 = 31;
+      let colMask = ((cx1 === 31 ? -1 : (1 << (cx1 + 1)) - 1) & ~((1 << cx0) - 1)) >>> 0;
+      const anyRowMasks = enemyBlue ? this.spatialAnyMaskBlue : this.spatialAnyMaskRed;
+      const cRowMasks = enemyBlue ? this.spatialChampMaskBlue : this.spatialChampMaskRed;
+      let anyBits = 0;
+      let champBits = 0;
+      for (let cy = cy0; cy <= cy1; cy++) {
+        anyBits |= anyRowMasks[cy] & colMask;
+        champBits |= cRowMasks[cy] & colMask;
+      }
+      if (anyBits === 0) return undefined;
       const head = enemyBlue ? this.spatialHeadBlue : this.spatialHeadRed;
       const next = enemyBlue ? this.spatialNextBlue : this.spatialNextRed;
       const enemyUnits = enemyBlue ? pool.blue : pool.red;
+      const enemyOrder = enemyBlue ? pool.blueOrder : pool.redOrder;
       const rowMasks = enemyBlue ? this.spatialMaskBlue : this.spatialMaskRed;
-      const maxRadiusPad = this.spatialMaxRadius + 64;
-      const ucx = this.spatialCoord(ux);
-      const ucy = this.spatialCoord(uy);
+      const hasWards = !isChampion && pool.wards.length > 0;
+      const sight = this.battlefield.lineOfSight;
+      const canSelfSee = u.hp > 0 && u.kind !== 'ward';
+      const selfSightR = isChampion ? 1300 : 1000;
+      const selfSightR2Low = selfSightR * selfSightR * 0.999999;
+      let ucx = (ux + 8192) >> 9;
+      if (ucx < 0) ucx = 0;
+      else if (ucx > 31) ucx = 31;
+      let ucy = (uy + 8192) >> 9;
+      if (ucy < 0) ucy = 0;
+      else if (ucy > 31) ucy = 31;
       // Visit u's own cell first so nearby lane targets immediately tighten bestDistance
       // (and for non-champions, skip distant enemy champions entirely via the +300 score penalty).
       if ((rowMasks[ucy] & (1 << ucx)) !== 0) {
         for (let idx = head[(ucy << 5) | ucx]; idx !== -1; idx = next[idx]) {
           const target = enemyUnits[idx];
-          if (target.hp <= 0 || target.kind === 'dummy' || (!isChampion && target.kind === 'ward'))
-            continue;
-          const limit = range + target.radius;
+          if (target.hp <= 0 || (hasWards && target.kind === 'ward')) continue;
+          const tr = target.radius;
+          const limit = range + tr;
           const dx = target.x - ux;
           if (dx >= limit || dx <= -limit) continue;
           const dy = target.y - uy;
@@ -3389,64 +3976,111 @@ export class World {
           const sq = dx * dx + dy * dy;
           if (sq > limit * limit * 1.000001) continue;
           if (bestDistance < Infinity) {
-            const bLim = bestDistance + target.radius;
+            const bLim = bestDistance + tr;
             if (bLim < 0 || (bLim === 0 && sq > 0) || sq > bLim * bLim * 1.000001) continue;
           }
-          const d = Math.hypot(dx, dy) - target.radius;
-          if (d < range && d <= bestDistance) {
-            const id = target.id;
-            const ord = id >= 0 && id < orderLen ? orderById[id] : this.units.indexOf(target);
+          const approx = Math.sqrt(sq) - tr;
+          if (approx > range + 1e-9 || approx > bestDistance + 1e-9) continue;
+          const ord = enemyOrder[idx];
+          let d: number;
+          if (approx < range - 1e-9 && approx < bestDistance - 1e-9) {
+            if (target.structure !== undefined && !this.vulnerable(target)) continue;
+            const seen =
+              canSelfSee && target.kind !== 'ward' && sq < selfSightR2Low && sight(u, target)
+                ? true
+                : this.visible(target, u.team);
+            if (!seen || (accept && !accept(target))) continue;
+            d = Math.hypot(dx, dy) - tr;
+          } else {
+            d = Math.hypot(dx, dy) - tr;
             if (
-              (d < bestDistance || (best !== undefined && ord < bestOrder)) &&
-              this.validTarget(u, target) &&
-              (!accept || accept(target))
-            ) {
-              bestDistance = d;
-              best = target;
-              bestOrder = ord;
-            }
+              !(d < range && (d < bestDistance || (d === bestDistance && best !== undefined && ord < bestOrder)))
+            )
+              continue;
+            if (target.structure !== undefined && !this.vulnerable(target)) continue;
+            const seen =
+              canSelfSee && target.kind !== 'ward' && sq < selfSightR2Low && sight(u, target)
+                ? true
+                : this.visible(target, u.team);
+            if (!seen || (accept && !accept(target))) continue;
           }
+          bestDistance = d;
+          best = target;
+          bestOrder = ord;
         }
       }
-      const enemyChamps = enemyBlue ? pool.blueChampions : pool.redChampions;
       const champPenalty = isChampion ? 0 : 300;
-      for (let i = 0; i < enemyChamps.length; i++) {
-        const target = enemyChamps[i];
-        if (target.hp <= 0) continue;
-        const limit = range + target.radius;
-        const dx = target.x - ux;
-        if (dx >= limit || dx <= -limit) continue;
-        const dy = target.y - uy;
-        if (dy >= limit || dy <= -limit) continue;
-        const sq = dx * dx + dy * dy;
-        if (sq > limit * limit * 1.000001) continue;
-        if (bestDistance < Infinity) {
-          const bLim = bestDistance - champPenalty + target.radius;
-          if (bLim < 0 || (bLim === 0 && sq > 0) || sq > bLim * bLim * 1.000001) continue;
-        }
-        const d = Math.hypot(dx, dy) - target.radius;
-        const score = d + champPenalty;
-        if (d < range && score <= bestDistance) {
-          const id = target.id;
-          const ord = id >= 0 && id < orderLen ? orderById[id] : this.units.indexOf(target);
-          if (
-            (score < bestDistance || (best !== undefined && ord < bestOrder)) &&
-            this.validTarget(u, target) &&
-            (!accept || accept(target))
-          ) {
-            bestDistance = score;
-            best = target;
-            bestOrder = ord;
+      if (champBits !== 0 && (isChampion || bestDistance >= champPenalty - pool.maxChampRadius)) {
+        const enemyChamps = enemyBlue ? pool.blueChampions : pool.redChampions;
+        const enemyChampOrder = enemyBlue ? pool.blueChampOrder : pool.redChampOrder;
+        for (let i = 0; i < enemyChamps.length; i++) {
+          const target = enemyChamps[i];
+          if (target.hp <= 0) continue;
+          const tr = target.radius;
+          const limit = range + tr;
+          const dx = target.x - ux;
+          if (dx >= limit || dx <= -limit) continue;
+          const dy = target.y - uy;
+          if (dy >= limit || dy <= -limit) continue;
+          const sq = dx * dx + dy * dy;
+          if (sq > limit * limit * 1.000001) continue;
+          if (bestDistance < Infinity) {
+            const bLim = bestDistance - champPenalty + tr;
+            if (bLim < 0 || (bLim === 0 && sq > 0) || sq > bLim * bLim * 1.000001) continue;
           }
+          const approx = Math.sqrt(sq) - tr;
+          const approxScore = approx + champPenalty;
+          if (approx > range + 1e-9 || approxScore > bestDistance + 1e-9) continue;
+          const ord = enemyChampOrder[i];
+          let score: number;
+          if (approx < range - 1e-9 && approxScore < bestDistance - 1e-9) {
+            if (!this.targetable(target)) continue;
+            const seen =
+              canSelfSee && sq < selfSightR2Low && sight(u, target)
+                ? true
+                : this.visible(target, u.team);
+            if (!seen || (accept && !accept(target))) continue;
+            score = Math.hypot(dx, dy) - tr + champPenalty;
+          } else {
+            const d = Math.hypot(dx, dy) - tr;
+            score = d + champPenalty;
+            if (
+              !(
+                d < range &&
+                (score < bestDistance ||
+                  (score === bestDistance && best !== undefined && ord < bestOrder))
+              )
+            )
+              continue;
+            if (!this.targetable(target)) continue;
+            const seen =
+              canSelfSee && sq < selfSightR2Low && sight(u, target)
+                ? true
+                : this.visible(target, u.team);
+            if (!seen || (accept && !accept(target))) continue;
+          }
+          bestDistance = score;
+          best = target;
+          bestOrder = ord;
         }
       }
       let effectiveRange = bestDistance < range ? (bestDistance > 0 ? bestDistance : 0) : range;
-      let pad = effectiveRange + maxRadiusPad;
-      let cx0 = this.spatialCoord(ux - pad);
-      let cx1 = this.spatialCoord(ux + pad);
-      let cy0 = this.spatialCoord(uy - pad);
-      let cy1 = this.spatialCoord(uy + pad);
-      let colMask = ((cx1 === 31 ? -1 : (1 << (cx1 + 1)) - 1) & ~((1 << cx0) - 1)) >>> 0;
+      if (effectiveRange < range) {
+        pad = effectiveRange + maxRadiusPad;
+        cx0 = (ux - pad + 8192) >> 9;
+        if (cx0 < 0) cx0 = 0;
+        else if (cx0 > 31) cx0 = 31;
+        cx1 = (ux + pad + 8192) >> 9;
+        if (cx1 < 0) cx1 = 0;
+        else if (cx1 > 31) cx1 = 31;
+        cy0 = (uy - pad + 8192) >> 9;
+        if (cy0 < 0) cy0 = 0;
+        else if (cy0 > 31) cy0 = 31;
+        cy1 = (uy + pad + 8192) >> 9;
+        if (cy1 < 0) cy1 = 0;
+        else if (cy1 > 31) cy1 = 31;
+        colMask = ((cx1 === 31 ? -1 : (1 << (cx1 + 1)) - 1) & ~((1 << cx0) - 1)) >>> 0;
+      }
       const ucxBit = 1 << ucx;
       for (let cy = cy0; cy <= cy1; cy++) {
         let bits = rowMasks[cy] & colMask;
@@ -3459,9 +4093,9 @@ export class World {
           bits ^= lsb;
           for (let idx = head[row | cx]; idx !== -1; idx = next[idx]) {
             const target = enemyUnits[idx];
-            if (target.hp <= 0 || target.kind === 'dummy' || (!isChampion && target.kind === 'ward'))
-              continue;
-            const limit = range + target.radius;
+            if (target.hp <= 0 || (hasWards && target.kind === 'ward')) continue;
+            const tr = target.radius;
+            const limit = range + tr;
             const dx = target.x - ux;
             if (dx >= limit || dx <= -limit) continue;
             const dy = target.y - uy;
@@ -3469,32 +4103,55 @@ export class World {
             const sq = dx * dx + dy * dy;
             if (sq > limit * limit * 1.000001) continue;
             if (bestDistance < Infinity) {
-              const bLim = bestDistance + target.radius;
+              const bLim = bestDistance + tr;
               if (bLim < 0 || (bLim === 0 && sq > 0) || sq > bLim * bLim * 1.000001) continue;
             }
-            const d = Math.hypot(dx, dy) - target.radius;
-            if (d < range && d <= bestDistance) {
-              const id = target.id;
-              const ord = id >= 0 && id < orderLen ? orderById[id] : this.units.indexOf(target);
+            const approx = Math.sqrt(sq) - tr;
+            if (approx > range + 1e-9 || approx > bestDistance + 1e-9) continue;
+            const ord = enemyOrder[idx];
+            let d: number;
+            if (approx < range - 1e-9 && approx < bestDistance - 1e-9) {
+              if (target.structure !== undefined && !this.vulnerable(target)) continue;
+              const seen =
+                canSelfSee && target.kind !== 'ward' && sq < selfSightR2Low && sight(u, target)
+                  ? true
+                  : this.visible(target, u.team);
+              if (!seen || (accept && !accept(target))) continue;
+              d = Math.hypot(dx, dy) - tr;
+            } else {
+              d = Math.hypot(dx, dy) - tr;
               if (
-                (d < bestDistance || (best !== undefined && ord < bestOrder)) &&
-                this.validTarget(u, target) &&
-                (!accept || accept(target))
-              ) {
-                bestDistance = d;
-                best = target;
-                bestOrder = ord;
-                const nextEff = bestDistance > 0 ? bestDistance : 0;
-                if (nextEff < effectiveRange) {
-                  effectiveRange = nextEff;
-                  pad = effectiveRange + maxRadiusPad;
-                  cx0 = this.spatialCoord(ux - pad);
-                  cx1 = this.spatialCoord(ux + pad);
-                  cy1 = this.spatialCoord(uy + pad);
-                  colMask = ((cx1 === 31 ? -1 : (1 << (cx1 + 1)) - 1) & ~((1 << cx0) - 1)) >>> 0;
-                  bits &= colMask;
-                }
-              }
+                !(
+                  d < range &&
+                  (d < bestDistance || (d === bestDistance && best !== undefined && ord < bestOrder))
+                )
+              )
+                continue;
+              if (target.structure !== undefined && !this.vulnerable(target)) continue;
+              const seen =
+                canSelfSee && target.kind !== 'ward' && sq < selfSightR2Low && sight(u, target)
+                  ? true
+                  : this.visible(target, u.team);
+              if (!seen || (accept && !accept(target))) continue;
+            }
+            bestDistance = d;
+            best = target;
+            bestOrder = ord;
+            const nextEff = bestDistance > 0 ? bestDistance : 0;
+            if (nextEff < effectiveRange) {
+              effectiveRange = nextEff;
+              pad = effectiveRange + maxRadiusPad;
+              cx0 = (ux - pad + 8192) >> 9;
+              if (cx0 < 0) cx0 = 0;
+              else if (cx0 > 31) cx0 = 31;
+              cx1 = (ux + pad + 8192) >> 9;
+              if (cx1 < 0) cx1 = 0;
+              else if (cx1 > 31) cx1 = 31;
+              cy1 = (uy + pad + 8192) >> 9;
+              if (cy1 < 0) cy1 = 0;
+              else if (cy1 > 31) cy1 = 31;
+              colMask = ((cx1 === 31 ? -1 : (1 << (cx1 + 1)) - 1) & ~((1 << cx0) - 1)) >>> 0;
+              bits &= colMask;
             }
           }
         }
@@ -5331,53 +5988,75 @@ export class World {
     const point = this.battlefield.reachable(goal.point, u.radius, u.team);
     // Never use a hidden tower's actual health to remove a remembered hazard.
     let path =
-      u.order.type === 'move' && distance(u.order.point, point) < 50 && u.path.length
+      u.order.type === 'move' && distanceLt(u.order.point, point, 50) && u.path.length
         ? u.path
         : this.battlefield.findPath(u, point, u.radius, u.team);
-    if (!path.length && distance(u, point) > 200) return false;
-    const hazards = this.knownTeamTowers(u.team)
-      .filter((t) => {
-        const cover =
-          goal.kind !== 'gank' &&
-          this.units.some(
-            (m) =>
-              m.team === u.team &&
-              isLaneMinionKind(m.kind) &&
-              this.alive(m) &&
-              distance(m, t) <= t.range + m.radius
-          );
-        return !cover;
-      })
-      .map((t) => ({
-        x: t.x,
-        y: t.y,
-        radius: t.range + u.radius + BOT_TEAM_POLICY.towerMargin,
-      }));
+    if (!path.length && distanceGt(u, point, 200)) return false;
+    const pool = this.unitLookup;
+    const structs = pool ? pool.structures : this.units;
+    const allyUnits = pool ? (u.team === 'blue' ? pool.blue : pool.red) : this.units;
+    const hazards: { x: number; y: number; radius: number }[] = [];
+    const checkCover = goal.kind !== 'gank';
+    const marginPad = u.radius + BOT_TEAM_POLICY.towerMargin;
+    for (let i = 0; i < structs.length; i++) {
+      const t = structs[i];
+      if (
+        t.kind !== 'turret' ||
+        t.team === u.team ||
+        !(t.structureKnowledge
+          ? !this.knownStructureDestroyedForPlans(t, u.team)
+          : this.visible(t, u.team) && t.hp > 0)
+      )
+        continue;
+      let covered = false;
+      if (checkCover) {
+        for (let j = 0; j < allyUnits.length; j++) {
+          const m = allyUnits[j];
+          if (
+            m.hp > 0 &&
+            m.team === u.team &&
+            isLaneMinionKind(m.kind) &&
+            distanceLeq(m, t, t.range + m.radius)
+          ) {
+            covered = true;
+            break;
+          }
+        }
+      }
+      if (!covered) hazards.push({ x: t.x, y: t.y, radius: t.range + marginPad });
+    }
     const unsafe = (candidate: Vec2[]) => {
-      const route = [u, ...candidate, point];
-      return hazards.some((t) =>
-        route.some((b, i) => i > 0 && segmentDistance(t, route[i - 1], b) < t.radius)
-      );
+      for (let hi = 0; hi < hazards.length; hi++) {
+        const t = hazards[hi];
+        let prev: Vec2 = u;
+        for (let ci = 0; ci < candidate.length; ci++) {
+          const cur = candidate[ci];
+          if (segmentDistance(t, prev, cur) < t.radius) return true;
+          prev = cur;
+        }
+        if (segmentDistance(t, prev, point) < t.radius) return true;
+      }
+      return false;
     };
-    const detour = unsafe(path);
+    const detour = hazards.length > 0 && unsafe(path);
     if (detour) {
       path = this.battlefield.findPath(u, point, u.radius, u.team, hazards);
       // A terrain implementation may omit exclusions or stop in a disconnected
       // component. Only a complete, independently checked route can replace a veto.
-      if (!path.length || distance(path.at(-1)!, point) > 0.01 || unsafe(path)) return false;
-      const route = [u, ...path];
-      if (
-        route.some(
-          (b, i) => i > 0 && !this.battlefield.lineWalkable(route[i - 1], b, u.radius, u.team)
-        )
-      )
+      if (!path.length || distanceGt(path[path.length - 1], point, 0.01) || unsafe(path))
         return false;
+      let prev: Vec2 = u;
+      for (let ci = 0; ci < path.length; ci++) {
+        const cur = path[ci];
+        if (!this.battlefield.lineWalkable(prev, cur, u.radius, u.team)) return false;
+        prev = cur;
+      }
     }
-    if (distance(u, point) <= 200) {
+    if (distanceLeq(u, point, 200)) {
       if (u.order.type !== 'idle') this.setOrder(u, { type: 'idle' });
       return true;
     }
-    if (u.order.type !== 'move' || distance(u.order.point, point) > 50)
+    if (u.order.type !== 'move' || distanceGt(u.order.point, point, 50))
       this.setOrder(u, { type: 'move', point: { x: point.x, y: point.y } });
     if (detour) {
       // Keep the validated route in the existing saved movement fields. Letting
@@ -6350,7 +7029,7 @@ export class World {
       const ordered = this.unit(u.order.target);
       target =
         this.validTarget(u, ordered) &&
-        (u.kind !== 'turret' || distance(u, ordered!) <= u.range + ordered!.radius)
+        (u.kind !== 'turret' || distanceLeq(u, ordered!, u.range + ordered!.radius))
           ? ordered
           : undefined;
       if (!target) {
@@ -6363,10 +7042,12 @@ export class World {
       target = this.nearest(u, u.kind === 'turret' ? u.range : 650);
     else target = undefined;
     if (target) {
-      const inRange =
-        distance(u, target) <=
+      const inRange = distanceLeq(
+        u,
+        target,
         (state?.garenE ? 100 : u.champion === 'leona' ? this.attackRange(u) : u.range) +
-          target.radius;
+          target.radius
+      );
       if (inRange) {
         u.facing = Math.atan2(target.x - u.x, target.y - u.y);
         if (state?.garenE) return;
@@ -6460,21 +7141,21 @@ export class World {
       if (u.kind !== 'turret') this.move(u, target);
     } else if (u.order.type === 'move' || u.order.type === 'attackMove') {
       this.move(u, u.order.point);
-      if (u.order.type === 'move' && u.pathDestination && distance(u, u.pathDestination) < 3)
+      if (u.order.type === 'move' && u.pathDestination && distanceLt(u, u.pathDestination, 3))
         this.setOrder(u, { type: 'idle' });
       else if (
         u.order.type === 'attackMove' &&
         u.lane !== null &&
         u.pathDestination &&
-        distance(u, u.pathDestination) < 3 &&
-        distance(u.pathDestination, u.order.point) < 150
+        distanceLt(u, u.pathDestination, 3) &&
+        distanceLt(u.pathDestination, u.order.point, 150)
       ) {
         const lane = this.battlefield.lanes[u.lane];
         const next = u.laneWaypoint + (u.team === 'blue' ? 1 : -1);
         if (next >= 0 && next < lane.points.length) {
           u.laneWaypoint = next;
           this.setOrder(u, { type: 'attackMove', point: lane.points[next] });
-        } else if (distance(u.order.point, lane.spawns[u.team === 'blue' ? 'red' : 'blue']) > 1) {
+        } else if (distanceGt(u.order.point, lane.spawns[u.team === 'blue' ? 'red' : 'blue'], 1)) {
           this.setOrder(u, {
             type: 'attackMove',
             point: lane.spawns[u.team === 'blue' ? 'red' : 'blue'],
@@ -6639,9 +7320,23 @@ export class World {
       }
     }
     if (!u.path.length) return;
-    let remaining = this.movementSpeed(u) * DT;
+    const tick = this.tick;
     const isChamp = u.kind === 'champion';
+    const speed =
+      !isChamp &&
+      !(u.team === 'blue' ? this.blueDragonSpeedActive : u.team === 'red' ? this.redDragonSpeedActive : false) &&
+      u.slowUntil <= tick &&
+      u.charm === null &&
+      u.criticalSlow === null &&
+      u.slows.length === 0 &&
+      u.summonerHealSpeedUntil <= tick
+        ? u.speed
+        : this.movementSpeed(u);
+    let remaining = speed * DT;
     const state = isChamp ? this.championStateOf(u) : undefined;
+    let moved = false;
+    let lastDirX = 0,
+      lastDirY = 0;
     while (u.path.length && remaining > 0) {
       const waypoint = u.path[0];
       const dx = waypoint.x - u.x;
@@ -6658,7 +7353,9 @@ export class World {
       if (isChamp) this.finishAttackPresentation(u, 'action');
       u.x += dirX * amount;
       u.y += dirY * amount;
-      u.facing = Math.atan2(dirX, dirY);
+      moved = true;
+      lastDirX = dirX;
+      lastDirY = dirY;
       remaining -= amount;
       if (amount === d) {
         u.x = waypoint.x;
@@ -6666,15 +7363,22 @@ export class World {
         u.path.shift();
       }
     }
+    if (moved) u.facing = Math.atan2(lastDirX, lastDirY);
   }
   movementSpeed(u: Unit): number {
     if (u.kind !== 'champion') {
       const tick = this.tick;
-      const obj = this.riftObjectives;
       const hasDragon =
-        obj !== null &&
-        u.team !== 'neutral' &&
-        (obj.dragon.stacks[u.team].length > 0 || obj.dragon.soulTeam === u.team);
+        this.inStep
+          ? u.team === 'blue'
+            ? this.blueDragonSpeedActive
+            : u.team === 'red'
+              ? this.redDragonSpeedActive
+              : false
+          : this.riftObjectives !== null &&
+            u.team !== 'neutral' &&
+            (this.riftObjectives.dragon.stacks[u.team].length > 0 ||
+              this.riftObjectives.dragon.soulTeam === u.team);
       const slowed =
         u.slowUntil > tick ||
         (u.charm !== null && u.charm.endTick > tick) ||
@@ -6892,6 +7596,7 @@ export class World {
     this.interruptPerseverance(source, target);
     if (index === -1) target.slows.push(effect);
     else target.slows[index] = effect;
+    if (target.kind !== 'champion') this.nonChampHasTimedEffect = true;
     return true;
   }
   /** Local tenacity policy: sample at application, with a 0.3s floor that
@@ -6944,6 +7649,7 @@ export class World {
       endTick: this.tick + sampled,
       tenacityApplied: sampled !== duration,
     };
+    this.hasActiveCharm = true;
     const channelOwner = this.championState(target.id);
     if (channelOwner) finishMeditate(channelOwner, this, target, 'control');
     this.setOrder(target, { type: 'idle' });
@@ -7413,18 +8119,44 @@ export class World {
       }
     }
   }
+  private static exactLoopTime(seconds: number, length: number, f32Exact: boolean): number {
+    if (!(length > 0)) return 0;
+    if (seconds < length) return seconds;
+    if (f32Exact) {
+      const k = Math.floor(seconds / length);
+      if (k < 536870912) {
+        let r = seconds - k * length;
+        if (r < 0) r += length;
+        else if (r >= length) r -= length;
+        return r;
+      }
+    }
+    return seconds % length;
+  }
   private advanceAnimationClocks(): void {
     const tick = this.tick;
-    const units = this.units;
-    const unitStats = this.battlefield.unitStats;
-    const obj = this.riftObjectives;
-    const blueDragon =
-      obj !== null && (obj.dragon.stacks.blue.length > 0 || obj.dragon.soulTeam === 'blue');
-    const redDragon =
-      obj !== null && (obj.dragon.stacks.red.length > 0 || obj.dragon.soulTeam === 'red');
-    for (let i = 0; i < units.length; i++) {
-      const unit = units[i];
-      if (isStructureKind(unit.kind) || unit.kind === 'ward') continue;
+    const pool = this.unitLookup;
+    const list = pool ? pool.mobiles : this.units;
+    const mobileDurations = pool ? pool.mobileDurations : null;
+    const mobileNominalSpeed = pool ? pool.mobileNominalSpeed : null;
+    const mobileKindCode = pool ? pool.mobileKindCode : null;
+    const mobileIdleLen = pool ? pool.mobileIdleLen : null;
+    const mobileRunLen = pool ? pool.mobileRunLen : null;
+    const mobileAttack1Len = pool ? pool.mobileAttack1Len : null;
+    const mobileDeathLen = pool ? pool.mobileDeathLen : null;
+    const mobileF32Mask = pool ? pool.mobileF32Mask : null;
+    const blueDragon = this.blueDragonSpeedActive;
+    const redDragon = this.redDragonSpeedActive;
+    for (let i = 0; i < list.length; i++) {
+      const unit = list[i];
+      if (!pool && (isStructureKind(unit.kind) || unit.kind === 'ward')) continue;
+      const kindCode = mobileKindCode
+        ? mobileKindCode[i]
+        : isLaneMinionKind(unit.kind)
+          ? 0
+          : unit.kind === 'monster' && unit.monster.species !== 'scuttler'
+            ? 1
+            : 2;
       const mobileAlive = unit.hp > 0;
       let moving = false;
       if (mobileAlive) {
@@ -7436,40 +8168,29 @@ export class World {
         }
       }
       // Exact IEEE-754 fast path for non-champion corpses (lane minions & non-scuttler monsters).
-      if (
-        !mobileAlive &&
-        unit.deadAt !== null &&
-        !unit.champion &&
-        !(unit.kind === 'monster' && unit.monster.species === 'scuttler')
-      ) {
+      if (!mobileAlive && unit.deadAt !== null && kindCode <= 1) {
         unit.runClock = null;
         unit.idleClock = null;
-        const durations = mobileClipDurations(unit);
-        if (durations) {
-          const tl = unit.animationTimeline;
-          const length = durations.death;
-          if (
-            tl !== null &&
-            tl.primary.clip === 'death' &&
-            tl.primary.kind !== 'spawn' &&
-            Number.isFinite(length) &&
-            length >= 0
-          ) {
-            tl.tick = tick;
-            if (tl.transition !== null && tick - 1 >= tl.transition.startTick + ANIMATION_FADE_TICKS)
-              tl.transition = null;
-            const time = Math.max(0, (tick - unit.deadAt) / TICK_RATE);
-            const clamped = time > 0 ? time : 0;
-            const p = tl.primary;
-            p.kind = 'death';
-            p.clip = 'death';
-            p.time = clamped < length ? clamped : length;
-            p.rate = 1;
-            p.loop = false;
-            p.unclampedTime = clamped;
-            p.cut = false;
-            p.settled = time >= 0.08;
-          } else {
+        const tl = unit.animationTimeline;
+        const length = mobileDeathLen ? mobileDeathLen[i] : (mobileClipDurations(unit)?.death ?? -1);
+        if (tl !== null && tl.primary.clip === 'death' && tl.primary.kind !== 'spawn' && length >= 0) {
+          tl.tick = tick;
+          if (tl.transition !== null && tick - 1 >= tl.transition.startTick + ANIMATION_FADE_TICKS)
+            tl.transition = null;
+          const dt = tick - unit.deadAt;
+          const time = dt > 0 ? dt / TICK_RATE : 0;
+          const p = tl.primary;
+          p.kind = 'death';
+          p.clip = 'death';
+          p.time = time < length ? time : length;
+          p.rate = 1;
+          p.loop = false;
+          p.unclampedTime = time;
+          p.cut = false;
+          p.settled = dt >= 5;
+        } else {
+          const durations = mobileDurations ? mobileDurations[i] : mobileClipDurations(unit);
+          if (durations) {
             mobilePose(unit, undefined, tick, 1, durations, 0, false, SCRATCH_MOBILE_POSE);
             unit.animationTimeline = advanceAnimationTimelineInPlace(
               tl,
@@ -7482,15 +8203,13 @@ export class World {
         continue;
       }
       // Exact IEEE-754 fast path for alive lane minions (run, idle1, and standard attack1).
-      if (mobileAlive && unit.deadAt === null && isLaneMinionKind(unit.kind)) {
+      if (mobileAlive && unit.deadAt === null && kindCode === 0) {
         const cycle = unit.attackCycle;
         const attacking = cycle !== null && tick < cycle.endTick;
         if (moving || !attacking) {
           let clock: { startTick: number; previous: number; current: number };
           if (moving) {
-            const nominal =
-              (unit.team !== 'neutral' ? unitStats?.[unit.kind]?.[unit.team]?.speed : undefined) ??
-              325;
+            const nominal = mobileNominalSpeed ? mobileNominalSpeed[i] : this.nominalSpeedOf(unit);
             const teamDragon =
               unit.team === 'blue' ? blueDragon : unit.team === 'red' ? redDragon : false;
             const moveSpeed =
@@ -7514,29 +8233,33 @@ export class World {
             clock.current += DT;
             unit.idleClock = clock;
           }
-          const durations = mobileClipDurations(unit);
-          if (durations) {
-            const clip = moving ? 'run' : 'idle1';
-            const tl = unit.animationTimeline;
-            const length = durations[clip];
-            if (tl !== null && tl.primary.clip === clip && Number.isFinite(length) && length >= 0) {
-              tl.tick = tick;
-              if (
-                tl.transition !== null &&
-                tick - 1 >= tl.transition.startTick + ANIMATION_FADE_TICKS
-              )
-                tl.transition = null;
-              const seconds = clock.previous + (clock.current - clock.previous) * 1;
-              const p = tl.primary;
-              p.kind = moving ? 'run' : 'idle';
-              p.clip = clip;
-              p.time = length > 0 ? seconds % length : 0;
-              p.rate = moving ? (clock.current - clock.previous) * TICK_RATE : 1;
-              p.loop = true;
-              p.unclampedTime = seconds;
-              p.cut = false;
-              p.settled = (tick - clock.startTick + 1) / TICK_RATE >= 0.08;
-            } else {
+          const clip = moving ? 'run' : 'idle1';
+          const tl = unit.animationTimeline;
+          const length = mobileIdleLen
+            ? moving
+              ? mobileRunLen![i]
+              : mobileIdleLen[i]
+            : (mobileClipDurations(unit)?.[clip] ?? -1);
+          if (tl !== null && tl.primary.clip === clip && length >= 0) {
+            tl.tick = tick;
+            if (tl.transition !== null && tick - 1 >= tl.transition.startTick + ANIMATION_FADE_TICKS)
+              tl.transition = null;
+            const seconds = clock.previous + (clock.current - clock.previous);
+            const f32Exact = mobileF32Mask
+              ? ((mobileF32Mask[i] & (moving ? 2 : 1)) !== 0)
+              : Math.fround(length) === length;
+            const p = tl.primary;
+            p.kind = moving ? 'run' : 'idle';
+            p.clip = clip;
+            p.time = World.exactLoopTime(seconds, length, f32Exact);
+            p.rate = moving ? (clock.current - clock.previous) * TICK_RATE : 1;
+            p.loop = true;
+            p.unclampedTime = seconds;
+            p.cut = false;
+            p.settled = tick - clock.startTick + 1 >= 5;
+          } else {
+            const durations = mobileDurations ? mobileDurations[i] : mobileClipDurations(unit);
+            if (durations) {
               mobilePose(unit, undefined, tick, 1, durations, 0, moving, SCRATCH_MOBILE_POSE);
               unit.animationTimeline = advanceAnimationTimelineInPlace(
                 tl,
@@ -7555,36 +8278,31 @@ export class World {
         ) {
           unit.runClock = null;
           unit.idleClock = null;
-          const durations = mobileClipDurations(unit);
-          if (durations) {
-            const tl = unit.animationTimeline;
-            const length = durations.attack1;
-            if (
-              tl !== null &&
-              tl.primary.clip === 'attack1' &&
-              Number.isFinite(length) &&
-              length >= 0
-            ) {
-              tl.tick = tick;
-              if (
-                tl.transition !== null &&
-                tick - 1 >= tl.transition.startTick + ANIMATION_FADE_TICKS
-              )
-                tl.transition = null;
-              const rate = length / ((cycle.endTick - cycle.startTick) / TICK_RATE);
-              const age = Math.max(0, (tick - cycle.startTick) / TICK_RATE);
-              const time = age * rate;
-              const clamped = time > 0 ? time : 0;
-              const p = tl.primary;
-              p.kind = 'attack';
-              p.clip = 'attack1';
-              p.time = clamped < length ? clamped : length;
-              p.rate = rate;
-              p.loop = false;
-              p.unclampedTime = clamped;
-              p.cut = false;
-              p.settled = age >= 0.08;
-            } else {
+          const tl = unit.animationTimeline;
+          const length = mobileAttack1Len
+            ? mobileAttack1Len[i]
+            : (mobileClipDurations(unit)?.attack1 ?? -1);
+          if (tl !== null && tl.primary.clip === 'attack1' && length >= 0) {
+            tl.tick = tick;
+            if (tl.transition !== null && tick - 1 >= tl.transition.startTick + ANIMATION_FADE_TICKS)
+              tl.transition = null;
+            const rate = length / ((cycle.endTick - cycle.startTick) / TICK_RATE);
+            const dt = tick - cycle.startTick;
+            const age = dt > 0 ? dt / TICK_RATE : 0;
+            const time = age * rate;
+            const clamped = time > 0 ? time : 0;
+            const p = tl.primary;
+            p.kind = 'attack';
+            p.clip = 'attack1';
+            p.time = clamped < length ? clamped : length;
+            p.rate = rate;
+            p.loop = false;
+            p.unclampedTime = clamped;
+            p.cut = false;
+            p.settled = dt >= 5;
+          } else {
+            const durations = mobileDurations ? mobileDurations[i] : mobileClipDurations(unit);
+            if (durations) {
               mobilePose(unit, undefined, tick, 1, durations, 0, false, SCRATCH_MOBILE_POSE);
               unit.animationTimeline = advanceAnimationTimelineInPlace(
                 tl,
@@ -7601,14 +8319,15 @@ export class World {
       if (
         mobileAlive &&
         unit.deadAt === null &&
-        unit.kind === 'monster' &&
-        unit.monster.species !== 'scuttler' &&
-        !unit.monster.spawn &&
+        kindCode === 1 &&
+        !unit.monster!.spawn &&
         (moving || unit.attackCycle === null || tick >= unit.attackCycle.endTick)
       ) {
         let clock: { startTick: number; previous: number; current: number };
         if (moving) {
-          const nominal = MONSTERS[unit.monster.species].stats.speed;
+          const nominal = mobileNominalSpeed
+            ? mobileNominalSpeed[i]
+            : MONSTERS[unit.monster!.species].stats.speed;
           const moveSpeed =
             unit.slowUntil <= tick &&
             unit.charm === null &&
@@ -7629,32 +8348,33 @@ export class World {
           clock.current += DT;
           unit.idleClock = clock;
         }
-        const durations = mobileClipDurations(unit);
-        if (durations) {
-          const clip = moving ? 'run' : 'idle1';
-          const tl = unit.animationTimeline;
-          const length = durations[clip];
-          if (
-            tl !== null &&
-            tl.primary.clip === clip &&
-            tl.primary.kind !== 'spawn' &&
-            Number.isFinite(length) &&
-            length >= 0
-          ) {
-            tl.tick = tick;
-            if (tl.transition !== null && tick - 1 >= tl.transition.startTick + ANIMATION_FADE_TICKS)
-              tl.transition = null;
-            const seconds = clock.previous + (clock.current - clock.previous) * 1;
-            const p = tl.primary;
-            p.kind = moving ? 'run' : 'idle';
-            p.clip = clip;
-            p.time = length > 0 ? seconds % length : 0;
-            p.rate = moving ? (clock.current - clock.previous) * TICK_RATE : 1;
-            p.loop = true;
-            p.unclampedTime = seconds;
-            p.cut = false;
-            p.settled = (tick - clock.startTick + 1) / TICK_RATE >= 0.08;
-          } else {
+        const clip = moving ? 'run' : 'idle1';
+        const tl = unit.animationTimeline;
+        const length = mobileIdleLen
+          ? moving
+            ? mobileRunLen![i]
+            : mobileIdleLen[i]
+          : (mobileClipDurations(unit)?.[clip] ?? -1);
+        if (tl !== null && tl.primary.clip === clip && tl.primary.kind !== 'spawn' && length >= 0) {
+          tl.tick = tick;
+          if (tl.transition !== null && tick - 1 >= tl.transition.startTick + ANIMATION_FADE_TICKS)
+            tl.transition = null;
+          const seconds = clock.previous + (clock.current - clock.previous);
+          const f32Exact = mobileF32Mask
+            ? ((mobileF32Mask[i] & (moving ? 2 : 1)) !== 0)
+            : Math.fround(length) === length;
+          const p = tl.primary;
+          p.kind = moving ? 'run' : 'idle';
+          p.clip = clip;
+          p.time = World.exactLoopTime(seconds, length, f32Exact);
+          p.rate = moving ? (clock.current - clock.previous) * TICK_RATE : 1;
+          p.loop = true;
+          p.unclampedTime = seconds;
+          p.cut = false;
+          p.settled = tick - clock.startTick + 1 >= 5;
+        } else {
+          const durations = mobileDurations ? mobileDurations[i] : mobileClipDurations(unit);
+          if (durations) {
             mobilePose(unit, undefined, tick, 1, durations, 0, moving, SCRATCH_MOBILE_POSE);
             unit.animationTimeline = advanceAnimationTimelineInPlace(
               tl,
@@ -7666,6 +8386,7 @@ export class World {
         }
         continue;
       }
+      const durations = mobileDurations ? mobileDurations[i] : mobileClipDurations(unit);
       if (unit.champion === 'garen') {
         const attack = this.garenQAttack(unit);
         if (
@@ -7677,12 +8398,7 @@ export class World {
           attack.landing = { tick, point: { x: unit.x, y: unit.y }, facing: unit.facing };
       }
       if (moving) {
-        const nominal =
-          (unit.champion === 'leona'
-            ? LEONA_NOMINAL_SPEED
-            : unit.kind === 'monster'
-              ? MONSTERS[unit.monster.species].stats.speed
-              : unitStats?.[unit.kind]?.[unit.team]?.speed) ?? 325;
+        const nominal = mobileNominalSpeed ? mobileNominalSpeed[i] : this.nominalSpeedOf(unit);
         const clock = unit.runClock ?? { startTick: tick, previous: 0, current: 0 };
         clock.previous = clock.current;
         clock.current += DT * (nominal > 0 ? this.movementSpeed(unit) / nominal : 1);
@@ -7717,15 +8433,78 @@ export class World {
         clock.current += DT;
         unit.idleClock = clock;
       } else unit.idleClock = null;
-      const durations = mobileClipDurations(unit);
       if (durations) {
-        mobilePose(unit, state, tick, 1, durations, 0, moving, SCRATCH_MOBILE_POSE);
-        unit.animationTimeline = advanceAnimationTimelineInPlace(
-          unit.animationTimeline,
-          SCRATCH_MOBILE_POSE,
-          tick,
-          durations
-        );
+        if (
+          mobileAlive &&
+          unit.deadAt === null &&
+          unit.kind === 'champion' &&
+          !casting &&
+          !attacking &&
+          !cast &&
+          state?.recallEnd == null
+        ) {
+          const clip =
+            unit.champion === 'leona' && state?.leonaW
+              ? moving
+                ? 'spell2_run'
+                : 'spell2_idle'
+              : unit.champion === 'garen'
+                ? moving
+                  ? 'run_base'
+                  : 'idle1_base'
+                : unit.champion === 'masteryi'
+                  ? moving
+                    ? MASTER_YI_COMBAT_POLICY.runClip
+                    : MASTER_YI_COMBAT_POLICY.idleClip
+                  : unit.champion === 'ahri'
+                    ? moving
+                      ? AHRI_COMBAT_POLICY.runClip
+                      : AHRI_COMBAT_POLICY.idleClip
+                    : moving
+                      ? 'run'
+                      : 'idle1';
+          const tl = unit.animationTimeline;
+          const length = durations[clip];
+          const clock = moving ? unit.runClock : unit.idleClock;
+          if (tl !== null && tl.primary.clip === clip && Number.isFinite(length) && length >= 0) {
+            tl.tick = tick;
+            if (tl.transition !== null && tick - 1 >= tl.transition.startTick + ANIMATION_FADE_TICKS)
+              tl.transition = null;
+            const seconds = clock ? clock.previous + (clock.current - clock.previous) : 0;
+            const p = tl.primary;
+            p.kind = moving ? 'run' : 'idle';
+            p.clip = clip;
+            p.time =
+              length > 0
+                ? seconds < length
+                  ? seconds
+                  : seconds < length + length
+                    ? seconds - length
+                    : seconds % length
+                : 0;
+            p.rate = moving && clock ? (clock.current - clock.previous) * TICK_RATE : 1;
+            p.loop = true;
+            p.unclampedTime = seconds;
+            p.cut = false;
+            p.settled = !!clock && tick - clock.startTick + 1 >= 5;
+          } else {
+            mobilePose(unit, state, tick, 1, durations, 0, moving, SCRATCH_MOBILE_POSE);
+            unit.animationTimeline = advanceAnimationTimelineInPlace(
+              tl,
+              SCRATCH_MOBILE_POSE,
+              tick,
+              durations
+            );
+          }
+        } else {
+          mobilePose(unit, state, tick, 1, durations, 0, moving, SCRATCH_MOBILE_POSE);
+          unit.animationTimeline = advanceAnimationTimelineInPlace(
+            unit.animationTimeline,
+            SCRATCH_MOBILE_POSE,
+            tick,
+            durations
+          );
+        }
       }
       if (unit.champion === 'masteryi') resolvePassiveTrailMarkers(this, unit);
     }
@@ -8274,10 +9053,22 @@ export class World {
     if (this.winner) {
       this.projectiles.length = 0;
       survivors.length = 0;
+      this.hasVisionProjectile = false;
     } else {
       this.projectileScratch = this.projectiles;
       this.projectileScratch.length = 0;
       this.projectiles = survivors;
+      if (this.hasVisionProjectile) {
+        let anyVision = false;
+        for (let i = 0; i < survivors.length; i++) {
+          const t = survivors[i].type;
+          if (t === 'ultimate' || t === 'hawkshot') {
+            anyVision = true;
+            break;
+          }
+        }
+        this.hasVisionProjectile = anyVision;
+      }
     }
     if (visualFrames || this.baronAttackVisuals.length)
       this.advanceAttackVisuals(visualFrames ?? new Map());
@@ -8446,6 +9237,7 @@ export class World {
     const mark = target.illumination.find((entry) => entry.sourceId === source.id);
     if (mark) mark.endTick = endTick;
     else target.illumination.push({ sourceId: source.id, endTick });
+    if (target.kind !== 'champion') this.nonChampHasTimedEffect = true;
   }
   /** Shared by Leona's damaging spells. Single mark/last-caster replacement is
    * the explicit local policy until native multi-Leona behavior is measured. */
@@ -8466,6 +9258,7 @@ export class World {
     const endTick = this.tick + Math.round(LEONA_SUNLIGHT.markSeconds * TICK_RATE);
     if (!Number.isSafeInteger(endTick)) return false;
     target.sunlight = { sourceId: source.id, startTick: this.tick, endTick };
+    if (target.kind !== 'champion') this.nonChampHasTimedEffect = true;
     return true;
   }
   private consumeSunlight(trigger: Unit, target: Unit): void {
@@ -8623,6 +9416,7 @@ export class World {
       );
       const old = target.cinderBurn;
       const refreshing = old && old.endTick > this.tick;
+      this.hasCinderBurn = true;
       target.cinderBurn = {
         sourceId: source.id,
         phaseTick: refreshing ? old.phaseTick : this.tick,
@@ -8636,8 +9430,9 @@ export class World {
   }
   /** A burn outlives its holder's buff/death. Refresh preserves its pulse phase. */
   private advanceCinderBurns(): void {
-    const units = this.units;
+    const units = this.unitLookup ? this.unitLookup.mobiles : this.units;
     const tick = this.tick;
+    let anyActive = false;
     for (let i = 0; i < units.length; i++) {
       const target = units[i];
       const burn = target.cinderBurn;
@@ -8659,7 +9454,9 @@ export class World {
         this.damage(source, target, burn.damagePerTick, 'true', 'proc');
       }
       if (tick >= burn.endTick) target.cinderBurn = null;
+      else anyActive = true;
     }
+    this.hasCinderBurn = anyActive;
   }
   /** One support hop from direct contributors; see docs/SUMMONER-HEAL.md. */
   private takedownContributors(victim: ChampionState, killerId?: number): Set<number> {
@@ -8882,6 +9679,7 @@ export class World {
     )
       return;
     target.shields.push({ sourceId: source.id, amount, endTick: this.tick + durationTicks });
+    if (target.kind !== 'champion') this.nonChampHasTimedEffect = true;
   }
   damage(
     source: Unit,
@@ -9123,23 +9921,31 @@ export class World {
         targetState.damageContributors.push(contribution);
       }
     }
-    if (target.kind === 'champion' && source.kind !== 'monster')
-      for (const turret of this.units) {
+    if (target.kind === 'champion' && source.kind !== 'monster') {
+      const structs = this.unitLookup ? this.unitLookup.structures : this.units;
+      for (let i = 0; i < structs.length; i++) {
+        const turret = structs[i];
         if (
           turret.kind === 'turret' &&
           turret.team === target.team &&
-          this.alive(turret) &&
-          distance(turret, source) <= turret.range
+          turret.hp > 0 &&
+          distanceLeq(turret, source, turret.range)
         )
           turret.order = { type: 'attack', target: source.id };
       }
+    }
     if (target.hp === 0) {
       const holders = this.riftBaron?.holders;
       const holderIndex = holders?.indexOf(target.id) ?? -1;
       if (holderIndex !== -1) holders!.splice(holderIndex, 1);
-      this.pendingAttackProjectiles = this.pendingAttackProjectiles.filter(
-        (p) => p.target !== target.id
-      );
+      if (this.pendingAttackProjectiles.length) {
+        let pw = 0;
+        for (let i = 0; i < this.pendingAttackProjectiles.length; i++) {
+          if (this.pendingAttackProjectiles[i].target !== target.id)
+            this.pendingAttackProjectiles[pw++] = this.pendingAttackProjectiles[i];
+        }
+        this.pendingAttackProjectiles.length = pw;
+      }
       target.deadAt = this.tick;
       let clearedCamp: JungleCampState | undefined;
       if (target.kind === 'monster') {
@@ -9216,6 +10022,7 @@ export class World {
       if (target.kind === 'dummy') target.respawnTick = this.tick + 3 * TICK_RATE;
       if (target.kind === 'inhibitor')
         target.respawnTick = this.tick + STRUCTURE_RESPAWN_TICKS.inhibitor;
+      this.noteExpiringCorpse(target);
       if (target.structure?.role === 'nexus-turret')
         target.respawnTick = this.tick + STRUCTURE_RESPAWN_TICKS['nexus-turret'];
       if (target.kind === 'nexus') {
@@ -9575,6 +10382,8 @@ export class World {
       onRuneCombatDamaged(this, source, target);
       onRuneHitDealt(this, source, target, healthLost + absorbed, isBasic, isAbil);
       onItemPostDamageEffects(this, source, target, healthLost + absorbed, kind, isBasic, isAbil);
+      if ((target.cleaverUntilTick !== undefined && target.cleaverUntilTick > 0) || target.liandryBurn !== undefined)
+        this.hasCleaverOrLiandry = true;
       onObjectivePostHitEffects(this, source, target, healthLost + absorbed, isBasic);
     }
   }
@@ -9648,6 +10457,7 @@ export class World {
     u.previous = { ...point };
     u.hp = u.maxHp * (u.structure?.role === 'nexus-turret' ? 0.4 : 1);
     if (u.structure && this.unitLookup) this.unitLookup.structDirty = true;
+    if (u.structureKnowledge || u.structureIdle) this.hasUnsyncedStructureObs = true;
     if (u.kind !== 'champion') this.spatialValid = false;
     u.mana = u.maxMana;
     u.deadAt = null;
@@ -10677,6 +11487,7 @@ export class World {
     }
   }
   private releaseHawkshot(u: Unit, point: Vec2): void {
+    this.hasVisionProjectile = true;
     const dir = direction(u, point);
     this.projectiles.push({
       id: this.nextId++,
@@ -10704,6 +11515,7 @@ export class World {
     capturedDamage?: number,
     capturedRank?: number
   ): void {
+    if (ability === 'r') this.hasVisionProjectile = true;
     const dir = direction(u, point),
       spec = ABILITIES[ability];
     const volleyId = ability === 'w' ? this.nextId++ : null;

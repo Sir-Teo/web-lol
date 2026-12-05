@@ -1,5 +1,5 @@
 import { sampleParticleCurve, accumulateParticleCurve } from './particle-curves';
-import { luxBeamBirthOffset } from './lux-beam-birth-offset';
+import { applyBirthOffsetInPlace } from './lux-beam-birth-offset';
 
 export interface EclipseValue {
   constant: readonly number[];
@@ -9,10 +9,10 @@ export interface EclipseValue {
 }
 
 export function eclipseValue(v: EclipseValue, phase: number, chance?: number): number[] {
-  const sample = v.values[0].map((_x, i) => sampleParticleCurve(v, phase, i));
-  return chance === undefined
-    ? sample
-    : luxBeamBirthOffset({ value: sample, probabilities: v.probabilities }, chance);
+  const dim = v.values[0].length;
+  const sample = new Array<number>(dim);
+  for (let i = 0; i < dim; i++) sample[i] = sampleParticleCurve(v, phase, i);
+  return chance === undefined ? sample : applyBirthOffsetInPlace(sample, v.probabilities, chance);
 }
 
 export function eclipsePeak(v: EclipseValue): number {

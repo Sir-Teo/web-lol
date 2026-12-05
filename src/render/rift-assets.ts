@@ -2,7 +2,10 @@ import initialVisibility from '../content/rift-initial-visibility.json';
 import { setStableMaterialOrder, setStableObjectOrder } from './stable-opaque-order';
 import { MapTexturePrefetch } from './map-texture-prefetch';
 import { MapTextureResidency } from './map-texture-residency';
-import { installMapGeometryTransport } from './map-geometry-transport';
+import {
+  installMapGeometryTransport,
+  prefetchMapGeometryTransport,
+} from './map-geometry-transport';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DDSLoader } from 'three/addons/loaders/DDSLoader.js';
@@ -22,6 +25,190 @@ export interface LoadRiftOptions {
    * Defaults to `Infinity` for deterministic synchronous tools/inspectors; gameplay
    * sets a bounded LRU cache backed by off-heap Blobs to stay well under the JS heap budget. */
   cpuTextureCacheBytes?: number;
+  /** Release static mesh CPU TypedArrays after WebGL VBO upload and rehydrate
+   * losslessly from verified `rift-geometry.bin.gz` on WebGL context restore. */
+  dropStaticCpuGeometry?: boolean;
+  /** Optional predicate identifying meshes whose CPU `position` and `index`
+   * buffers must stay resident (e.g. ground decal receivers). */
+  keepCpuPositionAndIndex?: (mesh: THREE.Mesh) => boolean;
+}
+
+type TypedArrayCtor = new (
+  buffer: ArrayBuffer,
+  byteOffset: number,
+  length: number
+) => THREE.TypedArray;
+
+interface ReleasedAttrEntry {
+  readonly target: THREE.BufferAttribute | THREE.InterleavedBuffer;
+  readonly ctor: TypedArrayCtor;
+  readonly byteOffset: number;
+  readonly length: number;
+  released: boolean;
+}
+
+const EMPTY_TYPED_ARRAYS = new Map<TypedArrayCtor, THREE.TypedArray>();
+
+function emptyTypedArrayFor(ctor: TypedArrayCtor): THREE.TypedArray {
+  let empty = EMPTY_TYPED_ARRAYS.get(ctor);
+  if (!empty) {
+    empty = new ctor(new ArrayBuffer(0), 0, 0);
+    EMPTY_TYPED_ARRAYS.set(ctor, empty);
+  }
+  return empty;
+}
+
+/** Releases static Rift VBO/IBO CPU TypedArrays immediately after GPU upload
+ * while preserving lossless, hash-verified rehydration on WebGL context restore. */
+export class StaticGeometryBacking {
+  private entries: ReleasedAttrEntry[] = [];
+  private attachedTargets = new Set<THREE.BufferAttribute | THREE.InterleavedBuffer>();
+  private geometryEntries = new Map<THREE.BufferGeometry, ReleasedAttrEntry[]>();
+  private needsRestore = false;
+  private restoring: Promise<void> | null = null;
+
+  constructor(private readonly reloadGeometry: () => Promise<ArrayBuffer>) {}
+
+  attach(
+    geometry: THREE.BufferGeometry,
+    keepPosIdx: boolean,
+    viewMeta: WeakMap<ArrayBuffer, { readonly byteOffset: number; readonly byteLength: number }>
+  ): void {
+    if (!geometry.boundingBox) geometry.computeBoundingBox();
+    if (!geometry.boundingSphere) geometry.computeBoundingSphere();
+
+    const keptInterleaved = new Set<THREE.InterleavedBuffer>();
+    if (keepPosIdx) {
+      const posAttr = geometry.getAttribute('position');
+      if (posAttr && (posAttr as THREE.InterleavedBufferAttribute).isInterleavedBufferAttribute) {
+        keptInterleaved.add((posAttr as THREE.InterleavedBufferAttribute).data);
+      }
+    }
+
+    const geoList = this.geometryEntries.get(geometry) ?? [];
+    const registerTarget = (target: THREE.BufferAttribute | THREE.InterleavedBuffer) => {
+      if (this.attachedTargets.has(target)) return;
+      const arr = target.array;
+      const meta = viewMeta.get(arr.buffer as ArrayBuffer);
+      if (!meta || arr.byteLength === 0) return;
+      this.attachedTargets.add(target);
+      const entry: ReleasedAttrEntry = {
+        target,
+        ctor: arr.constructor as TypedArrayCtor,
+        byteOffset: meta.byteOffset + arr.byteOffset,
+        length: arr.length,
+        released: false,
+      };
+      this.entries.push(entry);
+      geoList.push(entry);
+      target.onUpload(() => {
+        if (!entry.released) {
+          entry.released = true;
+          entry.target.array = emptyTypedArrayFor(entry.ctor);
+        }
+      });
+    };
+
+    if (!keepPosIdx) {
+      const index = geometry.getIndex();
+      if (index) registerTarget(index);
+    }
+    for (const [name, attr] of Object.entries(geometry.attributes)) {
+      if (keepPosIdx && name === 'position') continue;
+      if ((attr as THREE.InterleavedBufferAttribute).isInterleavedBufferAttribute) {
+        const ib = (attr as THREE.InterleavedBufferAttribute).data;
+        if (!keptInterleaved.has(ib)) registerTarget(ib);
+      } else if (attr instanceof THREE.BufferAttribute) {
+        registerTarget(attr);
+      }
+    }
+    if (geoList.length > 0 && !this.geometryEntries.has(geometry)) {
+      this.geometryEntries.set(geometry, geoList);
+    }
+  }
+
+  /** Upload any still-CPU-resident static Rift geometries into WebGL via a
+   * clipped 1x1 off-screen draw so off-screen/hidden meshes drop CPU RAM too. */
+  flushToGpu(renderer: THREE.WebGLRenderer): void {
+    if (renderer.getContext().isContextLost()) return;
+    const pendingGeos: THREE.BufferGeometry[] = [];
+    for (const [geo, list] of this.geometryEntries) {
+      for (let i = 0; i < list.length; i++) {
+        if (!list[i].released) {
+          pendingGeos.push(geo);
+          break;
+        }
+      }
+    }
+    if (pendingGeos.length === 0) return;
+
+    const dummyScene = new THREE.Scene();
+    const dummyCam = new THREE.PerspectiveCamera();
+    const dummyMat = new THREE.RawShaderMaterial({
+      uniforms: { uZero: { value: 0 } },
+      vertexShader: [
+        'precision mediump float;',
+        'attribute vec3 position;',
+        'attribute vec2 uv;',
+        'attribute vec4 color;',
+        'uniform float uZero;',
+        'void main() {',
+        '  float keep = (position.x + uv.x + color.r) * uZero;',
+        '  gl_Position = vec4(2.0 + keep, 2.0, 2.0, 1.0);',
+        '}',
+      ].join('\n'),
+      fragmentShader: [
+        'precision mediump float;',
+        'void main() {',
+        '  gl_FragColor = vec4(0.0);',
+        '}',
+      ].join('\n'),
+      colorWrite: false,
+      depthWrite: false,
+      depthTest: false,
+    });
+    for (let i = 0; i < pendingGeos.length; i++) {
+      const mesh = new THREE.Mesh(pendingGeos[i], dummyMat);
+      mesh.frustumCulled = false;
+      dummyScene.add(mesh);
+    }
+    const rt = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false, stencilBuffer: false });
+    const prevTarget = renderer.getRenderTarget();
+    const prevAutoClear = renderer.autoClear;
+    try {
+      renderer.setRenderTarget(rt);
+      renderer.autoClear = false;
+      renderer.render(dummyScene, dummyCam);
+    } finally {
+      renderer.setRenderTarget(prevTarget);
+      renderer.autoClear = prevAutoClear;
+      rt.dispose();
+      dummyMat.dispose();
+    }
+  }
+
+  markContextLost(): void {
+    if (this.entries.length > 0) this.needsRestore = true;
+  }
+
+  async restoreIfNeeded(renderer: THREE.WebGLRenderer): Promise<void> {
+    if (!this.needsRestore || this.entries.length === 0) return;
+    if (this.restoring) return this.restoring;
+    this.restoring = (async () => {
+      const bytes = await this.reloadGeometry();
+      if (renderer.getContext().isContextLost()) return;
+      for (let i = 0; i < this.entries.length; i++) {
+        const entry = this.entries[i];
+        entry.target.array = new entry.ctor(bytes, entry.byteOffset, entry.length);
+        entry.released = false;
+      }
+      this.needsRestore = false;
+      this.flushToGpu(renderer);
+    })().finally(() => {
+      this.restoring = null;
+    });
+    return this.restoring;
+  }
 }
 
 interface DxtBackingEntry {
@@ -395,6 +582,10 @@ function attachContextRestored(
   );
 }
 
+function createResetTextureBacking(backing: DxtTextureBacking): () => void {
+  return () => backing.contextRestored();
+}
+
 function createPrepareVisibleTextures(
   scene: THREE.Object3D,
   meshTextures: ReadonlyMap<THREE.Object3D, ReadonlyMap<THREE.Texture, number>>,
@@ -458,6 +649,55 @@ function collectVisibleImageNames(
   return visible;
 }
 
+let prefetchedRiftDxt: Promise<Record<string, DxtRecord>> | null = null;
+let prefetchedRiftGltf: Promise<ArrayBuffer> | null = null;
+let prefetchedMinimap: Promise<HTMLImageElement> | null = null;
+
+function fetchMinimapImage(base: string): Promise<HTMLImageElement> {
+  return new Promise<HTMLImageElement>((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error('Minimap image could not be loaded'));
+    image.src = `${base}rift-minimap.webp`;
+  });
+}
+
+/** Load the Rift minimap image, reusing any in-flight boot prefetch. */
+export function loadRiftMinimap(base = 'assets/maps/'): Promise<HTMLImageElement> {
+  const pending = prefetchedMinimap;
+  prefetchedMinimap = null;
+  return pending ?? fetchMinimapImage(base);
+}
+
+/** Start fetching Rift map manifests, minimap, and compressed geometry early during boot. */
+export function prefetchRiftEnvironment(base = 'assets/maps/'): void {
+  prefetchMapGeometryTransport(base);
+  if (!prefetchedRiftDxt) {
+    prefetchedRiftDxt = fetch(`${base}rift-dxt.json`).then((r) => {
+      if (!r.ok) throw new Error('Map texture manifest could not be loaded');
+      return r.json() as Promise<Record<string, DxtRecord>>;
+    });
+    prefetchedRiftDxt.catch(() => {
+      prefetchedRiftDxt = null;
+    });
+  }
+  if (!prefetchedRiftGltf) {
+    prefetchedRiftGltf = fetch(`${base}rift.gltf`).then((r) => {
+      if (!r.ok) throw new Error('Map glTF could not be loaded');
+      return r.arrayBuffer();
+    });
+    prefetchedRiftGltf.catch(() => {
+      prefetchedRiftGltf = null;
+    });
+  }
+  if (!prefetchedMinimap && typeof Image === 'function') {
+    prefetchedMinimap = fetchMinimapImage(base);
+    prefetchedMinimap.catch(() => {
+      prefetchedMinimap = null;
+    });
+  }
+}
+
 /** Original BC blocks on compatible GPUs; verified full-resolution WebP otherwise. */
 export async function loadRift(
   renderer: THREE.WebGLRenderer,
@@ -466,15 +706,20 @@ export async function loadRift(
 ): Promise<THREE.Group> {
   const base = 'assets/maps/';
   const loader = new GLTFLoader();
-  const [response, releaseGeometryTransport] = await Promise.all([
-    fetch(`${base}rift-dxt.json`),
+  const dxtPending = prefetchedRiftDxt;
+  prefetchedRiftDxt = null;
+  const gltfPending = prefetchedRiftGltf;
+  prefetchedRiftGltf = null;
+  const [records, geometryTransport] = await Promise.all([
+    dxtPending ??
+      fetch(`${base}rift-dxt.json`).then((response) => {
+        if (!response.ok) throw new Error('Map texture manifest could not be loaded');
+        return response.json() as Promise<Record<string, DxtRecord>>;
+      }),
     installMapGeometryTransport(loader, base),
-  ]);
-  if (!response.ok) {
-    releaseGeometryTransport();
-    throw new Error('Map texture manifest could not be loaded');
-  }
-  const records = (await response.json()) as Record<string, DxtRecord>;
+  ]).catch((error) => {
+    throw error;
+  });
   const native =
     !forceWebP &&
     renderer.extensions.has('WEBGL_compressed_texture_s3tc') &&
@@ -568,9 +813,14 @@ export async function loadRift(
 
   let gltf;
   try {
-    gltf = await loader.loadAsync(`${base}rift.gltf`);
+    if (gltfPending) {
+      const gltfBuffer = await gltfPending;
+      gltf = await loader.parseAsync(gltfBuffer, base);
+    } else {
+      gltf = await loader.loadAsync(`${base}rift.gltf`);
+    }
   } finally {
-    releaseGeometryTransport();
+    geometryTransport.release();
   }
 
   const grassTint = native
@@ -584,6 +834,9 @@ export async function loadRift(
   attachContextRestored(renderer.domElement, residency, backing);
   const scene = gltf.scene;
   scene.userData.textureResidency = residency;
+  const staticGeometryBacking = options.dropStaticCpuGeometry
+    ? new StaticGeometryBacking(geometryTransport.reloadGeometry)
+    : null;
   const meshTextures = new Map<THREE.Object3D, Map<THREE.Texture, number>>();
   const pendingHidden = new Set(initialVisibility.hiddenNodes);
   let sourceObjectIndex = 0;
@@ -613,7 +866,13 @@ export async function loadRift(
       gpuBytesByTexture,
       maxAnisotropy
     );
+    if (staticGeometryBacking && object.geometry instanceof THREE.BufferGeometry) {
+      const keepPosIdx = options.keepCpuPositionAndIndex?.(object) ?? false;
+      staticGeometryBacking.attach(object.geometry, keepPosIdx, geometryTransport.viewMeta);
+    }
   });
+  (gltf.parser as unknown as { cache?: { removeAll(): void } }).cache?.removeAll();
+  gltf.parser.associations.clear();
   if (pendingHidden.size)
     throw new Error(`Missing default-hidden map nodes: ${[...pendingHidden]}`);
   scene.userData.texturePrefetch = new MapTexturePrefetch(
@@ -623,13 +882,16 @@ export async function loadRift(
     backing ? createPrefetchPrepare(backing, residency) : undefined
   );
   if (backing) {
-    scene.userData.resetTextureBacking = () => backing.contextRestored();
+    scene.userData.resetTextureBacking = createResetTextureBacking(backing);
     scene.userData.prepareVisibleTextures = createPrepareVisibleTextures(
       scene,
       meshTextures,
       grassTint,
       backing
     );
+  }
+  if (staticGeometryBacking) {
+    scene.userData.staticGeometryBacking = staticGeometryBacking;
   }
   scene.userData.textureEncoding = native ? 'original-dxt' : 'lossless-webp';
   scene.userData.textureGpuBytes = native

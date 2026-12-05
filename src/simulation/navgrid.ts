@@ -94,6 +94,8 @@ export class NavGrid implements TerrainQueries {
   private readonly cellSize: number;
   private readonly minX: number;
   private readonly minZ: number;
+  private readonly cellX: Float64Array;
+  private readonly cellY: Float64Array;
   private heights: Float32Array;
   private brush: Int32Array;
   private gates: Int32Array;
@@ -106,11 +108,25 @@ export class NavGrid implements TerrainQueries {
   private costs: Float64Array;
   private parents: Int32Array;
   private stamps: Uint32Array;
+  private heapPos: Int32Array;
   private generation = 0;
   private heapIndex = new Int32Array(256);
   private heapScore = new Float64Array(256);
-  private heapCost = new Float64Array(256);
   private rawPathBuf = new Int32Array(256);
+  // Direct-mapped exact-coordinate LoS cache for rays that miss the O(1) clearance fast path.
+  private readonly losCacheAX = new Float64Array(2048);
+  private readonly losCacheAY = new Float64Array(2048);
+  private readonly losCacheBX = new Float64Array(2048);
+  private readonly losCacheBY = new Float64Array(2048);
+  private readonly losCacheRes = new Uint8Array(2048);
+  // Direct-mapped raw A* cell-path cache for reachable !hasAvoid searches (exact smoothing still runs from startX, startY).
+  private readonly pathCacheSi = new Int32Array(512).fill(-1);
+  private readonly pathCacheEi = new Int32Array(512);
+  private readonly pathCacheEndX = new Float64Array(512);
+  private readonly pathCacheEndY = new Float64Array(512);
+  private readonly pathCacheRadius = new Float64Array(512);
+  private readonly pathCacheTeam = new Uint8Array(512);
+  private readonly pathCacheCells: (Int32Array | null)[] = new Array(512).fill(null);
 
   constructor(
     readonly metadata: NavGridMetadata,
@@ -131,6 +147,12 @@ export class NavGrid implements TerrainQueries {
     this.cellSize = m.cellSize;
     this.minX = m.minimum[0];
     this.minZ = m.minimum[2];
+    const cellX = new Float64Array(m.width);
+    for (let x = 0; x < m.width; x++) cellX[x] = this.minX + (x + 0.5) * m.cellSize - HALF;
+    const cellY = new Float64Array(m.height);
+    for (let z = 0; z < m.height; z++) cellY[z] = HALF - (this.minZ + (z + 0.5) * m.cellSize);
+    this.cellX = cellX;
+    this.cellY = cellY;
     const flagsOff = m.sections.flags[0];
     const hCount = m.heightWidth * m.heightHeight;
     const heightsOff = m.sections.heights[0];
@@ -182,6 +204,7 @@ export class NavGrid implements TerrainQueries {
     this.costs = new Float64Array(count);
     this.parents = new Int32Array(count);
     this.stamps = new Uint32Array(count);
+    this.heapPos = new Int32Array(count);
   }
   private static chebyshevTransform(dist: Uint8Array, w: number, h: number): Uint8Array {
     // Exact 2-pass L-infinity (Chebyshev) distance transform to nearest 0 or OOB cell.
@@ -471,11 +494,15 @@ export class NavGrid implements TerrainQueries {
     let tz = dz ? ((z + (sz > 0 ? 1 : 0)) * size - az) / dz : Infinity;
     const maxSteps = dxC + dzC + 2;
     for (let n = 0; n <= maxSteps; n++) {
-      if (
-        !(x >= 0 && z >= 0 && x < width && z < height && clear[z * width + x] > pad) &&
-        !this.checkWalkableCellSlow(ax, az, bx, bz, x, z, pad, threshold, blockMask)
-      )
+      const inBounds = x >= 0 && z >= 0 && x < width && z < height;
+      const c = inBounds ? clear[z * width + x] : 0;
+      if (c > pad) {
+        const remX = ex > x ? ex - x : x - ex;
+        const remZ = ez > z ? ez - z : z - ez;
+        if (c > pad + (remX > remZ ? remX : remZ) + 1) return true;
+      } else if (!this.checkWalkableCellSlow(ax, az, bx, bz, x, z, pad, threshold, blockMask)) {
         return false;
+      }
       if (x === ex && z === ez) return true;
       const diff = tx - tz;
       if (diff > -1e-12 && diff < 1e-12) {
@@ -569,6 +596,16 @@ export class NavGrid implements TerrainQueries {
       gateLabels = this.gates;
     const brush = brushLabels[start];
     if ((losSpecial[end] & 2) !== 0 && brushLabels[end] !== brush) return false;
+    const slot = (Math.imul(start, 2654435761) ^ Math.imul(end, 40503)) & 2047;
+    const cached = this.losCacheRes[slot];
+    if (
+      cached !== 0 &&
+      this.losCacheAX[slot] === fx &&
+      this.losCacheAY[slot] === fy &&
+      this.losCacheBX[slot] === txp &&
+      this.losCacheBY[slot] === typ
+    )
+      return cached === 2;
     const sourceGate = gateLabels[start],
       targetGate = gateLabels[end];
     // Supercover DDA includes both side cells when a ray crosses a grid corner.
@@ -581,38 +618,48 @@ export class NavGrid implements TerrainQueries {
     let tx = dx ? ((x + (sx > 0 ? 1 : 0)) * size - ax) / dx : Infinity;
     let tz = dz ? ((z + (sz > 0 ? 1 : 0)) * size - az) / dz : Infinity;
     const maxSteps = dxC + dzC + 2;
+    let visible = false;
     for (let n = 0; n <= maxSteps; n++) {
-      if (x < 0 || z < 0 || x >= width || z >= height) return false;
+      if ((x | z) < 0 || x >= width || z >= height) break;
       const i = z * width + x;
       const s = losSpecial[i];
       if (s !== 0) {
-        if ((s & 1) !== 0 && i !== end) return false;
-        if ((s & 2) !== 0 && brushLabels[i] !== brush) return false;
-        if ((s & 4) !== 0 && gateLabels[i] !== sourceGate && gateLabels[i] !== targetGate)
-          return false;
+        if ((s & 1) !== 0 && i !== end) break;
+        if ((s & 2) !== 0 && brushLabels[i] !== brush) break;
+        if ((s & 4) !== 0 && gateLabels[i] !== sourceGate && gateLabels[i] !== targetGate) break;
+      } else {
+        const remX = ex > x ? ex - x : x - ex;
+        const remZ = ez > z ? ez - z : z - ez;
+        if (losClear[i] > (remX > remZ ? remX : remZ) + 1) {
+          visible = true;
+          break;
+        }
       }
-      if (x === ex && z === ez) return true;
+      if (x === ex && z === ez) {
+        visible = true;
+        break;
+      }
       const diff = tx - tz;
       if (diff > -1e-12 && diff < 1e-12) {
         const x1 = x + sx;
-        if (x1 < 0 || x1 >= width) return false;
+        if (x1 < 0 || x1 >= width) break;
         const i1 = z * width + x1;
         const s1 = losSpecial[i1];
         if (s1 !== 0) {
-          if ((s1 & 1) !== 0 && i1 !== end) return false;
-          if ((s1 & 2) !== 0 && brushLabels[i1] !== brush) return false;
+          if ((s1 & 1) !== 0 && i1 !== end) break;
+          if ((s1 & 2) !== 0 && brushLabels[i1] !== brush) break;
           if ((s1 & 4) !== 0 && gateLabels[i1] !== sourceGate && gateLabels[i1] !== targetGate)
-            return false;
+            break;
         }
         const z2 = z + sz;
-        if (z2 < 0 || z2 >= height) return false;
+        if (z2 < 0 || z2 >= height) break;
         const i2 = z2 * width + x;
         const s2 = losSpecial[i2];
         if (s2 !== 0) {
-          if ((s2 & 1) !== 0 && i2 !== end) return false;
-          if ((s2 & 2) !== 0 && brushLabels[i2] !== brush) return false;
+          if ((s2 & 1) !== 0 && i2 !== end) break;
+          if ((s2 & 2) !== 0 && brushLabels[i2] !== brush) break;
           if ((s2 & 4) !== 0 && gateLabels[i2] !== sourceGate && gateLabels[i2] !== targetGate)
-            return false;
+            break;
         }
         x = x1;
         z = z2;
@@ -626,7 +673,12 @@ export class NavGrid implements TerrainQueries {
         tz += stepZ;
       }
     }
-    return false;
+    this.losCacheAX[slot] = fx;
+    this.losCacheAY[slot] = fy;
+    this.losCacheBX[slot] = txp;
+    this.losCacheBY[slot] = typ;
+    this.losCacheRes[slot] = visible ? 2 : 1;
+    return visible;
   }
   private passable(radius: number, team: Team): Uint8Array {
     const key = `${radius}:${team}`;
@@ -780,14 +832,15 @@ export class NavGrid implements TerrainQueries {
       width = this.width,
       height = this.height,
       size = this.cellSize,
-      minX = this.minX,
-      minZ = this.minZ;
+      cellX = this.cellX,
+      cellY = this.cellY;
     let si = this.cell(start);
     const curPt: Vec2 = { x: 0, y: 0 };
     const nextPt: Vec2 = { x: 0, y: 0 };
     // Connect arbitrary endpoints to the grid without jumping through a wall.
-    const siX = minX + ((si % width) + 0.5) * size - HALF,
-      siY = HALF - (minZ + (((si - (si % width)) / width) + 0.5) * size);
+    const siInitX = si % width;
+    const siX = cellX[siInitX],
+      siY = cellY[(si - siInitX) / width];
     if (
       !passable[si] ||
       !this.lineWalkableXY(startX, startY, siX, siY, radius, team) ||
@@ -802,13 +855,13 @@ export class NavGrid implements TerrainQueries {
         const gz = oz + dz;
         if (gz < 0 || gz >= height) continue;
         const row = gz * width;
-        const py = HALF - (minZ + (gz + 0.5) * size);
+        const py = cellY[gz];
         for (let dx = -4; dx <= 4; dx++) {
           const gx = ox + dx;
           if (gx < 0 || gx >= width) continue;
           const i = row + gx;
           if (!passable[i]) continue;
-          const px = minX + (gx + 0.5) * size - HALF;
+          const px = cellX[gx];
           const d = Math.hypot(startX - px, startY - py);
           if (
             d < score &&
@@ -823,215 +876,292 @@ export class NavGrid implements TerrainQueries {
       }
       if (si < 0) return [];
     }
-    if (++this.generation === 0xffffffff) {
-      this.stamps.fill(0);
-      this.generation = 1;
-    }
-    const stamp = this.generation;
-    const costs = this.costs,
-      stamps = this.stamps,
-      parents = this.parents;
-    costs[si] = 0;
-    stamps[si] = stamp;
-    parents[si] = -1;
-    let heapIdx = this.heapIndex,
-      heapSc = this.heapScore,
-      heapCs = this.heapCost,
-      heapLen = 1;
-    const initialDist = Math.hypot(startX - endX, startY - endY);
-    heapIdx[0] = si;
-    heapSc[0] = initialDist;
-    heapCs[0] = 0;
-    let best = si,
-      nearest = initialDist,
-      arrived = false;
-    const goalSnap = size * 2;
-    const diagStep = size * Math.SQRT2;
-    const openNeed = pad + 1;
-    while (heapLen > 0) {
-      const i = heapIdx[0],
-        currentCost = heapCs[0];
-      heapLen--;
-      if (heapLen > 0) {
-        const lastIdx = heapIdx[heapLen];
-        const lastScore = heapSc[heapLen];
-        const lastCost = heapCs[heapLen];
-        let p = 0;
-        const half = heapLen >> 1;
-        while (p < half) {
-          let left = (p << 1) + 1;
-          const right = left + 1;
-          if (
-            right < heapLen &&
-            (heapSc[right] < heapSc[left] ||
-              (heapSc[right] === heapSc[left] && heapIdx[right] < heapIdx[left]))
-          )
-            left = right;
-          const cs = heapSc[left];
-          if (!(cs < lastScore || (cs === lastScore && heapIdx[left] < lastIdx))) break;
-          heapIdx[p] = heapIdx[left];
-          heapSc[p] = cs;
-          heapCs[p] = heapCs[left];
-          p = left;
-        }
-        heapIdx[p] = lastIdx;
-        heapSc[p] = lastScore;
-        heapCs[p] = lastCost;
+    const teamCode = team === 'blue' ? 0 : 1;
+    const cacheSlot = !hasAvoid
+      ? (Math.imul(si, 2654435761) ^ Math.imul(ei, 40503) ^ Math.imul(radius | 0, 127) ^ teamCode) &
+        511
+      : -1;
+    let rawBuf: Int32Array = this.rawPathBuf;
+    let rawLen = 0;
+    let arrived = false;
+    if (
+      !hasAvoid &&
+      this.pathCacheSi[cacheSlot] === si &&
+      this.pathCacheEi[cacheSlot] === ei &&
+      this.pathCacheEndX[cacheSlot] === endX &&
+      this.pathCacheEndY[cacheSlot] === endY &&
+      this.pathCacheRadius[cacheSlot] === radius &&
+      this.pathCacheTeam[cacheSlot] === teamCode
+    ) {
+      const cached = this.pathCacheCells[cacheSlot];
+      if (cached !== null) {
+        rawBuf = cached;
+        rawLen = cached.length;
+        arrived = true;
       }
-      if (currentCost !== costs[i]) continue;
-      const x = i % width,
-        z = (i - x) / width;
-      const curX = minX + (x + 0.5) * size - HALF,
-        curY = HALF - (minZ + (z + 0.5) * size);
-      const rdx = curX - endX,
-        rdy = curY - endY;
-      const maxCheck = nearest > goalSnap ? nearest : goalSnap;
-      if (i === ei || rdx * rdx + rdy * rdy <= maxCheck * maxCheck * 1.000001) {
-        const remaining = Math.hypot(rdx, rdy);
-        if (remaining < nearest) {
-          best = i;
-          nearest = remaining;
+    }
+    if (rawLen === 0) {
+      if (this.generation >= 0xfffffffe) {
+        this.stamps.fill(0);
+        this.generation = 0;
+      }
+      const stamp = (this.generation += 2) - 1;
+      const closedStamp = stamp + 1;
+      const costs = this.costs,
+        stamps = this.stamps,
+        parents = this.parents,
+        heapPos = this.heapPos;
+      costs[si] = 0;
+      stamps[si] = stamp;
+      parents[si] = -1;
+      let heapIdx = this.heapIndex,
+        heapSc = this.heapScore,
+        heapLen = 1;
+      const initialDist = Math.hypot(startX - endX, startY - endY);
+      heapIdx[0] = si;
+      heapSc[0] = initialDist;
+      heapPos[si] = 0;
+      let best = si,
+        nearest = initialDist;
+      const goalSnap = size * 2;
+      const diagStep = size * Math.SQRT2;
+      const openNeed = pad + 1;
+      while (heapLen > 0) {
+        const i = heapIdx[0];
+        stamps[i] = closedStamp;
+        heapPos[i] = -1;
+        heapLen--;
+        if (heapLen > 0) {
+          const lastIdx = heapIdx[heapLen];
+          const lastScore = heapSc[heapLen];
+          let p = 0;
+          while (true) {
+            const c0 = (p << 2) + 1;
+            if (c0 >= heapLen) break;
+            let bestChild = c0;
+            let bestSc = heapSc[c0];
+            let bestId = heapIdx[c0];
+            if (c0 + 3 < heapLen) {
+              const sc1 = heapSc[c0 + 1];
+              if (sc1 <= bestSc) {
+                const id1 = heapIdx[c0 + 1];
+                if (sc1 < bestSc || id1 < bestId) {
+                  bestSc = sc1;
+                  bestId = id1;
+                  bestChild = c0 + 1;
+                }
+              }
+              const sc2 = heapSc[c0 + 2];
+              if (sc2 <= bestSc) {
+                const id2 = heapIdx[c0 + 2];
+                if (sc2 < bestSc || id2 < bestId) {
+                  bestSc = sc2;
+                  bestId = id2;
+                  bestChild = c0 + 2;
+                }
+              }
+              const sc3 = heapSc[c0 + 3];
+              if (sc3 <= bestSc) {
+                const id3 = heapIdx[c0 + 3];
+                if (sc3 < bestSc || id3 < bestId) {
+                  bestSc = sc3;
+                  bestId = id3;
+                  bestChild = c0 + 3;
+                }
+              }
+            } else {
+              for (let c = c0 + 1; c < heapLen; c++) {
+                const sc = heapSc[c];
+                if (sc <= bestSc) {
+                  const id = heapIdx[c];
+                  if (sc < bestSc || id < bestId) {
+                    bestSc = sc;
+                    bestId = id;
+                    bestChild = c;
+                  }
+                }
+              }
+            }
+            if (!(bestSc < lastScore || (bestSc === lastScore && bestId < lastIdx))) break;
+            heapIdx[p] = bestId;
+            heapSc[p] = bestSc;
+            heapPos[bestId] = p;
+            p = bestChild;
+          }
+          heapIdx[p] = lastIdx;
+          heapSc[p] = lastScore;
+          heapPos[lastIdx] = p;
         }
-        if (i === ei || remaining < goalSnap) {
-          if (
-            this.lineWalkableXY(curX, curY, endX, endY, radius, team) &&
-            (!hasAvoid || ((curPt.x = curX), (curPt.y = curY), NavGrid.avoidClear(avoid, curPt, end)))
-          ) {
+        const currentCost = costs[i];
+        const x = i % width,
+          z = (i - x) / width;
+        const curX = cellX[x],
+          curY = cellY[z];
+        const rdx = curX - endX,
+          rdy = curY - endY;
+        const maxCheck = nearest > goalSnap ? nearest : goalSnap;
+        if (i === ei || rdx * rdx + rdy * rdy <= maxCheck * maxCheck * 1.000001) {
+          const remaining = Math.hypot(rdx, rdy);
+          if (remaining < nearest) {
             best = i;
-            arrived = true;
-            break;
+            nearest = remaining;
+          }
+          if (i === ei || remaining < goalSnap) {
+            if (
+              this.lineWalkableXY(curX, curY, endX, endY, radius, team) &&
+              (!hasAvoid ||
+                ((curPt.x = curX), (curPt.y = curY), NavGrid.avoidClear(avoid, curPt, end)))
+            ) {
+              best = i;
+              arrived = true;
+              break;
+            }
           }
         }
-      }
-      if (clear[i] > openNeed && !hasAvoid) {
-        // Every 8-neighbor and both orthogonal corners are strictly in-bounds and have clear > pad.
+        if (heapLen + 8 > heapIdx.length) {
+          const nextCap = heapIdx.length * 2;
+          const ni = new Int32Array(nextCap);
+          const ns = new Float64Array(nextCap);
+          ni.set(heapIdx);
+          ns.set(heapSc);
+          heapIdx = this.heapIndex = ni;
+          heapSc = this.heapScore = ns;
+        }
+        if (clear[i] > openNeed && !hasAvoid) {
+          // Every 8-neighbor and both orthogonal corners are strictly in-bounds and have clear > pad.
+          for (let dz = -1; dz <= 1; dz++) {
+            const nz = z + dz;
+            const nRow = nz * width;
+            const dyE = cellY[nz] - endY;
+            const dyE2 = dyE * dyE;
+            const step0 = dz !== 0 ? diagStep : size;
+            for (let dx = -1; dx <= 1; dx++) {
+              if (!dx && !dz) continue;
+              const nx = x + dx;
+              const next = nRow + nx;
+              const st = stamps[next];
+              if (st === closedStamp) continue;
+              const cost = currentCost + (dx !== 0 ? step0 : size);
+              let hp: number;
+              if (st === stamp) {
+                if (cost >= costs[next]) continue;
+                hp = heapPos[next];
+              } else {
+                stamps[next] = stamp;
+                hp = heapLen++;
+              }
+              costs[next] = cost;
+              parents[next] = i;
+              const dxE = cellX[nx] - endX;
+              const score = cost + Math.sqrt(dxE * dxE + dyE2);
+              while (hp > 0) {
+                const parent = (hp - 1) >> 2;
+                const ps = heapSc[parent];
+                if (score > ps) break;
+                const pi = heapIdx[parent];
+                if (score === ps && next >= pi) break;
+                heapIdx[hp] = pi;
+                heapSc[hp] = ps;
+                heapPos[pi] = hp;
+                hp = parent;
+              }
+              heapIdx[hp] = next;
+              heapSc[hp] = score;
+              heapPos[next] = hp;
+            }
+          }
+          continue;
+        }
+        const curOpen = clear[i] > pad;
+        let dir = 0;
         for (let dz = -1; dz <= 1; dz++) {
           const nz = z + dz;
-          const nRow = nz * width;
-          const nextY = HALF - (minZ + (nz + 0.5) * size);
-          const dyE = nextY - endY;
           for (let dx = -1; dx <= 1; dx++) {
             if (!dx && !dz) continue;
+            const shift = dir++ << 1;
             const nx = x + dx;
-            const next = nRow + nx;
+            if (nx < 0 || nz < 0 || nx >= width || nz >= height) continue;
+            const next = nz * width + nx;
+            const st = stamps[next];
+            if (st === closedStamp) continue;
+            if (
+              !passable[next] ||
+              (dx && dz && (!passable[z * width + nx] || !passable[nz * width + x]))
+            )
+              continue;
             const cost = currentCost + (dx && dz ? diagStep : size);
-            if (stamps[next] === stamp && cost >= costs[next]) continue;
-            costs[next] = cost;
-            stamps[next] = stamp;
-            parents[next] = i;
-            const nextX = minX + (nx + 0.5) * size - HALF;
-            const score = cost + Math.hypot(nextX - endX, dyE);
-            let hp = heapLen++;
-            if (heapLen > heapIdx.length) {
-              const nextCap = heapIdx.length * 2;
-              const ni = new Int32Array(nextCap);
-              const ns = new Float64Array(nextCap);
-              const nc = new Float64Array(nextCap);
-              ni.set(heapIdx);
-              ns.set(heapSc);
-              nc.set(heapCs);
-              heapIdx = this.heapIndex = ni;
-              heapSc = this.heapScore = ns;
-              heapCs = this.heapCost = nc;
+            if (st === stamp && cost >= costs[next]) continue;
+            const nextX = cellX[nx],
+              nextY = cellY[nz];
+            let edgeState = (edges[i] >>> shift) & 3;
+            if (edgeState === 0) {
+              if (
+                curOpen &&
+                clear[next] > pad &&
+                (!dx || !dz || (clear[z * width + nx] > pad && clear[nz * width + x] > pad))
+              ) {
+                edgeState = 2;
+              } else {
+                edgeState = this.lineWalkableXY(curX, curY, nextX, nextY, radius, team) ? 2 : 1;
+              }
+              edges[i] |= edgeState << shift;
             }
+            if (edgeState === 1) continue;
+            if (hasAvoid) {
+              curPt.x = curX;
+              curPt.y = curY;
+              nextPt.x = nextX;
+              nextPt.y = nextY;
+              if (!NavGrid.avoidClear(avoid, curPt, nextPt)) continue;
+            }
+            let hp: number;
+            if (st === stamp) {
+              hp = heapPos[next];
+            } else {
+              stamps[next] = stamp;
+              hp = heapLen++;
+            }
+            costs[next] = cost;
+            parents[next] = i;
+            const dxE = nextX - endX;
+            const dyE = nextY - endY;
+            const score = cost + Math.sqrt(dxE * dxE + dyE * dyE);
             while (hp > 0) {
-              const parent = (hp - 1) >> 1;
+              const parent = (hp - 1) >> 2;
               const ps = heapSc[parent];
-              if (!(score < ps || (score === ps && next < heapIdx[parent]))) break;
-              heapIdx[hp] = heapIdx[parent];
+              if (score > ps) break;
+              const pi = heapIdx[parent];
+              if (score === ps && next >= pi) break;
+              heapIdx[hp] = pi;
               heapSc[hp] = ps;
-              heapCs[hp] = heapCs[parent];
+              heapPos[pi] = hp;
               hp = parent;
             }
             heapIdx[hp] = next;
             heapSc[hp] = score;
-            heapCs[hp] = cost;
+            heapPos[next] = hp;
           }
         }
-        continue;
       }
-      const curOpen = clear[i] > pad;
-      let dir = 0;
-      for (let dz = -1; dz <= 1; dz++) {
-        const nz = z + dz;
-        for (let dx = -1; dx <= 1; dx++) {
-          if (!dx && !dz) continue;
-          const shift = dir++ << 1;
-          const nx = x + dx;
-          if (nx < 0 || nz < 0 || nx >= width || nz >= height) continue;
-          const next = nz * width + nx;
-          if (
-            !passable[next] ||
-            (dx && dz && (!passable[z * width + nx] || !passable[nz * width + x]))
-          )
-            continue;
-          const cost = currentCost + (dx && dz ? diagStep : size);
-          if (stamps[next] === stamp && cost >= costs[next]) continue;
-          const nextX = minX + (nx + 0.5) * size - HALF,
-            nextY = HALF - (minZ + (nz + 0.5) * size);
-          let edgeState = (edges[i] >>> shift) & 3;
-          if (edgeState === 0) {
-            if (
-              curOpen &&
-              clear[next] > pad &&
-              (!dx || !dz || (clear[z * width + nx] > pad && clear[nz * width + x] > pad))
-            ) {
-              edgeState = 2;
-            } else {
-              edgeState = this.lineWalkableXY(curX, curY, nextX, nextY, radius, team) ? 2 : 1;
-            }
-            edges[i] |= edgeState << shift;
-          }
-          if (edgeState === 1) continue;
-          if (hasAvoid) {
-            curPt.x = curX;
-            curPt.y = curY;
-            nextPt.x = nextX;
-            nextPt.y = nextY;
-            if (!NavGrid.avoidClear(avoid, curPt, nextPt)) continue;
-          }
-          costs[next] = cost;
-          stamps[next] = stamp;
-          parents[next] = i;
-          const score = cost + Math.hypot(nextX - endX, nextY - endY);
-          let hp = heapLen++;
-          if (heapLen > heapIdx.length) {
-            const nextCap = heapIdx.length * 2;
-            const ni = new Int32Array(nextCap);
-            const ns = new Float64Array(nextCap);
-            const nc = new Float64Array(nextCap);
-            ni.set(heapIdx);
-            ns.set(heapSc);
-            nc.set(heapCs);
-            heapIdx = this.heapIndex = ni;
-            heapSc = this.heapScore = ns;
-            heapCs = this.heapCost = nc;
-          }
-          while (hp > 0) {
-            const parent = (hp - 1) >> 1;
-            const ps = heapSc[parent];
-            if (!(score < ps || (score === ps && next < heapIdx[parent]))) break;
-            heapIdx[hp] = heapIdx[parent];
-            heapSc[hp] = ps;
-            heapCs[hp] = heapCs[parent];
-            hp = parent;
-          }
-          heapIdx[hp] = next;
-          heapSc[hp] = score;
-          heapCs[hp] = cost;
+      for (let i = best; i !== -1; i = parents[i]) {
+        if (rawLen === this.rawPathBuf.length) {
+          const grown = new Int32Array(rawLen * 2);
+          grown.set(this.rawPathBuf);
+          this.rawPathBuf = grown;
         }
+        this.rawPathBuf[rawLen++] = i;
+      }
+      rawBuf = this.rawPathBuf;
+      if (!hasAvoid && arrived && rawLen > 0) {
+        this.pathCacheSi[cacheSlot] = si;
+        this.pathCacheEi[cacheSlot] = ei;
+        this.pathCacheEndX[cacheSlot] = endX;
+        this.pathCacheEndY[cacheSlot] = endY;
+        this.pathCacheRadius[cacheSlot] = radius;
+        this.pathCacheTeam[cacheSlot] = teamCode;
+        this.pathCacheCells[cacheSlot] = rawBuf.slice(0, rawLen);
       }
     }
-    let rawLen = 0;
-    for (let i = best; i !== -1; i = parents[i]) {
-      if (rawLen === this.rawPathBuf.length) {
-        const grown = new Int32Array(rawLen * 2);
-        grown.set(this.rawPathBuf);
-        this.rawPathBuf = grown;
-      }
-      this.rawPathBuf[rawLen++] = i;
-    }
-    const rawBuf = this.rawPathBuf;
     const totalRaw = rawLen + (arrived ? 1 : 0);
     // Greedy visibility smoothing preserves continuous radius clearance.
     const result: Vec2[] = [];
@@ -1046,8 +1176,8 @@ export class NavGrid implements TerrainQueries {
         if (nextIdx < rawLen) {
           const cell = rawBuf[rawLen - 1 - nextIdx];
           const cx = cell % width;
-          nx = minX + (cx + 0.5) * size - HALF;
-          ny = HALF - (minZ + (((cell - cx) / width) + 0.5) * size);
+          nx = cellX[cx];
+          ny = cellY[(cell - cx) / width];
         } else {
           nx = endX;
           ny = endY;
@@ -1066,8 +1196,8 @@ export class NavGrid implements TerrainQueries {
       if (last < rawLen) {
         const cell = rawBuf[rawLen - 1 - last];
         const cx = cell % width;
-        lx = minX + (cx + 0.5) * size - HALF;
-        ly = HALF - (minZ + (((cell - cx) / width) + 0.5) * size);
+        lx = cellX[cx];
+        ly = cellY[(cell - cx) / width];
       } else {
         lx = endX;
         ly = endY;

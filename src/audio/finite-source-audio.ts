@@ -44,6 +44,11 @@ interface Voice<K extends string> {
   stopAtTick: number | null;
   fadeStartTick: number | null;
 }
+let sharedFiniteAudioDecoder: OfflineAudioContext | null = null;
+function finiteAudioDecoder(): OfflineAudioContext {
+  return (sharedFiniteAudioDecoder ??= new OfflineAudioContext(1, 1, 44100));
+}
+
 /** Source SFX with optional whole-buffer looping. Local phase/listener/master mix, cap-zero handling and
  * equal-priority admission order do not certify native dispatch or bus behavior. */
 export class FiniteSourceAudio<K extends string, R extends { id: number; startTick: number }> {
@@ -68,7 +73,7 @@ export class FiniteSourceAudio<K extends string, R extends { id: number; startTi
     this.status = 'loading';
     return (this.loading = (async () => {
       try {
-        const decoder = new OfflineAudioContext(1, 1, 44100);
+        const decoder = finiteAudioDecoder();
         const files = new Map<string, Promise<AudioBuffer>>();
         const decode = (url: string) => {
           let pending = files.get(url);

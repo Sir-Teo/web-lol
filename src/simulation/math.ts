@@ -3,6 +3,36 @@ export interface Vec2 {
   y: number;
 }
 export const distance = (a: Vec2, b: Vec2) => Math.hypot(a.x - b.x, a.y - b.y);
+export function distanceLeqXY(ax: number, ay: number, bx: number, by: number, r: number): boolean {
+  if (r < 0) return false;
+  const dx = ax - bx;
+  if (dx > r || dx < -r) return false;
+  const dy = ay - by;
+  if (dy > r || dy < -r) return false;
+  const sq = dx * dx + dy * dy;
+  const r2 = r * r;
+  if (sq > r2 * 1.000001) return false;
+  if (sq < r2 * 0.999999) return true;
+  return Math.hypot(dx, dy) <= r;
+}
+export function distanceLeq(a: Vec2, b: Vec2, r: number): boolean {
+  return distanceLeqXY(a.x, a.y, b.x, b.y, r);
+}
+export function distanceLt(a: Vec2, b: Vec2, r: number): boolean {
+  if (r <= 0) return false;
+  const dx = a.x - b.x;
+  if (dx >= r || dx <= -r) return false;
+  const dy = a.y - b.y;
+  if (dy >= r || dy <= -r) return false;
+  const sq = dx * dx + dy * dy;
+  const r2 = r * r;
+  if (sq > r2 * 1.000001) return false;
+  if (sq < r2 * 0.999999) return true;
+  return Math.hypot(dx, dy) < r;
+}
+export function distanceGt(a: Vec2, b: Vec2, r: number): boolean {
+  return !distanceLeqXY(a.x, a.y, b.x, b.y, r);
+}
 export const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 export const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 export function direction(a: Vec2, b: Vec2): Vec2 {

@@ -1,5 +1,3 @@
-import { LUX_SCORCHES } from './lux-scorches';
-import { LUX_BEAM_LAYERS } from './lux-beam-layers';
 const CAST_SECONDS = 1;
 // Parent spell values and conflicting child metadata retained in docs/reference/lux-r.json.
 export const LUX_R = {
@@ -11,8 +9,7 @@ export const LUX_R = {
   castSeconds: CAST_SECONDS,
   range: 3340,
   halfWidth: 95,
-  // Retain every selected source layer through its final authored endpoint.
-  presentationSeconds:
-    Math.max(...[...LUX_BEAM_LAYERS, ...LUX_SCORCHES].map((layer) => layer.delay + layer.life)) -
-    CAST_SECONDS,
+  // Retain every selected source layer through its final authored endpoint
+  // (derived from LUX_BEAM_LAYERS & LUX_SCORCHES without pulling render tables into the entry chunk).
+  presentationSeconds: 1.5,
 } as const;

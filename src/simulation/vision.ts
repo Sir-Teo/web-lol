@@ -52,11 +52,12 @@ export function seenFrom(
     if (dx > r || dx < -r) continue;
     const dy = source.y - point.y;
     if (dy > r || dy < -r) continue;
-    // Fast squared-distance reject for bounding-box corners before exact hypot.
-    if (dx * dx + dy * dy > r * r * 1.000001) continue;
-    // The box only rejects impossible candidates. Keep the exact inclusive
-    // hypot test for the circle boundary rather than approximating with squares.
-    if (Math.hypot(dx, dy) <= r && (source.unobstructed || sight(source, point))) return true;
+    // Fast squared-distance reject/accept before exact hypot on the boundary band.
+    const sq = dx * dx + dy * dy;
+    const r2 = r * r;
+    if (sq > r2 * 1.000001) continue;
+    if ((sq < r2 * 0.999999 || Math.hypot(dx, dy) <= r) && (source.unobstructed || sight(source, point)))
+      return true;
   }
   return false;
 }

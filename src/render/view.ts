@@ -42,16 +42,11 @@ import { Milestone6Visuals } from './milestone6-visuals';
 import { CONTROL_WARD_POLICY, FARSIGHT_POLICY } from '../content/faelights';
 import { DARIUS_KIT, EZREAL_KIT, MORGANA_KIT, VI_KIT } from '../content/milestone6-champions';
 import { hasBlackShield } from '../simulation/milestone6-champions';
+import { LazyLuxVfx } from './lazy-lux-vfx';
 import { LazyGarenDecisiveStrike } from './lazy-garen-decisive-strike';
-import { LuxIlluminationTriggers } from './lux-illumination-triggers';
-import { LuxIllumination } from './lux-illumination';
 import type { MapTexturePrefetch } from './map-texture-prefetch';
 import type { MapTextureResidency } from './map-texture-residency';
-import { LuxGroundWarnings } from './lux-ground-warnings';
-import { LuxGroundCharge } from './lux-ground-charge';
-import { LuxScorches } from './lux-scorches';
 import { groundDisplayListSort, setGroundRenderStage } from './ground-display-list';
-import { LuxBokeh } from './lux-bokeh';
 import { structureModelMatrix } from './structure-transform';
 import { structurePose } from './structure-pose';
 import { structureAnimationProfile } from '../content/structure-animation';
@@ -59,7 +54,6 @@ import { advanceAnimationTimeline, animationLayers } from '../simulation/animati
 import { applyMobileAnimation } from './mobile-animation';
 import { RigPoseCulling } from './rig-pose-culling';
 import { mobilePose } from './mobile-pose';
-import { LuxImpacts } from './lux-impacts';
 import { LazyGarenBasicAttacks } from './lazy-garen-basic-attacks';
 import { LazyHighlanderKills } from './lazy-masteryi-r-kills';
 import { LazyHighlanderCasts } from './lazy-masteryi-r-casts';
@@ -71,9 +65,6 @@ import { LazyAhriWParticles } from './lazy-ahri-w-effects';
 import { LazyAhriEParticles } from './lazy-ahri-e-effects';
 import { LazyAhriRParticles } from './lazy-ahri-r-effects';
 import { LazyAlphaContacts } from './lazy-masteryi-q-contacts';
-import { LuxAttackCrescents } from './lux-attack-crescents';
-import { LuxAttackTrails } from './lux-attack-trails';
-import { LuxAttackHoops } from './lux-attack-hoops';
 import { LUX_BINDING } from '../content/lux-binding';
 import { LUX_W } from '../content/lux-w';
 import { LUX_R } from '../content/lux-r';
@@ -81,10 +72,6 @@ import { LUX_E_SOURCE } from '../content/lux-e';
 import { LUX_E_POLICY } from '../content/lux-e-policy';
 import * as THREE from 'three';
 import { TICK_RATE } from '../content/rules';
-import { LuxSingularities } from './lux-singularities';
-import { LuxChargeRays } from './lux-charge-rays';
-import { LuxRStreaks } from './lux-r-streaks';
-import { LuxBeams } from './lux-beams';
 import { LUX } from '../content/lux-progression';
 import { GAREN } from '../content/garen-progression';
 import { AHRI } from '../content/ahri-progression';
@@ -159,7 +146,11 @@ const ACCESSIBILITY_VIEW_PALETTES: Record<
 import { flurryFlight } from './flurry-flight';
 import { PRACTICE_FIXTURE } from '../content/practice-fixture';
 import type { Battlefield } from '../simulation/battlefield';
-import { loadRift } from './rift-assets';
+import {
+  loadRift,
+  loadRiftMinimap,
+  type StaticGeometryBacking,
+} from './rift-assets';
 import { clamp, direction, lerp, type Vec2 } from '../simulation/math';
 import { isStructureKind, type ChampionIdentity, type Team, type Unit } from '../simulation/types';
 import type { World } from '../simulation/world';
@@ -231,24 +222,53 @@ export class GameView {
   scene = new THREE.Scene();
   readonly particleDistortion = new ParticleDistortionPass();
   readonly particleEarlyDistortion = new ParticleDistortionPass();
-  luxSingularities = new LuxSingularities(
+  readonly luxVfx = new LazyLuxVfx(
     this.scene,
     (p) => this.ground(p),
     () => this.camera
   );
-  luxAttackCrescents = new LuxAttackCrescents(this.scene, (p) => this.ground(p));
-  luxAttackTrails = new LuxAttackTrails(this.scene, (p) => this.ground(p));
-  luxAttackHoops = new LuxAttackHoops(this.scene, (p) => this.ground(p));
-  luxIllumination = new LuxIllumination(this.scene);
-  luxIlluminationTriggers = new LuxIlluminationTriggers(this.scene, (p) => this.ground(p));
-  luxImpacts = new LuxImpacts(this.scene, (p) => this.ground(p));
-  luxChargeRays = new LuxChargeRays(this.scene, (p) => this.ground(p));
-  luxGroundWarnings = new LuxGroundWarnings(this.scene);
-  luxGroundCharge = new LuxGroundCharge(this.scene);
-  luxScorches = new LuxScorches(this.scene);
-  luxBokeh = new LuxBokeh(this.scene, (p) => this.ground(p));
-  luxStreaks = new LuxRStreaks(this.scene, (p) => this.ground(p));
-  luxBeams = new LuxBeams(this.scene, (p) => this.ground(p));
+  get luxSingularities() {
+    return this.luxVfx.bundle?.luxSingularities;
+  }
+  get luxAttackCrescents() {
+    return this.luxVfx.bundle?.luxAttackCrescents;
+  }
+  get luxAttackTrails() {
+    return this.luxVfx.bundle?.luxAttackTrails;
+  }
+  get luxAttackHoops() {
+    return this.luxVfx.bundle?.luxAttackHoops;
+  }
+  get luxIllumination() {
+    return this.luxVfx.bundle?.luxIllumination;
+  }
+  get luxIlluminationTriggers() {
+    return this.luxVfx.bundle?.luxIlluminationTriggers;
+  }
+  get luxImpacts() {
+    return this.luxVfx.bundle?.luxImpacts;
+  }
+  get luxChargeRays() {
+    return this.luxVfx.bundle?.luxChargeRays;
+  }
+  get luxGroundWarnings() {
+    return this.luxVfx.bundle?.luxGroundWarnings;
+  }
+  get luxGroundCharge() {
+    return this.luxVfx.bundle?.luxGroundCharge;
+  }
+  get luxScorches() {
+    return this.luxVfx.bundle?.luxScorches;
+  }
+  get luxBokeh() {
+    return this.luxVfx.bundle?.luxBokeh;
+  }
+  get luxStreaks() {
+    return this.luxVfx.bundle?.luxStreaks;
+  }
+  get luxBeams() {
+    return this.luxVfx.bundle?.luxBeams;
+  }
   wind = new HawkshotWind(this.scene, (p) => this.ground(p));
   garenJustice = new LazyGarenJustice(this.scene, (p) => this.ground(p));
   garenDecisiveStrike = new LazyGarenDecisiveStrike(
@@ -388,9 +408,31 @@ export class GameView {
   >();
   mapTexture: THREE.CanvasTexture;
   private ray = new THREE.Raycaster();
+  private rayNdc = new THREE.Vector2();
   private plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   private cameraDragPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   private projector = new THREE.Vector3();
+  private readonly barScreen = { x: 0, y: 0, visible: false };
+  private readonly poseScratch: import('./mobile-pose').MobilePose = {
+    kind: 'idle',
+    clip: 'idle1',
+    time: 0,
+    rate: 1,
+    loop: true,
+    unclampedTime: 0,
+    cut: false,
+    settled: false,
+  };
+  private readonly endpointScratch: import('./mobile-pose').MobilePose = {
+    kind: 'idle',
+    clip: 'idle1',
+    time: 0,
+    rate: 1,
+    loop: true,
+    unclampedTime: 0,
+    cut: false,
+    settled: false,
+  };
   private projectileModels = new Map<number, THREE.Group>();
   private foxFireModels = new Map<string, THREE.Group>();
   private spiritBoltModels = new Map<string, THREE.Group>();
@@ -472,6 +514,7 @@ export class GameView {
       this.meditateCasts,
       this.meditateDamage,
       this.sunlight,
+      this.luxVfx,
     ])
       effect.onReady = renderReady;
     // In Three r186, renderer.alpha controls the clear value while its default
@@ -659,16 +702,19 @@ export class GameView {
   private mapTexturePrefetch?: MapTexturePrefetch;
   private mapTextureBackingReset?: () => void;
   private mapPrepareVisibleTextures?: (camera: THREE.Camera) => Promise<void>;
+  private mapGeometryBacking?: StaticGeometryBacking;
   async loadEnvironment(): Promise<void> {
     if (this.battlefield.id !== 'rift') return;
     const [terrain, image] = await Promise.all([
-      loadRift(this.renderer, false, { cpuTextureCacheBytes: 24 * 1024 * 1024 }),
-      new Promise<HTMLImageElement>((resolve, reject) => {
-        const image = new Image();
-        image.onload = () => resolve(image);
-        image.onerror = () => reject(new Error('Minimap image could not be loaded'));
-        image.src = 'assets/maps/rift-minimap.webp';
+      loadRift(this.renderer, false, {
+        cpuTextureCacheBytes: 4 * 1024 * 1024,
+        dropStaticCpuGeometry: true,
+        keepCpuPositionAndIndex: (mesh) => {
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          return mats.some((m) => terrainDecalReceiver(mesh, m, 'rift'));
+        },
       }),
+      loadRiftMinimap(),
     ]);
     const root = new THREE.Group();
     root.scale.set(SCALE, SCALE, -SCALE);
@@ -678,6 +724,7 @@ export class GameView {
     this.mapTexturePrefetch = terrain.userData.texturePrefetch;
     this.mapTextureBackingReset = terrain.userData.resetTextureBacking;
     this.mapPrepareVisibleTextures = terrain.userData.prepareVisibleTextures;
+    this.mapGeometryBacking = terrain.userData.staticGeometryBacking;
     this.scene.add(root);
     // Terrain has no animated transforms. Bake its final world placement once;
     // fog uniforms and materials remain live, as do all separate unit models.
@@ -699,6 +746,12 @@ export class GameView {
   }
   async prepareVisibleTextures(): Promise<void> {
     await this.mapPrepareVisibleTextures?.(this.camera);
+  }
+  flushStaticGeometryToGpu(): void {
+    this.mapGeometryBacking?.flushToGpu(this.renderer);
+  }
+  async restoreContextResources(): Promise<void> {
+    await this.mapGeometryBacking?.restoreIfNeeded(this.renderer);
   }
   private applyRiftFog(root: THREE.Object3D): void {
     root.traverse((object) => {
@@ -762,10 +815,8 @@ export class GameView {
     this.camera.updateMatrixWorld();
   }
   worldPoint(x: number, y: number): Vec2 | null {
-    this.ray.setFromCamera(
-      new THREE.Vector2((x / this.width) * 2 - 1, 1 - (y / this.height) * 2),
-      this.camera
-    );
+    this.rayNdc.set((x / this.width) * 2 - 1, 1 - (y / this.height) * 2);
+    this.ray.setFromCamera(this.rayNdc, this.camera);
     if (this.battlefield.id === 'practice-fixture') {
       const hit = this.ray.ray.intersectPlane(this.plane, this.projector);
       return hit ? { x: hit.x / SCALE, y: hit.z / SCALE } : null;
@@ -797,10 +848,11 @@ export class GameView {
     }
     return null;
   }
-  screenPoint(
+  private screenPointInto(
     point: Vec2 & { structureTransform?: readonly number[] },
-    elevation = 0
-  ): { x: number; y: number; visible: boolean } {
+    elevation: number,
+    out: { x: number; y: number; visible: boolean }
+  ): void {
     this.projector
       .set(
         point.x * SCALE,
@@ -809,11 +861,17 @@ export class GameView {
         point.y * SCALE
       )
       .project(this.camera);
-    return {
-      x: (this.projector.x + 1) * 0.5 * this.width,
-      y: (1 - this.projector.y) * 0.5 * this.height,
-      visible: this.projector.z > -1 && this.projector.z < 1,
-    };
+    out.x = (this.projector.x + 1) * 0.5 * this.width;
+    out.y = (1 - this.projector.y) * 0.5 * this.height;
+    out.visible = this.projector.z > -1 && this.projector.z < 1;
+  }
+  screenPoint(
+    point: Vec2 & { structureTransform?: readonly number[] },
+    elevation = 0
+  ): { x: number; y: number; visible: boolean } {
+    const out = { x: 0, y: 0, visible: false };
+    this.screenPointInto(point, elevation, out);
+    return out;
   }
   private projectPosition(x: number, y: number, z: number) {
     this.projector.set(x, y, z).project(this.camera);
@@ -1166,7 +1224,9 @@ export class GameView {
           u.kind === 'melee' ||
           u.kind === 'caster' ||
           u.kind === 'siege' ||
-          u.kind === 'super') &&
+          u.kind === 'super' ||
+          u.kind === 'ward' ||
+          (u.kind === 'monster' && u.monster.species !== 'baron')) &&
         !u.sunlight &&
         u.illumination.length === 0 &&
         this.rigPoseCulling.canSkip(model.root);
@@ -1222,7 +1282,7 @@ export class GameView {
         action.clampWhenFinished = true;
         action.time = Math.min(selected.durationSeconds, age);
         action.paused = true;
-        model.mixer.update(0);
+        if (!skipPose) model.mixer.update(0);
       }
       if (
         !isStructureKind(u.kind) &&
@@ -1232,13 +1292,31 @@ export class GameView {
         model.clipDurations
       ) {
         const champState = u.kind === 'champion' ? world.championStateOf(u) : undefined;
-        const pose = mobilePose(u, champState, world.tick, alpha, model.clipDurations, terminalAge);
+        const pose = mobilePose(
+          u,
+          champState,
+          world.tick,
+          alpha,
+          model.clipDurations,
+          terminalAge,
+          undefined,
+          this.poseScratch
+        );
         for (const mesh of model.spawnSubmeshes ?? []) mesh.visible = pose.kind === 'spawn';
         if (!skipPose) {
           const endpoint =
             alpha === 1 && terminalAge === 0
               ? pose
-              : mobilePose(u, champState, world.tick, 1, model.clipDurations);
+              : mobilePose(
+                  u,
+                  champState,
+                  world.tick,
+                  1,
+                  model.clipDurations,
+                  0,
+                  undefined,
+                  this.endpointScratch
+                );
           const timeline = advanceAnimationTimeline(
             u.animationTimeline,
             endpoint,
@@ -1274,17 +1352,7 @@ export class GameView {
       this.syncFoxFires(world, alpha);
       this.syncSpiritBolts(world, alpha);
       this.syncEssences(world, alpha);
-      this.luxBeams.update(world, alpha, this.camera, terminalAge);
-      this.luxStreaks.update(world, alpha, terminalAge);
-      this.luxScorches.update(world, alpha, terminalAge);
-      this.luxGroundCharge.update(world, alpha);
-      this.luxGroundWarnings.update(world, alpha);
-      this.luxBokeh.update(world, alpha, this.camera, terminalAge);
-      this.luxChargeRays.update(world, alpha, this.camera);
-      this.luxAttackHoops.update(world, alpha, this.camera, terminalAge);
-      this.luxAttackTrails.update(world, alpha, terminalAge);
-      this.luxAttackCrescents.update(world, alpha, terminalAge);
-      this.luxImpacts.update(world, alpha, this.camera, terminalAge);
+      this.luxVfx.update(world, alpha, this.camera, this.models, terminalAge);
       this.leonaDaybreak.update(world, alpha, this.camera, terminalAge);
       this.leonaEclipseSkins.update(world, alpha, terminalAge);
       this.leonaZenithSkins.update(world, alpha, terminalAge);
@@ -1295,9 +1363,6 @@ export class GameView {
       this.leonaSolarSurfaces.update(world, alpha, this.camera, terminalAge);
       this.leonaEclipseSurfaces.update(world, alpha, this.camera, terminalAge);
       this.sunlight.update(world, alpha, this.camera, this.models, terminalAge);
-      this.luxIllumination.update(world, alpha, this.camera, this.models);
-      this.luxIlluminationTriggers.update(world, alpha, this.camera, terminalAge);
-      this.luxSingularities.update(world, alpha, terminalAge);
       this.wind.update(world);
       this.garenSpin.update(world, alpha, terminalAge);
       this.garenJustice.update(world, alpha, this.camera, this.models, terminalAge);
@@ -1616,9 +1681,11 @@ export class GameView {
       return;
     }
     if (!bar) bar = this.ensureBar(u);
-    const screen = this.screenPoint(
+    const screen = this.barScreen;
+    this.screenPointInto(
       u.structureTransform ? u : p,
-      unitBarHeight(u, model ?? this.models.get(u.id))
+      unitBarHeight(u, model ?? this.models.get(u.id)),
+      screen
     );
     const hidden = !world.alive(u) || !visible || !screen.visible;
     if (bar.hidden !== hidden) bar.hidden = hidden;
@@ -2234,6 +2301,7 @@ export class GameView {
 
   /** Dispose all context-owned render targets and clear stale soft-depth bindings on WebGL loss. */
   disposeContextResources(): void {
+    this.mapGeometryBacking?.markContextLost();
     this.mapTextureBackingReset?.();
     this.mapTextureResidency?.contextRestored();
     this.softDepthActiveMask = 0;

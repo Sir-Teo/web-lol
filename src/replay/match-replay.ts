@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from '../simulation/fast-schema';
 import { isBotDifficulty, type BotDifficulty } from '../content/bot-difficulty';
 import { championProfile } from '../content/champion-profiles';
 import { ITEMS, TICK_RATE } from '../content/rules';

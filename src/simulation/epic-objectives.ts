@@ -111,6 +111,7 @@ function countDragonElement(stacks: readonly DragonElement[], element: DragonEle
   return count;
 }
 
+const voidElderBurnQuiet = new WeakSet<World>();
 export function advanceRiftObjectives(w: World): void {
   const obj = w.riftObjectives;
   if (!obj || w.winner) return;
@@ -143,6 +144,7 @@ export function advanceRiftObjectives(w: World): void {
         if (u && shouldDespawnFromTopPit(w.tick, EPIC_OBJECTIVE_TIMING.voidgrubDespawnTick, u)) {
           u.hp = 0;
           u.deadAt = w.tick;
+          w.noteExpiringCorpse(u);
           obj.voidgrubs.unitIds = obj.voidgrubs.unitIds.filter((x) => x !== id);
         }
       }
@@ -179,6 +181,7 @@ export function advanceRiftObjectives(w: World): void {
     } else if (shouldDespawnFromTopPit(w.tick, EPIC_OBJECTIVE_TIMING.heraldDespawnTick, h)) {
       h.hp = 0;
       h.deadAt = w.tick;
+      w.noteExpiringCorpse(h);
       obj.herald.unitId = null;
     }
   } else if (
@@ -238,28 +241,37 @@ export function advanceRiftObjectives(w: World): void {
     obj.voidgrubs.stacks.blue > 0 ||
     obj.voidgrubs.stacks.red > 0 ||
     obj.dragon.soulTeam !== null;
-  if (hasVoidOrElder) {
-    for (let i = 0; i < w.units.length; i++) {
-      const u = w.units[i];
+  if (hasVoidOrElder && !voidElderBurnQuiet.has(w)) {
+    let anyBurn = false;
+    const units = w.units;
+    for (let i = 0; i < units.length; i++) {
+      const u = units[i];
       if (u.voidTouchBurn) {
         if (!w.alive(u) || u.voidTouchBurn.endTick < w.tick) u.voidTouchBurn = undefined;
-        else if (w.tick >= u.voidTouchBurn.nextTick) {
-          const interval = u.voidTouchBurn.intervalTicks ?? TICK_RATE;
-          u.voidTouchBurn.nextTick += interval;
-          const owner = w.unit(u.voidTouchBurn.sourceId);
-          if (owner)
-            w.damage(owner, u, (u.voidTouchBurn.dps * interval) / TICK_RATE, 'true', 'objective');
+        else {
+          anyBurn = true;
+          if (w.tick >= u.voidTouchBurn.nextTick) {
+            const interval = u.voidTouchBurn.intervalTicks ?? TICK_RATE;
+            u.voidTouchBurn.nextTick += interval;
+            const owner = w.unit(u.voidTouchBurn.sourceId);
+            if (owner)
+              w.damage(owner, u, (u.voidTouchBurn.dps * interval) / TICK_RATE, 'true', 'objective');
+          }
         }
       }
       if (u.elderBurn) {
         if (!w.alive(u) || u.elderBurn.endTick < w.tick) u.elderBurn = undefined;
-        else if (w.tick >= u.elderBurn.nextTick) {
-          u.elderBurn.nextTick += TICK_RATE;
-          const owner = w.unit(u.elderBurn.sourceId);
-          if (owner) w.damage(owner, u, u.elderBurn.dps, 'true', 'objective');
+        else {
+          anyBurn = true;
+          if (w.tick >= u.elderBurn.nextTick) {
+            u.elderBurn.nextTick += TICK_RATE;
+            const owner = w.unit(u.elderBurn.sourceId);
+            if (owner) w.damage(owner, u, u.elderBurn.dps, 'true', 'objective');
+          }
         }
       }
     }
+    if (!anyBurn) voidElderBurnQuiet.add(w);
   }
   if (checkWater || checkEarth) {
     const champs = w.activeChampions();
@@ -618,6 +630,7 @@ export function onObjectivePostHitEffects(
         : EPIC_OBJECTIVE_TIMING.voidTouchMeleeDamagePerTick[grubStacks - 1] *
           (isMeleeChampion(source.champion) ? 1 : 0.5);
       const burn = target.voidTouchBurn;
+      voidElderBurnQuiet.delete(w);
       target.voidTouchBurn = {
         sourceId: source.id,
         dps: (damagePerTick * TICK_RATE) / interval,
@@ -735,6 +748,7 @@ export function onObjectivePostHitEffects(
     obj.dragon.elderBuff.holders.includes(source.id) &&
     w.alive(target)
   ) {
+    voidElderBurnQuiet.delete(w);
     target.elderBurn = {
       sourceId: source.id,
       dps: EPIC_OBJECTIVE_TIMING.elderBurnTotalTrueDamage / 3,

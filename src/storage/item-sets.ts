@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from '../simulation/fast-schema';
 import type { ITEMS } from '../content/rules';
 import type { Battlefield } from '../simulation/battlefield';
 import type { ChampionIdentity } from '../simulation/types';

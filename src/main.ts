@@ -1,15 +1,5 @@
 import { publicSelectableChampion, selectableChampion } from './content/champion-profiles';
 import { DEFAULT_BOT_DIFFICULTY, type BotDifficulty } from './content/bot-difficulty';
-import { loadLuxIlluminationTriggerTextures } from './render/lux-illumination-triggers';
-import { loadLuxESource } from './render/lux-e-source';
-import { loadLuxIlluminationTextures } from './render/lux-illumination';
-import { loadLuxGroundWarningTextures } from './render/lux-ground-warnings';
-import { loadLuxGroundChargeTextures } from './render/lux-ground-charge';
-import { loadLuxScorchTextures } from './render/lux-scorches';
-import { loadLuxImpactTextures } from './render/lux-impacts';
-import { loadLuxCrescentAssets } from './render/lux-attack-crescents';
-import { loadLuxTrailTextures } from './render/lux-attack-trails';
-import { loadLuxAttackTextures } from './render/lux-attack-hoops';
 import './style.css';
 import { readMatch, writeMatch, replaceMatch, recoveryMatchKey } from './storage/match-store';
 import { RecoveryCheckpoints } from './storage/recovery-checkpoints';
@@ -54,11 +44,13 @@ import { isPlayerFeedback } from './ui/player-feedback';
 import { loadInterfaceFonts } from './ui/fonts';
 import { GameInput } from './input/input';
 import { GameAudio } from './audio/audio';
-import { loadLuxChargeRayTextures } from './render/lux-charge-rays';
-import { loadLuxBokehTextures } from './render/lux-bokeh';
-import { loadLuxRStreakTextures } from './render/lux-r-streaks';
-import { loadLuxBeamTextures } from './render/lux-beams';
-import { ensureModelLoaded, loadReferenceModels, prefetchReferenceModelBytes } from './render/models';
+import {
+  ensureModelLoaded,
+  loadReferenceModels,
+  prefetchCoreReferenceModels,
+  prefetchReferenceModelBytes,
+} from './render/models';
+import { prefetchRiftEnvironment } from './render/rift-assets';
 import type { RuneLoadout } from './content/runes';
 import { applyInitialRuneShards, createChampionRuneState } from './simulation/runes';
 import { RIFT_CAMPS } from './content/rift-camps';
@@ -135,10 +127,27 @@ async function boot(): Promise<void> {
                         : fixture
                           ? PRACTICE_FIXTURE.id
                           : 'rift';
-  // Start battlefield, saved match, recovery probe, and font loads concurrently.
+  // Start battlefield, saved match, recovery probe, font loads, and Rift environment/model prefetches concurrently.
+  if (!fixture) {
+    prefetchRiftEnvironment();
+    prefetchCoreReferenceModels();
+  }
   const fontsReady = loadInterfaceFonts();
   const savedMatchRead = readMatch(saveKey)
-    .then((saved) => ({ saved, error: null as unknown }))
+    .then((saved) => {
+      if (saved && !fixture) {
+        // Prefetch champion GLBs referenced in the saved match while battlefield & WebGL initialize.
+        const champRigs: string[] = [];
+        const re = /"champion":"([a-z]+)"/g;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(saved)) !== null) {
+          const rig = `${m[1]}-base`;
+          if (!champRigs.includes(rig)) champRigs.push(rig);
+        }
+        if (champRigs.length) void prefetchReferenceModelBytes(champRigs);
+      }
+      return { saved, error: null as unknown };
+    })
     .catch((error) => ({ saved: undefined as string | undefined, error }));
   const recoveryMatchRead = readMatch(recoveryMatchKey(saveKey))
     .then((value) => value !== undefined)
@@ -769,22 +778,7 @@ async function boot(): Promise<void> {
     view.garenPerseverance.load(),
     view.garenBasicAttacks.load(),
   ];
-  const loadLuxVfx = () => [
-    loadLuxBeamTextures(),
-    loadLuxRStreakTextures(),
-    loadLuxBokehTextures(),
-    loadLuxScorchTextures(),
-    loadLuxGroundChargeTextures(),
-    loadLuxGroundWarningTextures(),
-    loadLuxChargeRayTextures(),
-    loadLuxAttackTextures(),
-    loadLuxImpactTextures(),
-    loadLuxIlluminationTextures(),
-    loadLuxIlluminationTriggerTextures(),
-    loadLuxESource(),
-    loadLuxTrailTextures(),
-    loadLuxCrescentAssets(),
-  ];
+  const loadLuxVfx = () => [view.luxVfx.load()];
   const warmDeferred5v5Assets = (targetWorld: World, stage: 'requests' | 'rest'): Promise<void> => {
     const spec = deferred5v5Spec(targetWorld);
     if (!spec.canDeferEarly5v5) return Promise.resolve();
@@ -960,6 +954,9 @@ async function boot(): Promise<void> {
     cancelWarmup = cancel;
     try {
       const current = activeWorld();
+      await view.restoreContextResources();
+      if (generation !== graphicsGeneration || view.renderer.getContext().isContextLost())
+        return false;
       if (deferFullCompile) {
         view.render(current, 1, elapsed, true);
         return generation === graphicsGeneration && !view.renderer.getContext().isContextLost();
@@ -1029,6 +1026,9 @@ async function boot(): Promise<void> {
   if (!hud.graphicsState) await warmGraphics(true);
   if (early5v5Boot) void warmDeferred5v5Assets(world, 'requests');
   loading.classList.add('finished');
+  window.setTimeout(() => {
+    if (!signal.aborted) view.flushStaticGeometryToGpu();
+  }, 0);
   if (saveNotice) hud.toast(saveNotice);
   else if (recoveryAvailable) hud.toast('A recovery checkpoint is available in Match files.');
   else if (restored) hud.toast('Saved match restored. Resume when you’re ready.');

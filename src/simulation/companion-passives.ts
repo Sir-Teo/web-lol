@@ -5,12 +5,19 @@ import {
   mosstomperShield,
 } from '../content/companion-policy';
 import { isStructureKind } from './types';
-import { distance } from './math';
+import { distanceLeq } from './math';
 import type { OwnedCompanion, Unit } from './types';
 import type { World } from './world';
 
+const scorchclawQuiet = new WeakSet<World>();
+
 function completed(w: World, id: number) {
-  return w.companions.find((p) => p.ownerId === id && companionStage(p.fed) === 2);
+  const companions = w.companions;
+  for (let i = 0; i < companions.length; i++) {
+    const p = companions[i];
+    if (p.ownerId === id && companionStage(p.fed) === 2) return p;
+  }
+  return undefined;
 }
 function grantMossShield(w: World, owner: Unit): void {
   owner.shields = owner.shields.filter((s) => s.companionGrantTick === undefined);
@@ -39,11 +46,14 @@ export function companionPassiveMonsterKill(w: World, p: OwnedCompanion, owner: 
 }
 /** Positive hostile damage counts even when another shield absorbs all of it. */
 export function noteCompanionPassiveCombat(w: World, source: Unit, target: Unit): void {
-  if (source.team === target.team) return;
-  for (const id of new Set([source.id, target.id])) {
-    const p = completed(w, id);
-    if (p?.passive?.kind === 'mosstomper')
-      p.passive.rechargeTick = w.tick + S.mosstomper.rechargeTicks;
+  if (w.companions.length === 0 || source.team === target.team) return;
+  const p0 = completed(w, source.id);
+  if (p0?.passive?.kind === 'mosstomper')
+    p0.passive.rechargeTick = w.tick + S.mosstomper.rechargeTicks;
+  if (target.id !== source.id) {
+    const p1 = completed(w, target.id);
+    if (p1?.passive?.kind === 'mosstomper')
+      p1.passive.rechargeTick = w.tick + S.mosstomper.rechargeTicks;
   }
 }
 export function companionMovementBonus(w: World, owner: Unit): number {
@@ -106,7 +116,7 @@ export function triggerScorchclaw(w: World, source: Unit, primary: Unit, categor
       !w.alive(target) ||
       !w.targetable(target) ||
       isStructureKind(target.kind) ||
-      distance(primary, target) > S.scorchclaw.radius ||
+      !distanceLeq(primary, target, S.scorchclaw.radius) ||
       (target.kind === 'monster' && target.monster.phase === 'returning')
     )
       continue;
@@ -132,12 +142,15 @@ export function triggerScorchclaw(w: World, source: Unit, primary: Unit, categor
     const index = target.scorchclawBurns.findIndex((b) => b.sourceId === source.id);
     if (index === -1) target.scorchclawBurns.push(burn);
     else target.scorchclawBurns[index] = burn;
+    scorchclawQuiet.delete(w);
   }
 }
 /** Four one-second pulses; an already applied burn survives its owner's death. */
 export function advanceScorchclawBurns(w: World): void {
+  if (scorchclawQuiet.has(w)) return;
   const units = w.units;
   const tick = w.tick;
+  let anyActive = false;
   for (let i = 0; i < units.length; i++) {
     const target = units[i];
     const burns = target.scorchclawBurns;
@@ -169,5 +182,7 @@ export function advanceScorchclawBurns(w: World): void {
       if (burns[j].endTick > tick) burns[write++] = burns[j];
     }
     burns.length = write;
+    if (write > 0) anyActive = true;
   }
+  if (!anyActive) scorchclawQuiet.add(w);
 }

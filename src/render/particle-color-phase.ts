@@ -10,6 +10,8 @@ export function particleColorMaterial<T extends THREE.Material>(material: T): T 
   return material;
 }
 
+const savedMaterialVisibility = new Map<THREE.Material, boolean>();
+
 /** Optional pre-color capture for registered source surfaces/skins/decals.
  * With no early draws the existing single scene render is unchanged. With early
  * draws: base scene (including actors/shadows), one early copy, registered color.
@@ -29,18 +31,27 @@ export function renderParticleColorPhase(
   }
   if (renderer.getRenderTarget() !== null || scene.overrideMaterial !== null)
     throw Error('Particle color phase requires the canvas and original scene materials');
-  const materials = new Map<THREE.Material, boolean>();
+  const materials = savedMaterialVisibility;
+  materials.clear();
+  const visitMaterial = (material: THREE.Material, castShadow: boolean) => {
+    if (!materials.has(material)) materials.set(material, material.visible);
+    if (material.visible && colorMaterials.has(material) && castShadow)
+      throw Error('Particle color phase requires non-shadow-casting particle materials');
+  };
   scene.traverseVisible((object) => {
-    if (!(
-      object instanceof THREE.Mesh ||
-      object instanceof THREE.Line ||
-      object instanceof THREE.Points
-    ))
+    if (
+      !(
+        object instanceof THREE.Mesh ||
+        object instanceof THREE.Line ||
+        object instanceof THREE.Points
+      )
+    )
       return;
-    for (const material of Array.isArray(object.material) ? object.material : [object.material]) {
-      if (!materials.has(material)) materials.set(material, material.visible);
-      if (material.visible && colorMaterials.has(material) && object.castShadow)
-        throw Error('Particle color phase requires non-shadow-casting particle materials');
+    const mat = object.material;
+    if (Array.isArray(mat)) {
+      for (let i = 0; i < mat.length; i++) visitMaterial(mat[i], object.castShadow);
+    } else if (mat) {
+      visitMaterial(mat, object.castShadow);
     }
   });
   const background = scene.background,
@@ -66,6 +77,7 @@ export function renderParticleColorPhase(
     return true;
   } finally {
     for (const [material, visible] of materials) material.visible = visible;
+    materials.clear();
     scene.background = background;
     scene.matrixWorldAutoUpdate = matrixUpdate;
     renderer.autoClear = autoClear;
