@@ -233,7 +233,7 @@ async function captureMap(page, base, capture, browserVersion) {
   await shot('jungle-sources', 'Focused Dragon Crab', 'Source panel and navigation overlay shown');
 }
 
-async function collect(out, build, selectedProfiles) {
+async function collect(out, build, selectedProfiles, { chrome, swiftshader }) {
   const server = await createServer({
     server: { host: '127.0.0.1', port: 0, hmr: false },
     logLevel: 'error',
@@ -246,7 +246,11 @@ async function collect(out, build, selectedProfiles) {
     );
     await server.listen();
     const base = server.resolvedUrls.local[0];
-    browser = await chromium.launch({ channel: 'chrome' });
+    browser = await chromium.launch({
+      ...(chrome ? { executablePath: resolve(chrome) } : { channel: 'chrome' }),
+      // Allow software WebGL without changing Chrome's compositor backend.
+      args: swiftshader ? ['--enable-unsafe-swiftshader'] : [],
+    });
     const version = browser.version();
     for (const profile of selectedProfiles) {
       const { viewport, settings } = profiles[profile];
@@ -284,7 +288,7 @@ async function collect(out, build, selectedProfiles) {
         });
         const errors = [];
         page.on('pageerror', (error) => errors.push(error.message));
-        page.setDefaultTimeout(30000);
+        page.setDefaultTimeout(swiftshader ? 120000 : 30000);
         try {
           await run(page, base, save, version, PLAYER_SETTINGS_STORAGE_KEY, settings);
           assert.deepEqual(errors, [], `${profile} ${run.name} raised runtime errors`);
@@ -364,7 +368,7 @@ function compareMatrix(out, baselineDir, previous, captures, selectedProfiles) {
 }
 
 const usage =
-  'Usage: node tools/qa/capture-visual.mjs --out <new-directory> --build <local-build-id> [--profile desktop|compact] [--against <baseline-directory>]';
+  'Usage: node tools/qa/capture-visual.mjs --out <new-directory> --build <local-build-id> [--profile desktop|compact] [--against <baseline-directory>] [--chrome <path>] [--swiftshader]';
 try {
   const { values } = parseArgs({
     options: {
@@ -372,6 +376,8 @@ try {
       build: { type: 'string' },
       profile: { type: 'string' },
       against: { type: 'string' },
+      chrome: { type: 'string' },
+      swiftshader: { type: 'boolean' },
       help: { type: 'boolean' },
     },
   });
@@ -392,7 +398,7 @@ try {
       : null;
     mkdirSync(dirname(out), { recursive: true });
     mkdirSync(out);
-    const captures = await collect(out, values.build.trim(), selectedProfiles);
+    const captures = await collect(out, values.build.trim(), selectedProfiles, values);
     writeJson(join(out, 'manifest.json'), { format: 1, captures });
     if (baseline) {
       const results = compareMatrix(

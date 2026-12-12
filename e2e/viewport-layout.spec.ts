@@ -208,6 +208,10 @@ test('player-facing dialog pages fit a compact viewport without hiding their act
       const entry = page.locator('#audit-list .audit-entry').last();
       await entry.scrollIntoViewIfNeeded();
       await expect(entry).toBeInViewport({ ratio: 0.99 });
+      await page.setViewportSize({ width: 360, height: 350 });
+      await button('unimplemented').click();
+      await expect(dialog.getByText('No entries in this category.')).toBeInViewport({ ratio: 1 });
+      await page.setViewportSize({ width: 360, height: 500 });
       await expect(back).toBeInViewport({ ratio: 1 });
       await expect(close).toBeInViewport({ ratio: 1 });
     }
@@ -222,8 +226,20 @@ test('player-facing dialog pages fit a compact viewport without hiding their act
   }
   await close.click();
 
+  await page.setViewportSize({ width: 360, height: 350 });
   await page.locator('#practice-button').click();
   await visibleBounds();
+  const practiceTitle = dialog.getByRole('heading', { name: 'Practice tools' });
+  await expect(practiceTitle).toBeInViewport({ ratio: 1 });
+  await expect(dialog.locator('.practice-grid button').first()).toBeInViewport({ ratio: 1 });
+  const resume = button('Return to the Rift');
+  await resume.scrollIntoViewIfNeeded();
+  await expect(resume).toBeInViewport({ ratio: 1 });
+  await expect(practiceTitle).toBeInViewport({ ratio: 1 });
+  expect((await box(dialog.locator('.menu-scroll'))).y).toBeGreaterThanOrEqual(
+    (await box(close)).y + (await box(close)).height
+  );
+  await page.setViewportSize({ width: 360, height: 500 });
   await close.click();
   await page.locator('#shop-button').click();
   await visibleBounds();
@@ -303,7 +319,9 @@ test('the match chooser keeps both modes and the save warning visible while edit
     expect(await dialog.evaluate((node) => node.scrollTop)).toBe(0);
     await dialog.locator('.match-setup-scroll').evaluate((node) => (node.scrollTop = 0));
     if (width === 360 && height === 350) {
-      await expect(button('Ashe')).toBeInViewport({ ratio: 1 });
+      for (let i = 0; i < 4; i++) {
+        await expect(roster.getByRole('button').nth(i)).toBeInViewport({ ratio: 1 });
+      }
       await page.screenshot({ path: info.outputPath('match-chooser-compact.png') });
     }
   }

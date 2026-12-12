@@ -53,3 +53,24 @@ test('the saved catalog view accepts only supported tabs', () => {
   ).toBe('recommended');
   expect(sanitizePlayerSettings({ shopCatalogTab: 'item-sets' }).shopCatalogTab).toBe('all');
 });
+
+test('3D resolution is a browser preference with a full-resolution fallback', () => {
+  for (const renderScale of [undefined, 0, 101, '70', 64, Infinity, null])
+    expect(sanitizePlayerSettings({ renderScale }).renderScale).toBe(100);
+  let serialized = '{}';
+  const storage = {
+    getItem: () => serialized,
+    setItem: (_key: string, value: string) => {
+      serialized = value;
+    },
+  };
+  for (const renderScale of [50, 70, 85, 100] as const) {
+    savePlayerSettings({ ...loadPlayerSettings(storage, false), renderScale }, storage);
+    expect(loadPlayerSettings(storage, false)).toMatchObject({
+      renderScale,
+      hudScale: 1,
+      minimapScale: 100,
+      shopScale: 100,
+    });
+  }
+});

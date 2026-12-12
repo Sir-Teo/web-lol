@@ -282,6 +282,10 @@ test('compact item set editing works with the keyboard without horizontal scroll
   const filtersButton = manager.getByRole('button', { name: 'Filters', exact: true });
   const filters = manager.getByRole('region', { name: 'Item filters' });
   await expect(name).toBeFocused();
+  const tiles = manager.locator('.set-editor-catalog .set-editor-tile');
+  await expect(tiles.first()).toBeInViewport({ ratio: 1 });
+  await expect(tiles.nth(11)).toBeInViewport({ ratio: 1 });
+  await page.screenshot({ path: info.outputPath('editor-catalog-compact.png') });
   await name.fill('Compact build');
   await name.press('Tab');
   await expect(save).toBeFocused();

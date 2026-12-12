@@ -6,12 +6,14 @@ export function cameraKeyTarget(world: World, key: string): Unit | null {
   if (!/^f[1-5]$/.test(key)) return null;
   const slot = Number(key[1]) - 1;
   if (slot === 0) return world.hero;
-  if (world.matchMode !== 'lanes') return null;
-  const allies = world.units
-    .filter(
-      (unit) =>
-        unit.kind === 'champion' && unit.team === world.hero.team && unit.id !== world.player.id
-    )
+  return teammateCameraTargets(world)[slot - 1] ?? null;
+}
+
+/** Collect the four portrait targets together without touching the simulation's unit order. */
+export function teammateCameraTargets(world: World): Unit[] {
+  if (world.matchMode !== 'lanes') return [];
+  const team = world.hero.team;
+  return world.units
+    .filter((unit) => unit.kind === 'champion' && unit.team === team && unit.id !== world.player.id)
     .sort((a, b) => a.id - b.id);
-  return allies[slot - 1] ?? null;
 }

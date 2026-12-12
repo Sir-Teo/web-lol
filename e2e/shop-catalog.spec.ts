@@ -19,6 +19,40 @@ async function openShop(page: Page) {
   };
 }
 
+test('keyboard shop tooltips keep their gap after the paused catalog reflows', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const { shop, search } = await openShop(page);
+  await page.evaluate(() => (window as any).__GAME__.setPaused(true));
+  const card = shop.locator('[data-buy="triforce"]');
+  const tip = page.getByRole('tooltip').filter({ hasText: 'Trinity Force' });
+  const expectGap = async () => {
+    await page.evaluate(
+      () =>
+        new Promise<void>((done) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => done()))
+        )
+    );
+    await expect(tip).toBeInViewport({ ratio: 1 });
+    const [box, anchor] = await Promise.all([tip.boundingBox(), card.boundingBox()]);
+    if (!box || !anchor) throw new Error('Missing tooltip or catalog item');
+    const gap = Math.max(anchor.y - box.y - box.height, box.y - anchor.y - anchor.height);
+    expect(Math.abs(gap - 8)).toBeLessThan(0.5);
+  };
+  for (let i = 0; i < 3; i++) {
+    await shop.getByRole('tab', { name: 'Recommended' }).click();
+    await shop.getByRole('tab', { name: 'All Items' }).click();
+    await search.fill('');
+    await search.fill('trinity');
+    await card.press('Enter');
+    await page.mouse.move(0, 0);
+    await expectGap();
+  }
+  for (const height of [840, 780, 900]) {
+    await page.setViewportSize({ width: 1440, height });
+    await expectGap();
+  }
+});
+
 test('All Items uses one icon grid per tier, with reversible tier order and live quotes', async ({
   page,
 }, info) => {

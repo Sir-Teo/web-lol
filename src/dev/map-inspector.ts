@@ -20,7 +20,7 @@ type NavigationCategory = keyof typeof navigationColors;
 
 const host = document.querySelector<HTMLDivElement>('#map-root')!;
 host.innerHTML = `<header><div><small>REFERENCE INSPECTION · 16.18</small><h1>Summoner’s Rift</h1></div>
-<nav aria-label="Map viewpoints"><button data-view="overview">Overview</button><button data-view="blue">Blue base</button><button data-view="mid">Mid lane</button><button data-view="river">River</button><button data-view="red">Red base</button><button id="grid" aria-pressed="false" aria-controls="nav-legend" disabled>Navigation</button><a href="./">Practice game ↗</a></nav></header>
+<nav aria-label="Map viewpoints"><button data-view="overview">Overview</button><button data-view="blue">Blue base</button><button data-view="mid">Mid lane</button><button data-view="river">River</button><button data-view="red">Red base</button><button id="grid" aria-pressed="false" aria-controls="nav-legend" disabled>Navigation</button><a href="./">Practice game <svg aria-hidden="true" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1 9L9 1M2 1H9V8"/></svg></a></nav></header>
 <div id="status" role="status">Loading the full-resolution map…</div>
 <footer><ul id="nav-legend" class="navigation-key" aria-label="Navigation legend" hidden>${Object.values(
   navigationColors

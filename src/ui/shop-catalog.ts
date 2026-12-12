@@ -714,6 +714,14 @@ function mountCatalogTooltip(shop: HTMLElement, panel: HTMLElement): () => void 
       owner?.removeAttribute('aria-describedby');
       owner = current;
       owner?.setAttribute('aria-describedby', tip.id);
+      // Filtering can move a focused tile without resizing the panel. Check its
+      // final position after focus and the browser's scroll adjustment settle.
+      if (owner) {
+        const anchor = owner;
+        requestAnimationFrame(() => {
+          if (owner === anchor && anchor.isConnected) positionTooltip(tip, anchor, 8);
+        });
+      }
     }
     if (!owner) {
       tip.hidden = true;
@@ -738,6 +746,14 @@ function mountCatalogTooltip(shop: HTMLElement, panel: HTMLElement): () => void 
     tip.hidden = false;
     positionTooltip(tip, owner, 8);
   };
+  // A fixed tooltip can drift when the grid reflows or a font finishes loading.
+  // Re-anchor it after layout, including while the match is paused.
+  const layout = new ResizeObserver(() => {
+    if (shop.isConnected) refresh();
+    else layout.disconnect();
+  });
+  layout.observe(panel);
+  layout.observe(tip);
   panel.addEventListener('pointerover', (event) => {
     if (event.pointerType !== 'mouse') return;
     hovered = itemButton(event.target);

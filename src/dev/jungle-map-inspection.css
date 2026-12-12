@@ -38,6 +38,10 @@
   background: #10222e;
   border: 1px solid #637781;
 }
+/* Keep the button edge independent of map repaints after recentering. */
+#jungle-focus {
+  transform: translateZ(0);
+}
 .jungle-source-panel pre {
   font-size: 11px;
   line-height: 1.4;

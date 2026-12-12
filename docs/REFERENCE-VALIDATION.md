@@ -153,6 +153,24 @@ node tools/qa/capture-visual.mjs --out artifacts/visual/candidate --build candid
   --against artifacts/visual/baseline
 ```
 
+For a local Chrome installation outside the standard channel, pass its
+executable to `--chrome`. On a GPU-less host, `--swiftshader` allows
+software WebGL fallback for the trusted local build and extends the Playwright timeout
+to 120 seconds. Chrome labels this fallback unsafe, so the runner only enables
+it when requested. Use the same options for both captures. Forcing
+`--use-angle=swiftshader` separately can change how Chrome composites the
+page even when the reported WebGL renderer is identical.
+
+To check an existing browser baseline, extract its `baseline/` directory
+under `artifacts/visual/` and point `--against` at that directory. For example,
+with the workspace's bundled Chrome, run this from the project root.
+
+```sh
+node tools/qa/capture-visual.mjs --chrome .tools/chrome/opt/google/chrome/chrome \
+  --swiftshader --against artifacts/visual/baseline \
+  --out artifacts/visual/recheck --build local-recheck
+```
+
 By default it captures desktop (1440×900, default scale) and compact (360×350,
 125% HUD, text, and shop scale). Use `--profile desktop` or `--profile compact`
 for a focused run. Each profile covers the practice HUD, tooltip, scoreboard,

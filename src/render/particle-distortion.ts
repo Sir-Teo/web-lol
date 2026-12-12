@@ -24,6 +24,7 @@ export function createParticleDistortionMaterial(options: {
       lookupUv: { value: new THREE.Vector2(0.5, 0.5) },
       distortionPower: { value: 0 },
       alphaRef: { value: 0 },
+      preserveSamples: { value: false },
       screenRect: { value: new THREE.Vector4(0, 0, 1, 1) },
     },
     defines: {
@@ -68,6 +69,7 @@ export function createParticleDistortionMaterial(options: {
       uniform sampler2D particleColorTexture;
       uniform sampler2D normalTexture;
       uniform sampler2D backBuffer;
+      uniform bool preserveSamples;
       uniform vec4 particleColor;
       uniform float distortionPower;
       uniform float alphaRef;
@@ -93,6 +95,11 @@ export function createParticleDistortionMaterial(options: {
         #else
           vec3 tint=particleColor.rgb;
         #endif
+        // An identity copy at a partially covered edge would replace distinct
+        // MSAA samples with their resolved average. Keep the original samples.
+        // Sloped surfaces may still map to other pixels even at zero strength.
+        if (preserveSamples && fwidth(gl_FragCoord.w) <= 1e-6*gl_FragCoord.w &&
+            alpha == 1.0 && all(equal(ramp.rgb*tint*base.rgb,vec3(1.0)))) discard;
         gl_FragColor=vec4(ramp.rgb*tint*frame.rgb*base.rgb,alpha);
       }
     `,

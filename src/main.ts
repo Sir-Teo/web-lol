@@ -37,6 +37,7 @@ import { loadOracleLens } from './render/oracle-lens';
 import { swapTrinket, trinketSwapError } from './simulation/trinkets';
 import { companionItemKind } from './content/companion-items-policy';
 import { GameView } from './render/view';
+import { AdaptiveResolution } from './render/adaptive-resolution';
 import { FramePacer } from './render/frame-pacer';
 import { FrameRate } from './render/frame-rate';
 import { Hud } from './ui/hud';
@@ -299,9 +300,11 @@ async function boot(): Promise<void> {
                           : 'ashe'
                 );
   }
+  let playerSettings: PlayerSettings = loadPlayerSettings();
   let view: GameView;
   try {
-    view = new GameView(host, battlefield);
+    const initialScale = playerSettings.renderScale === 'auto' ? 100 : playerSettings.renderScale;
+    view = new GameView(host, battlefield, initialScale);
   } catch (error) {
     loading.innerHTML =
       '<span class="loading-mark">◇</span><h1>Unable to open the Rift</h1><p>This game requires WebGL 2. Enable hardware acceleration and reload.</p>';
@@ -310,7 +313,6 @@ async function boot(): Promise<void> {
   }
   const soundEnabled = readSoundEnabled();
   const soundMix = readSoundMix();
-  let playerSettings: PlayerSettings = loadPlayerSettings();
   view.setAccessibility(playerSettings.colorVision, playerSettings.reducedMotion);
   view.setCameraLockMode(playerSettings.cameraLockMode, world.hero);
   view.locked = playerSettings.defaultCameraMode === 'locked';
@@ -338,6 +340,11 @@ async function boot(): Promise<void> {
   const sessionAbort = new AbortController();
   const signal = sessionAbort.signal;
   const frameRate = new FrameRate();
+  const resolution = new AdaptiveResolution();
+  const resetFrameSamples = () => {
+    frameRate.reset();
+    resolution.reset();
+  };
   let paused = false,
     accumulator = 0,
     previous = performance.now(),
@@ -372,7 +379,7 @@ async function boot(): Promise<void> {
     audio.setPaused((paused && !current.winner) || document.hidden || !!hud.graphicsState);
     accumulator = 0;
     previous = performance.now();
-    frameRate.reset();
+    resetFrameSamples();
     // Release unfinished gestures; accepted commands belong to the frozen match state.
     if (paused) {
       input?.release();
@@ -584,6 +591,7 @@ async function boot(): Promise<void> {
       playerSettings: () => playerSettings,
       updatePlayerSettings: (next) => {
         playerSettings = savePlayerSettings(next);
+        if (playerSettings.renderScale !== 'auto') view.setRenderScale(playerSettings.renderScale);
         view.setAccessibility(playerSettings.colorVision, playerSettings.reducedMotion);
         view.setCameraLockMode(playerSettings.cameraLockMode, activeWorld().hero);
         requestFrame();
@@ -591,6 +599,7 @@ async function boot(): Promise<void> {
       },
       resetPlayerSettings: () => {
         playerSettings = resetPlayerSettings();
+        if (playerSettings.renderScale !== 'auto') view.setRenderScale(playerSettings.renderScale);
         view.setAccessibility(playerSettings.colorVision, playerSettings.reducedMotion);
         view.setCameraLockMode(playerSettings.cameraLockMode, activeWorld().hero);
         requestFrame();
@@ -656,7 +665,10 @@ async function boot(): Promise<void> {
   );
   input = new GameInput(world, view, hud, () => audio.unlock(), () => playerSettings);
   if (restored) hud.root.querySelector('.welcome')?.remove();
-  window.addEventListener('resize', () => view.resize(), { signal });
+  window.addEventListener('resize', () => {
+    resetFrameSamples();
+    view.resize();
+  }, { signal });
   let baronAudioRequested = baronEncounter;
   const EARLY_5V5_DEFER_TICK = 5000;
   const deferred5v5Spec = (targetWorld: World) => {
@@ -1076,7 +1088,13 @@ async function boot(): Promise<void> {
       !paused && (!replayPlayer || (replayPlayer.playing && !replayPlayer.atEnd));
     // Result effects drain on presentation time while simulation catch-up stays bounded.
     elapsed += initialWorld.winner ? wallSeconds : activelyStepping ? dt : 0;
-    if (activelyStepping || initialWorld.winner) frameRate.record(now);
+    if (activelyStepping || initialWorld.winner) {
+      const fps = frameRate.record(now);
+      if (fps !== null && !initialWorld.winner && playerSettings.renderScale === 'auto') {
+        const scale = resolution.observe(fps, view.currentRenderScale);
+        if (scale !== view.currentRenderScale) view.setRenderScale(scale);
+      }
+    }
     input!.update(dt);
     if (replayPlayer) {
       if (!paused && replayPlayer.playing && !replayPlayer.atEnd) {
@@ -1101,6 +1119,7 @@ async function boot(): Promise<void> {
       let steps = 0;
       while (accumulator >= DT && steps < 6) {
         stepLiveMatch();
+        if (world.matchMode === 'practice') hud.dummyChallenge.sample(world.tick);
         accumulator -= DT;
         steps++;
       }
@@ -1161,7 +1180,7 @@ async function boot(): Promise<void> {
     }
     if (loopRunning) return;
     previous = performance.now();
-    frameRate.reset();
+    resetFrameSamples();
     pacer.reset();
     loopRunning = true;
     view.renderer.setAnimationLoop(frame);

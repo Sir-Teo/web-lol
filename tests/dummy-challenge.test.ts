@@ -1,0 +1,56 @@
+import { expect, test } from 'vitest';
+import { TICK_RATE } from '../src/content/rules';
+import { DummyChallenge } from '../src/practice/dummy-challenge';
+
+test('the first health loss starts a ten-second window, excluding its end tick', () => {
+  const drill = new DummyChallenge();
+  const dummy = { hp: 100 };
+  drill.arm(dummy);
+  const first = 41 * TICK_RATE;
+  drill.sample(first - 1);
+  expect(drill.phase).toBe('ready');
+  dummy.hp -= 10.25;
+  drill.sample(first);
+  expect(drill.phase).toBe('running');
+  expect(drill.remaining(first)).toBe(10);
+  dummy.hp -= 11.5;
+  const end = first + 10 * TICK_RATE;
+  drill.sample(end - 1);
+  dummy.hp -= 5;
+  drill.sample(end);
+  expect(drill.phase).toBe('complete');
+  expect(drill.remaining(end)).toBe(0);
+  expect(drill.damage).toBe(21.75);
+  expect(drill.best).toBe(21.75);
+});
+
+test('respawn does not score, and cancelling or retrying preserves only completed bests', () => {
+  const drill = new DummyChallenge();
+  const dummy = { hp: 100 };
+  drill.arm(dummy);
+  dummy.hp = 0;
+  drill.sample(1);
+  dummy.hp = 100;
+  drill.sample(2);
+  dummy.hp = 75;
+  drill.sample(3);
+  drill.sample(1 + 10 * TICK_RATE);
+  expect(drill.best).toBe(125);
+  drill.arm(dummy);
+  expect(drill.damage).toBe(0);
+  dummy.hp = 0;
+  drill.sample(700);
+  drill.dismiss();
+  drill.sample(1400);
+  expect(drill.phase).toBe('idle');
+  expect(drill.best).toBe(125);
+  drill.arm(dummy);
+  dummy.hp = 100;
+  drill.sample(1500);
+  expect(drill.phase).toBe('ready');
+  dummy.hp = 99;
+  drill.sample(1600);
+  drill.sample(1600 + 10 * TICK_RATE);
+  expect(drill.best).toBe(125);
+  expect(drill.damage).toBe(1);
+});

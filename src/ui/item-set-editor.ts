@@ -50,7 +50,7 @@ export const itemSetEditorMarkup = `
       <section class="set-editor-palette" aria-label="Items to add">
         <header>
           <h3>Item catalog</h3>
-          <input type="search" aria-label="Search items" placeholder="Search items or stats" autocomplete="off">
+          <input type="search" aria-label="Search items" placeholder="Item or stat" title="Search items or stats" autocomplete="off">
           <select aria-label="Sort items"><option value="gold">Gold</option><option value="name">Name</option></select>
           <button class="menu-button" type="button" data-toggle-editor-filters aria-controls="set-editor-filters" aria-expanded="false">Filters</button>
         </header>

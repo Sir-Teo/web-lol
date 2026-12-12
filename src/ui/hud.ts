@@ -6,8 +6,9 @@ import {
 } from './ahri-spells';
 import { activeSpiritRush } from '../simulation/ahri-spirit-rush';
 import { isPlayerFeedback } from './player-feedback';
-import { alliedChampionIntent } from './allied-intent';
-import { cameraKeyTarget } from '../input/camera-targets';
+import { mountMatchReport } from './match-report';
+import { ScoreboardRows } from './scoreboard-rows';
+import { cameraKeyTarget, teammateCameraTargets } from '../input/camera-targets';
 import { AHRI_R } from '../content/ahri-r';
 import { mountShopCatalog, shopCatalogMarkup } from './shop-catalog';
 import { mountShopPing, SHOP_PING_KEYS } from './shop-ping';
@@ -165,6 +166,10 @@ function bindReferenceAuditFilters(backdrop: HTMLElement): void {
       });
       empty.hidden = hasMatches;
       entries.scrollTop = 0;
+      // Compact layouts scroll the summary and entries together.
+      (hasMatches ? entries.querySelector('.audit-entry:not([hidden])') : empty)?.scrollIntoView({
+        block: 'nearest',
+      });
     });
   });
 }
@@ -227,7 +232,9 @@ import {
   minimapCampMarkers,
 } from './minimap-camp-timers';
 import { drawMinimapStructures, isMinimapStructure, type StructureMarker } from './minimap-structures';
-import { ABILITIES, ITEMS, TICK_RATE, crystalArrowDescription } from '../content/rules';
+import { ChallengeRecord } from '../storage/challenge-record';
+import { CHALLENGE_SECONDS, DummyChallenge } from '../practice/dummy-challenge';
+import { ABILITIES, TICK_RATE, crystalArrowDescription } from '../content/rules';
 import { ASHE_E } from '../content/ashe-e';
 import { ASHE_Q } from '../content/ashe-q';
 import { GAREN_E_RECAST_TICKS } from '../simulation/garen-e';
@@ -288,6 +295,7 @@ import {
   DEDICATED_CAST_SLOTS,
   DEDICATED_POINT_CAST_SLOTS,
   HUD_SCALES,
+  RENDER_MODES,
   INTERFACE_SCALE_PERCENT,
   ITEM_CAST_SLOTS,
   ITEM_HOTKEY_SLOTS,
@@ -459,6 +467,7 @@ export interface HudActions {
   replayControl?: (command: ReplayControlCommand) => void;
 }
 export class Hud {
+  readonly dummyChallenge: DummyChallenge;
   root: HTMLDivElement;
   /** A HUD instant spell can replace an active targeting gesture. */
   onInstantCast?: () => void;
@@ -570,7 +579,7 @@ export class Hud {
   private lastSecond = -1;
   private lastWelcomeTick = -1;
   private lastInventory = '';
-  private lastScoreboard = '';
+  private scoreboardRows = new ScoreboardRows();
   private buyingItem = false;
   private queuedShopItem: string | null = null;
   private shopSale: { slot: number; item: string } | null = null;
@@ -592,6 +601,9 @@ export class Hud {
     private actions: HudActions,
     private options: { soundEnabled?: boolean; rosterPlaytest?: boolean; repaint?: () => void } = {}
   ) {
+    this.dummyChallenge = new DummyChallenge(
+      world.matchMode === 'practice' ? new ChallengeRecord(world.hero.champion ?? 'ashe') : undefined
+    );
     this.sound = options.soundEnabled ?? true;
     this.rosterPlaytest = options.rosterPlaytest ?? false;
     this.root = document.createElement('div');
@@ -601,7 +613,7 @@ export class Hud {
       <div class="hud-top">
         <div class="match-identity"><span class="rift-emblem">◈</span><div><strong>SUMMONER’S RIFT</strong><span>${world.matchMode === 'lanes' ? '5V5 MATCH' : 'PRACTICE TOOL'} <i>•</i> ${this.rosterPlaytest ? 'ROSTER PLAYTEST' : 'LOCAL MATCH'}</span></div></div>
         <div class="match-corner">
-          <div class="match-top"><span class="team-score"><b class="blue-number" id="kills">0</b><i>⚔</i><b class="red-number" id="deaths">0</b></span><span class="personal-score" id="personal">0 / 0 / 0</span><span title="Creep score"><i class="gold-symbol">♜</i> <b id="cs">0</b></span><time id="clock">00:00</time><button class="icon-button" id="pause-button" title="Pause (Esc)" aria-label="Pause game">Ⅱ</button></div>
+          <div class="match-top"><span class="team-score"><b class="blue-number" id="kills">0</b><i>⚔</i><b class="red-number" id="deaths">0</b></span><span class="personal-score" id="personal">0 / 0 / 0</span><span title="Creep score"><i class="gold-symbol">♜</i> <b id="cs">0</b></span><time id="clock">00:00</time><button class="icon-button" id="pause-button" title="Pause (Esc)" aria-label="Pause game"><svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12" fill="currentColor"><path d="M2 1h3v10H2zM7 1h3v10H7z"/></svg></button></div>
           <span id="fps" title="Frames per second. Local matches have no server latency.">— FPS</span>
         </div>
         <section class="replay-bar" id="replay-bar" role="region" aria-label="Match replay controls" hidden>
@@ -609,7 +621,7 @@ export class Hud {
           <span class="replay-verify" id="replay-verify">✓ Verified</span>
           <time class="replay-time" id="replay-time">00:00 / 00:00</time>
           <div class="replay-buttons" role="group" aria-label="Replay transport">
-            <button type="button" class="replay-btn" data-replay-cmd="restart" aria-label="Restart replay" title="Restart replay">⏮</button>
+            <button type="button" class="replay-btn" data-replay-cmd="restart" aria-label="Restart replay" title="Restart replay"><svg aria-hidden="true" width="13" height="10" viewBox="0 0 13 10" fill="currentColor"><path d="M0 0h2v10H0zM7 0v10L2 5zM13 0v10L8 5z"/></svg></button>
             <button type="button" class="replay-btn" data-replay-cmd="back-5s" aria-label="Rewind 5 seconds" title="Rewind 5s">-5s</button>
             <button type="button" class="replay-btn" data-replay-cmd="toggle-play" id="replay-play-btn" aria-label="Pause replay">Pause</button>
             <button type="button" class="replay-btn" data-replay-cmd="forward-5s" aria-label="Forward 5 seconds" title="Forward 5s">+5s</button>
@@ -624,6 +636,9 @@ export class Hud {
       <div id="toast" role="status" aria-live="polite"></div>
       <div class="targeting-mode" role="status">Champions only</div>
       <div class="target-panel" id="target-panel" hidden><span class="target-label">SELECTED TARGET</span><strong id="target-name"></strong><div class="target-health"><i></i></div><span id="target-hp"></span></div>
+      <section id="dummy-score" aria-label="Dummy challenge" hidden>
+        <strong></strong><span></span><div><i></i></div>
+      </section>
       <div class="practice-corner"><div id="shop-item-ping" role="status" aria-label="Shop ping"></div><button class="quiet-button" id="practice-button">◇ <span>Practice tools</span></button><button class="quiet-button" id="help-button">? <span>Controls</span></button><small>REFERENCE BUILD 0.1</small></div>
       <dl class="advanced-player-stats" aria-label="Advanced player stats" hidden>
         <div><dt>Attack range</dt><dd id="player-attack-range"></dd></div>
@@ -795,6 +810,8 @@ export class Hud {
   setWorld(world: World, replaying = false): void {
     const controlsChanged =
       this.world.hero.champion !== world.hero.champion || this.replaying !== replaying;
+    this.dummyChallenge.dismiss();
+    this.updateChallenge();
     this.world = world;
     this.queuedShopItem = null;
     window.clearTimeout(this.shopPingTimer);
@@ -842,7 +859,7 @@ export class Hud {
     this.lastSecond = -1;
     this.lastWelcomeTick = -1;
     this.lastInventory = '';
-    this.lastScoreboard = '';
+    this.scoreboardRows = new ScoreboardRows();
     this.floating.replaceChildren();
     this.playerImmobilized = this.isPlayerImmobilized();
     this.clearScreenFlash();
@@ -1072,6 +1089,8 @@ export class Hud {
     );
     if (!button) return;
     positionTooltip(this.tip, button, 14);
+    // A tooltip over the practice controls must only take input if it needs scrolling.
+    this.tip.style.pointerEvents = this.tip.scrollHeight > this.tip.clientHeight ? 'auto' : 'none';
   }
   private abilityDescription(ability: Ability): string {
     const learned = this.world.abilityRank(ability);
@@ -1748,6 +1767,8 @@ export class Hud {
         this.world.winner === 'blue' ? 'The enemy Nexus has fallen.' : 'Your Nexus has fallen.';
       content =
         '<button class="primary-button" data-action="reset">Play again</button><button class="menu-button" data-action="watch-replay">Watch replay</button><button class="menu-button" data-action="export-replay">Download replay</button><button class="menu-button" data-action="export">Download current match</button>';
+      if (this.world.matchMode === 'lanes')
+        content = `<div class="result-actions">${content}</div><section aria-label="Match report"></section>`;
     } else if (which === 'pause') {
       title = this.replaying ? 'Replay paused' : 'Game paused';
       subtitle = this.replaying
@@ -1901,6 +1922,11 @@ export class Hud {
           <p class="practice-note" id="damage-flash-note">Briefly tint the screen edges red when your champion takes damage. Reduced motion disables the flash.</p>
           <button type="button" class="menu-button" data-action="toggle-control-flash" aria-pressed="${s.screenFlashOnLossOfControl}" aria-describedby="control-flash-note">Screen flash on loss of control</button>
           <p class="practice-note" id="control-flash-note">Briefly tint the screen edges white when your champion becomes immobilized. Reduced motion disables the flash.</p>
+        </div>
+        <div class="mix-group" role="group" aria-label="3D resolution" aria-describedby="render-scale-note">
+          <span class="mix-label">3D resolution</span>
+          <div class="mix-presets">${RENDER_MODES.map((scale) => `<button type="button" class="menu-button mix-preset" data-render-scale="${scale}" aria-pressed="${s.renderScale === scale}">${scale === 'auto' ? 'Auto' : scale + '%'}</button>`).join('')}</div>
+          <p class="practice-note" id="render-scale-note">Auto lowers detail during sustained slowdowns and restores it when frame rate recovers. The HUD and minimap stay sharp. Press Ctrl+F to see FPS and the current Auto setting.</p>
         </div>
         <div class="mix-group" role="group" aria-label="Performance display">
           <button type="button" class="menu-button" data-action="toggle-fps" aria-pressed="${s.showFpsDisplay}" aria-describedby="fps-display-note" aria-keyshortcuts="Control+F">Show FPS and Latency</button>
@@ -2094,8 +2120,23 @@ export class Hud {
       content = `<div class="controls-list">${controls.map(([key, desc]) => `<kbd>${key}</kbd><span>${desc}</span>`).join('')}</div><button class="primary-button" data-action="resume">Return to the Rift</button>`;
     } else if (which === 'practice') {
       title = 'Practice tools';
-      subtitle = 'Make room for the next perfect play.';
+      const challenge = this.dummyChallenge;
+      const active = challenge.phase !== 'idle';
+      const showDrill =
+        !this.replaying &&
+        this.world.matchMode === 'practice' &&
+        this.world.units.some((unit) => unit.kind === 'dummy');
+      subtitle = showDrill
+        ? 'Hit the dummy to start. Deal as much damage as you can in 10 seconds.'
+        : 'Make room for the next perfect play.';
+      const drill = showDrill
+        ? `<div class="challenge-actions">
+        <button class="menu-button" data-action="challenge">${active ? 'Retry' : 'Start'} dummy challenge</button>
+        <button class="menu-button" data-action="dismiss-challenge" ${active ? '' : 'hidden'}>${challenge.phase === 'complete' ? 'Dismiss' : 'Cancel'}</button>
+      </div>${this.challengeHistory()}`
+        : '';
       content =
+        drill +
         '<div class="practice-grid"><button class="menu-button" data-action="restore">Restore health & mana</button><button class="menu-button" data-action="cooldowns">Reset cooldowns</button><button class="menu-button" data-action="gold">Add 1,000 gold</button><button class="menu-button" data-action="dummy">Restore target dummy</button><button class="menu-button" data-action="level-up">Level up (+1)</button><button class="menu-button" data-action="max-level">Max level (18)</button><button class="menu-button" data-action="reset-enemy">Restore opponent</button><button class="menu-button" data-action="fast-forward-30s">Advance 30s</button></div><p class="practice-note">Spend skill points to learn and upgrade abilities. Reset cooldowns readies learned abilities, summoners and your trinket, while preserving your skill choices.</p><button class="primary-button" data-action="resume">Return to the Rift</button>';
     } else if (which === 'shop') {
       title = 'Item shop';
@@ -2115,7 +2156,9 @@ export class Hud {
         ${shopRecipePanel}</div><div class="shop-foot">${shopQuickbuyNavigation}<p class="shop-message" role="status">${shopSetsError || 'Buy at base or while dead.'}</p></div>`;
     }
     if (which !== 'shop') this.actions.pause(true);
-    backdrop.innerHTML = `<section class="game-dialog ${which}${which === 'result' ? (this.world.winner === 'blue' ? ' victory' : ' defeat') : ''}" role="dialog" tabindex="-1" aria-modal="true" aria-labelledby="dialog-title"><div class="dialog-dismiss"><button class="close-button" aria-label="Close menu">×</button></div><span class="dialog-kicker">SUMMONER’S RIFT</span><h2 id="dialog-title">${title}</h2><p class="dialog-subtitle">${subtitle}</p><div class="dialog-rule">◈</div>${content}</section>`;
+    const body = `<p class="dialog-subtitle">${subtitle}</p><div class="dialog-rule">◈</div>${content}`;
+    const separateScroll = !['settings', 'new-match', 'reference-audit', 'shop'].includes(which);
+    backdrop.innerHTML = `<section class="game-dialog ${which}${which === 'result' ? (this.world.winner === 'blue' ? ' victory' : ' defeat') : ''}" role="dialog" tabindex="-1" aria-modal="true" aria-labelledby="dialog-title"><div class="dialog-dismiss"><button class="close-button" aria-label="Close menu">×</button></div><span class="dialog-kicker">SUMMONER’S RIFT</span><h2 id="dialog-title">${title}</h2>${separateScroll ? `<div class="menu-scroll">${body}</div>` : body}</section>`;
     backdrop
       .querySelector('[data-action="start-practice"]')
       ?.classList.toggle('practice-unavailable', !canPractice());
@@ -2126,6 +2169,8 @@ export class Hud {
       error.textContent = this.importError;
       backdrop.querySelector('.dialog-rule')!.after(error);
     }
+    const report = backdrop.querySelector<HTMLElement>('section[aria-label="Match report"]');
+    if (report) mountMatchReport(report, this.world);
     if (which === 'result' || which === 'graphics')
       backdrop.querySelector<HTMLButtonElement>('.close-button')!.hidden = true;
     backdrop.querySelector('.close-button')!.addEventListener('click', () => this.closeModal());
@@ -2434,6 +2479,22 @@ export class Hud {
           }
           this.toast('Sound mix reset to defaults.');
         }
+        if (action === 'challenge') {
+          const dummy = this.world.units.find((unit) => unit.kind === 'dummy');
+          if (!dummy || this.replaying || this.world.matchMode !== 'practice') return;
+          if (this.actions.practiceTool) this.actions.practiceTool('dummy');
+          else applyImmediatePracticeTool(this.world, 'dummy');
+          this.dummyChallenge.arm(dummy);
+          this.updateChallenge();
+          this.closeModal();
+          return;
+        }
+        if (action === 'dismiss-challenge') {
+          this.dummyChallenge.dismiss();
+          this.updateChallenge();
+          this.closeModal();
+          return;
+        }
         if (action === 'resume') this.closeModal();
         if (action === 'help') this.toggleModal('help');
         if (action === 'reset') this.actions.reset();
@@ -2450,6 +2511,14 @@ export class Hud {
             });
         }
         if (isImmediatePracticeAction(action) || action === 'fast-forward-30s') {
+          if (this.dummyChallenge.phase === 'running' || this.dummyChallenge.phase === 'ready') {
+            this.dummyChallenge.dismiss();
+            this.updateChallenge();
+            const start = backdrop.querySelector('[data-action="challenge"]');
+            if (start) start.textContent = 'Start dummy challenge';
+            const dismiss = backdrop.querySelector<HTMLElement>('[data-action="dismiss-challenge"]');
+            if (dismiss) dismiss.hidden = true;
+          }
           const feedback = this.actions.practiceTool
             ? this.actions.practiceTool(action)
             : action === 'fast-forward-30s'
@@ -2826,6 +2895,17 @@ export class Hud {
           backdrop
             .querySelectorAll<HTMLButtonElement>('[data-setting-color]')
             .forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.settingColor === updated.colorVision)));
+        });
+      });
+      const resolutions = backdrop.querySelectorAll<HTMLButtonElement>('[data-render-scale]');
+      resolutions.forEach((button) => {
+        button.addEventListener('click', () => {
+          stopCapture();
+          const scale = RENDER_MODES.find((value) => String(value) === button.dataset.renderScale);
+          if (!scale) return;
+          const updated = commitSettings({ ...this.currentSettings(), renderScale: scale });
+          for (const option of resolutions)
+            option.setAttribute('aria-pressed', String(option.dataset.renderScale === String(updated.renderScale)));
         });
       });
       backdrop.querySelectorAll<HTMLButtonElement>('[data-setting-hud-scale]').forEach((btn) => {
@@ -3363,6 +3443,7 @@ export class Hud {
     }
     const initialFocus =
       (which === 'graphics' ||
+      which === 'practice' ||
       which === 'offline' ||
       which === 'new-match' ||
       which === 'reference-audit' ||
@@ -3383,15 +3464,15 @@ export class Hud {
       this.mini.releasePointerCapture(pointer);
   }
   private updateAllyCameras(): void {
-    this.allyCameraGroup.hidden = this.world.matchMode !== 'lanes';
-    if (this.allyCameraGroup.hidden) return;
-    let count = 0;
-    for (const button of this.allyCameraButtons) {
+    const allies = teammateCameraTargets(this.world);
+    const hidden = allies.length === 0;
+    if (this.allyCameraGroup.hidden !== hidden) this.allyCameraGroup.hidden = hidden;
+    if (hidden) return;
+    for (const [index, button] of this.allyCameraButtons.entries()) {
       const key = button.dataset.allyCamera!;
-      const ally = cameraKeyTarget(this.world, key);
-      button.hidden = !ally;
+      const ally = allies[index];
+      if (button.hidden !== !ally) button.hidden = !ally;
       if (!ally) continue;
-      count++;
       const state = this.world.championState(ally.id);
       const role = state?.role ? ROLE_LABELS[state.role] : 'Teammate';
       const alive = this.world.alive(ally);
@@ -3412,7 +3493,7 @@ export class Hud {
         button.dataset.champion = ally.champion!;
         button.querySelector('img')!.src = `assets/icons/${ally.champion}.png`;
       }
-      button.dataset.unitId = String(ally.id);
+      if (button.dataset.unitId !== String(ally.id)) button.dataset.unitId = String(ally.id);
       button.classList.toggle('dead', !alive);
       button.classList.toggle('focused', this.view.cameraFocusId === ally.id);
       const health = button.querySelector<HTMLElement>('.ally-health i')!;
@@ -3422,7 +3503,6 @@ export class Hud {
       const text = alive ? '' : seconds === null ? '†' : String(seconds);
       if (counter.textContent !== text) counter.textContent = text;
     }
-    this.allyCameraGroup.hidden = count === 0;
   }
   minimapPoint(clientX: number, clientY: number): { x: number; y: number } | null {
     const bounds = this.mini.getBoundingClientRect();
@@ -3599,7 +3679,7 @@ export class Hud {
       panel.addEventListener('contextmenu', (event) => event.preventDefault());
       this.root.append(panel);
     }
-    panel.hidden = !show;
+    if (panel.hidden !== !show) panel.hidden = !show;
     if (changed) this.drawMinimap();
     if (!show) {
       this.itemTooltip.clear();
@@ -3610,141 +3690,11 @@ export class Hud {
     );
     this.updateEpicObjectives(panel.querySelector<HTMLElement>('[aria-label="Epic objectives"]')!);
     this.updateBaronObjective(panel.querySelector<HTMLElement>('[aria-label="Baron Nashor"]')!);
-    const rows = this.world.units
-      .filter((u) => u.kind === 'champion')
-      .sort((a, b) => Number(a.team === 'red') - Number(b.team === 'red') || a.id - b.id)
-      .map((u) => {
-        const state = this.world.championState(u.id)!;
-        const observed =
-          u.team === this.world.hero.team || this.world.visible(u, this.world.hero.team)
-            ? state
-            : state.observedStats[this.world.hero.team];
-        return {
-          id: u.id,
-          name: u.name,
-          champion: u.champion!,
-          dead: !this.world.alive(u),
-          respawnSeconds:
-            !this.world.alive(u) && u.respawnTick !== null
-              ? Math.max(0, Math.ceil((u.respawnTick - this.world.tick) / TICK_RATE))
-              : null,
-          level: observed?.level ?? null,
-          team: u.team,
-          kills: state.kills,
-          deaths: state.deaths,
-          assists: state.assists,
-          cs: observed?.cs ?? null,
-          inventory: observed?.inventory ?? null,
-          summoners: state.summoners,
-          role: state.role,
-          intent: alliedChampionIntent(this.world, u),
-        };
-      });
-    const signature = JSON.stringify({
-      rows,
-      playerSpellIcons: (['d', 'f'] as const).map((a) => this.world.abilitySpec(a).icon),
-    });
-    if (signature === this.lastScoreboard) return;
-    this.lastScoreboard = signature;
-    const focusedItem = this.itemTooltip.focusKey();
-    panel.querySelector('.scoreboard-teams')!.innerHTML =
-      '<section class="scoreboard-team" data-team="blue" aria-label="Blue team"><h2>BLUE TEAM</h2></section><section class="scoreboard-team" data-team="red" aria-label="Red team"><h2>RED TEAM</h2></section>';
-    for (const data of rows) {
-      const row = document.createElement('div');
-      row.className = `scoreboard-row${data.team === 'red' ? ' enemy' : ''}`;
-      row.dataset.champion = String(data.id);
-      row.classList.toggle('dead', data.dead);
-      row.innerHTML =
-        '<span class="scoreboard-portrait" role="img"><img><span class="scoreboard-death-timer" aria-hidden="true"></span><span class="scoreboard-level"></span></span><span class="scoreboard-summoners" role="group" aria-label="Summoner spells"></span><strong></strong><span class="scoreboard-kda"></span><span class="scoreboard-cs"></span><span class="scoreboard-items"></span>';
-      const level = row.querySelector('.scoreboard-level')!;
-      level.textContent = data.level === null ? '?' : String(data.level);
-      level.setAttribute(
-        'aria-label',
-        data.level === null ? 'Level unknown' : `Level ${data.level}`
-      );
-      const portrait = row.querySelector('img')!;
-      portrait.src = `assets/icons/${data.champion}.png`;
-      portrait.alt = championProfile(data.champion).name;
-      const deathTimer = row.querySelector<HTMLElement>('.scoreboard-death-timer')!;
-      deathTimer.hidden = !data.dead;
-      deathTimer.textContent = data.respawnSeconds === null ? '†' : String(data.respawnSeconds);
-      const identity = `${portrait.alt}, ${data.level === null ? 'level unknown' : `level ${data.level}`}`;
-      row
-        .querySelector('.scoreboard-portrait')!
-        .setAttribute(
-          'aria-label',
-          data.dead
-            ? `${identity}, dead${data.respawnSeconds === null ? '' : `, respawns in ${data.respawnSeconds} seconds`}`
-            : identity
-        );
-
-      const summoners = row.querySelector('.scoreboard-summoners')!;
-      // Identities are public; enemy cooldown state is not exposed here.
-      for (const ability of ['d', 'f'] as const) {
-        const spell =
-          data.id === this.world.player.id
-            ? this.world.abilitySpec(ability, data.id)
-            : SUMMONERS[data.summoners[ability]];
-        const icon = document.createElement('img');
-        icon.src = `assets/icons/${spell.icon}.png`;
-        icon.alt = spell.name;
-        icon.title = spell.name;
-        summoners.append(icon);
-      }
-      const name = row.querySelector('strong')!;
-      name.textContent = data.name;
-      name.title = data.name;
-      const role = document.createElement('small');
-      role.textContent = [
-        data.id === this.world.player.id ? 'You' : data.team === 'blue' ? 'Ally' : 'Opponent',
-        data.role ? ROLE_LABELS[data.role] : null,
-      ]
-        .filter(Boolean)
-        .join(' · ');
-      name.append(role);
-      if (data.intent) {
-        const intent = document.createElement('span');
-        intent.className = 'scoreboard-intent';
-        intent.textContent = data.intent;
-        intent.title = data.intent;
-        intent.setAttribute('aria-label', `Team intent: ${data.intent}`);
-        name.append(intent);
-      }
-      row.dataset.role = data.role ?? '';
-      row.querySelector('.scoreboard-kda')!.textContent =
-        `${data.kills} / ${data.deaths} / ${data.assists}`;
-      row.querySelector('.scoreboard-cs')!.textContent =
-        `${data.cs === null ? '?' : Math.floor(data.cs)} CS`;
-      const inventory = row.querySelector('.scoreboard-items')!;
-      const slotCount = Math.max(6, data.inventory?.length ?? 6);
-      inventory.classList.toggle('seven-slots', slotCount === 7);
-      inventory.setAttribute('role', 'group');
-      inventory.setAttribute('aria-label', data.inventory === null ? 'Inventory unknown' : 'Items');
-      for (let slot = 0; slot < slotCount; slot++) {
-        const cell = document.createElement('span');
-        cell.className = 'scoreboard-item';
-        const item = ITEMS.find((item) => item.id === data.inventory?.[slot]);
-        cell.title =
-          item?.name ??
-          (data.inventory === null ? 'Inventory unknown' : `Empty item slot ${slot + 1}`);
-        if (item) {
-          cell.removeAttribute('title');
-          cell.tabIndex = 0;
-          cell.dataset.scoreboardItem = item.id;
-          cell.dataset.itemKey = `${data.id}:${slot}`;
-          const image = document.createElement('img');
-          image.src = `assets/icons/${item.icon}.png`;
-          image.alt = item.name;
-          cell.append(image);
-        } else {
-          cell.setAttribute('aria-label', cell.title);
-          if (data.inventory === null) cell.textContent = '?';
-        }
-        inventory.append(cell);
-      }
-      panel.querySelector(`[data-team="${data.team}"]`)!.append(row);
-    }
-    this.itemTooltip.refresh(focusedItem);
+    this.scoreboardRows.render(
+      this.world,
+      panel.querySelector('.scoreboard-teams')!,
+      this.itemTooltip
+    );
   }
 
   private updateHudInventory(settings = this.controlsSettings()): void {
@@ -3787,7 +3737,51 @@ export class Hud {
       return `<div class="item-slot${active && cd === 0 && !inShop ? ' active-ready' : ''}" data-inventory-slot="${i}"${item ? ` data-inventory-item="${item.id}"` : ''} draggable="${!!item && !inShop}" title="${title}">${item ? `<img draggable="false" src="assets/icons/${item.icon}.png" alt="${item.name}">` : ''}${stack > 1 ? `<b class="item-stack">×${stack}</b>` : ''}${cd > 0 ? `<time class="item-cooldown">${cd}</time>` : ''}<span>${keys[i]}</span></div>`;
     }).join('');
   }
+  private challengeHistory(): string {
+    const record = this.dummyChallenge.record;
+    if (!record?.recent.length) return '';
+    const [latest, previous] = record.recent;
+    const delta = Math.round(latest) - Math.round(previous);
+    const comparison = previous === undefined
+      ? 'First attempt'
+      : delta === 0 ? 'Same damage as last time' : `${delta > 0 ? '+' : ''}${delta} damage vs. previous`;
+    const rows = record.recent.map((damage, index) =>
+      `<li><span>${index === 0 ? 'Latest' : `${index} ago`}</span>
+      <meter min="0" max="${record.best}" value="${damage}" aria-label="Damage relative to best"></meter>
+      <b>${Math.round(damage)} damage</b><span>${(damage / CHALLENGE_SECONDS).toFixed(1)} DPS</span></li>`
+    ).join('');
+    return `<details class="challenge-history">
+      <summary>Recent attempts <strong>Best ${Math.round(record.best)}</strong></summary>
+      <p>${comparison}</p>
+      <ol aria-label="Recent dummy scores">${rows}</ol>
+      <small>${record.sessionOnly ? 'Browser storage unavailable. Scores last for this session.' : 'Saved for this champion on this browser.'}</small>
+    </details>`;
+  }
+
+  private updateChallenge(): void {
+    const score = this.byId('dummy-score')!;
+    const drill = this.dummyChallenge;
+    score.hidden = drill.phase === 'idle';
+    if (score.hidden) return;
+    const complete = drill.phase === 'complete';
+    const remaining = drill.remaining(this.world.tick);
+    const heading = drill.phase === 'ready'
+      ? 'Hit the dummy'
+      : complete ? 'Challenge complete' : `Dummy · ${(Math.ceil(remaining * 10) / 10).toFixed(1)}s`;
+    const stats = complete
+      ? `${Math.round(drill.damage)} damage · ${(drill.damage / CHALLENGE_SECONDS).toFixed(1)} DPS`
+      : drill.phase === 'ready' ? '10s damage challenge' : `${Math.round(drill.damage)} damage`;
+    const label = score.querySelector('strong')!;
+    const value = score.querySelector('span')!;
+    if (label.textContent !== heading) label.textContent = heading;
+    const text = drill.best ? `${stats}\nBest ${Math.round(drill.best)}` : stats;
+    if (value.textContent !== text) value.textContent = text;
+    const fill = score.querySelector('i')!;
+    fill.style.transform = `scaleX(${complete ? 1 : remaining / CHALLENGE_SECONDS})`;
+  }
+
   update(fps: number | null): void {
+    if (this.dummyChallenge.phase !== 'idle') this.updateChallenge();
     const originalPassive = this.byId('original-passive');
     if (originalPassive && this.world.player.original) {
       const value = `${this.world.player.original.hits} / 3`;
@@ -4063,8 +4057,7 @@ export class Hud {
     }
     text('kills', blueKills);
     text('deaths', redKills);
-    if (this.root.querySelector<HTMLElement>('.scoreboard')?.hidden === false)
-      this.scoreboard(true);
+    if (this.scoreboardOpen) this.scoreboard(true);
     text('personal', `${p.kills} / ${p.deaths} / ${p.assists}`);
     text('cs', Math.floor(p.cs));
     this.cachedFocusPips ??= [...this.root.querySelectorAll<HTMLElement>('.focus-pips i')];
@@ -4423,7 +4416,8 @@ export class Hud {
         `${String(Math.floor(w.time / 60)).padStart(2, '0')}:${String(Math.floor(w.time) % 60).padStart(2, '0')}`
       );
     }
-    text('fps', fps === null ? '— FPS' : `${Math.round(fps)} FPS`);
+    const rate = fps === null ? '— FPS' : `${Math.round(fps)} FPS`;
+    text('fps', settings.renderScale === 'auto' ? `${rate} · Auto ${this.view.currentRenderScale}%` : rate);
     if (performance.now() > this.toastUntil && staticHud.toast.classList.contains('visible'))
       staticHud.toast.classList.remove('visible');
     let playerHit = false;

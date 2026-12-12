@@ -49,7 +49,8 @@ export class ParticleDistortionPass {
       throw Error('Distortion copy requires the canvas and an unmodified display list');
     // RGB opaque canvases cannot be copied into RGBA8 storage in WebGL2.
     // Keep raw bytes and match the source channel format without color decoding.
-    const format = renderer.getContext().getContextAttributes()?.alpha === false ? 'RGB8' : 'RGBA8';
+    const attributes = renderer.getContext().getContextAttributes();
+    const format = attributes?.alpha === false ? 'RGB8' : 'RGBA8';
     renderer.getDrawingBufferSize(this.size);
     renderer.getCurrentViewport(this.viewport);
     if (
@@ -66,6 +67,15 @@ export class ParticleDistortionPass {
       this.frame.colorSpace = THREE.NoColorSpace;
     }
     for (const m of materials) {
+      if (m.uniforms.preserveSamples) {
+        m.uniforms.preserveSamples.value =
+          format === 'RGB8' &&
+          attributes?.antialias === true &&
+          materials.size === 1 &&
+          m.blending === THREE.NormalBlending &&
+          !m.depthWrite &&
+          m.uniforms.distortionPower.value === 0;
+      }
       m.uniforms.backBuffer.value = this.frame;
       m.uniforms.screenRect.value.set(
         this.viewport.x / this.size.x,

@@ -10,6 +10,10 @@ export type TargetChampionsOnlyMode = 'hold' | 'toggle';
 export type ColorVisionMode =
   'default' | 'deuteranopia' | 'protanopia' | 'tritanopia' | 'high-contrast';
 
+export const RENDER_SCALES = [50, 70, 85, 100] as const;
+export const RENDER_MODES = ['auto', ...RENDER_SCALES] as const;
+export type RenderScale = (typeof RENDER_SCALES)[number];
+
 export const HUD_SCALE_OPTIONS = [0.75, 0.85, 1, 1.15, 1.25] as const;
 export const HUD_SCALES = HUD_SCALE_OPTIONS;
 export type HudScale = (typeof HUD_SCALE_OPTIONS)[number];
@@ -150,6 +154,7 @@ export interface PlayerSettings {
   targetChampionsOnlyMode: TargetChampionsOnlyMode;
   selfCastModifier: boolean;
   keybindings: Keybindings;
+  renderScale: RenderScale | 'auto';
   hudScale: HudScale;
   minimapScale: number;
   shopScale: number;
@@ -319,6 +324,7 @@ export function defaultPlayerSettings(
     targetChampionsOnlyMode: 'hold',
     selfCastModifier: true,
     keybindings: { ...DEFAULT_KEYBINDINGS },
+    renderScale: 100,
     hudScale: 1,
     minimapScale: 100,
     shopScale: 100,
@@ -659,6 +665,7 @@ export function sanitizePlayerSettings(
       : defaults.targetChampionsOnlyMode,
     selfCastModifier:
       typeof obj.selfCastModifier === 'boolean' ? obj.selfCastModifier : defaults.selfCastModifier,
+    renderScale: RENDER_MODES.find((scale) => scale === obj.renderScale) ?? defaults.renderScale,
     hudScale,
     minimapScale:
       obj.minimapScale === undefined

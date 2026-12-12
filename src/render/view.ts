@@ -87,7 +87,12 @@ import { LazyBaronFlights } from './lazy-baron-flights';
 import { GarenSpin } from './garen-spin';
 import { ASHE_SELECTION } from '../content/ashe-selection';
 import { intersectsSelectionCylinder } from './selection-cylinder';
-import type { CameraLockMode, ColorVisionMode, NameplateMode } from '../storage/player-settings';
+import type {
+  CameraLockMode,
+  ColorVisionMode,
+  NameplateMode,
+  RenderScale,
+} from '../storage/player-settings';
 import { ROLE_LABELS } from '../content/bot-roles';
 import { championProfile } from '../content/champion-profiles';
 
@@ -474,7 +479,8 @@ export class GameView {
 
   constructor(
     host: HTMLElement,
-    readonly battlefield: Battlefield = PRACTICE_FIXTURE
+    readonly battlefield: Battlefield = PRACTICE_FIXTURE,
+    private renderScale: RenderScale = 100
   ) {
     const renderReady = () => this.onAssetsReady?.();
     for (const effect of [
@@ -783,10 +789,30 @@ export class GameView {
       }
     });
   }
+  private battlefieldPixelRatio(): number {
+    const density = Math.min(window.devicePixelRatio, 1.75);
+    if (this.renderScale === 100) return density;
+    // Three floors buffer dimensions. Keep exact percentage multiples from losing
+    // one pixel to binary rounding (1440 * 0.7 is 1007.9999999999999).
+    const ratio = (density * this.renderScale) / 100;
+    return ratio + ratio * Number.EPSILON;
+  }
+
+  get currentRenderScale(): RenderScale {
+    return this.renderScale;
+  }
+
+  setRenderScale(scale: RenderScale): void {
+    if (scale === this.renderScale) return;
+    this.renderScale = scale;
+    // Three resizes the drawing buffer without touching CSS pixels, camera or picking.
+    this.renderer.setPixelRatio(this.battlefieldPixelRatio());
+  }
+
   resize(): void {
     this.width = window.innerWidth;
     this.height = window.innerHeight;
-    const pixelRatio = Math.min(window.devicePixelRatio, 1.75);
+    const pixelRatio = this.battlefieldPixelRatio();
     if (this.renderer.getPixelRatio() !== pixelRatio) this.renderer.setPixelRatio(pixelRatio);
     this.renderer.setSize(this.width, this.height);
     this.camera.aspect = this.width / this.height;

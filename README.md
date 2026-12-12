@@ -15,6 +15,10 @@ npm run dev
 
 Open the localhost address printed by Vite. The game opens directly into Ashe practice unless a saved match exists. Use **Escape → New match** to choose any of the **15 playable champions** for either **Practice** or a **5v5 match**, customize **Runes & Stat Shards** (`6` Keystones, `5` Secondary Runes, `3` Shard rows), and pick **Intro** or **Standard** bot skill (configurable reaction cadence and skillshot aim limits). Starting replaces the current browser save. Default 5v5 matches run a **zero-mirror 10-champion roster** across top (Darius/Garen), jungle (Vi/Master Yi), mid (Ahri/Lux), bottom (Ezreal/Ashe), and support (Leona/Morgana), loading only the models, effects, and audio needed by the active match.
 
+After a 5v5 match, the **Match report** groups both teams by role and highlights your champion. Compare team totals, levels, kills, deaths, assists, creep score (CS) and CS per minute. Kill participation (KP) is the percentage of team kills a player secured or assisted. A dash means there were no team kills or no elapsed time for the rate. Toggle **Final builds** to see the items each champion held at the end of the match. In narrow windows, scroll down to see the opponents.
+
+In a practice match, choose **Practice tools → Start dummy challenge**. This restores the target dummy and arms a ten-second timer. The first damage starts the countdown. The score counts health lost by the dummy from all sources, excluding overkill and healing. The clock pauses with the game. Opening the menu lets you retry or cancel, and using another practice action ends an unfinished attempt. The final score shows damage, average DPS and your personal best. Open **Practice tools → Recent attempts** to compare the five most recent completed runs and the change from your previous attempt. History and the best score are saved per champion in this browser. If storage is blocked, they last for the current session. The dummy restore uses the existing replay command.
+
 On compact windows, scroll the roster and loadout above the fixed match actions. The save-replacement warning stays in view with both Start buttons.
 
 The **Original lineup** group contains **Brannic, Taviq, Irielle, Vess, and Oona Vale**. Selecting any of them for 5v5 puts all five on your team. See the [Milestone 8 report](docs/MILESTONE-8.md).
@@ -23,9 +27,15 @@ Season 2026 **Role Quests** track top-lane level `20` cap, `40`-treat Primal Smi
 
 Right-click to move or attack, or hold right-click to follow cursor changes; hold W/E/R/D to aim and release to cast; press `1, 2, 3, 5, 6, 7` (and `8` on 7-slot Carry) to use active items such as **Zhonya's Hourglass**, **Youmuu's Ghostblade**, **Locket of the Iron Solari**, **Health Potion**, and **Control Ward**. Ashe Q activates at four Focus stacks; Lux Q is aimed, and pressing E again detonates her active zone; F heals you and a nearby ally, preferring the ally under the cursor. Hold Backquote to restrict ordinary right-click and unit-targeted spell picks to champions. Use A then click an enemy to attack it, or the ground for attack-move; S to stop, B to recall, hold 4 to aim and release a Stealth/Farsight Ward or press 4 to activate an equipped Oracle Lens, P for the item shop (including **Undo** while at the fountain), drag the minimap to move the camera, Space to recenter, Y to lock the camera, H for controls, and Escape to pause.
 
+Hold **Tab** to check the live scoreboard. Hover an item to inspect it while scores and respawn timers update. You keep your place when another slot changes. Opponents outside your team's vision show their last observed level, creep score and items. A question mark means your team hasn't seen that information yet.
+
 The sound and camera-lock buttons expose their current toggle state to assistive technology; their tooltips describe the next action. Camera state stays synchronized with Y and minimap/teammate camera changes. Your sound choice is saved in this browser and survives reloads.
 
 **Pause → Controls & accessibility** lets you resize the minimap and shop independently of the champion HUD. Your sizes are saved in this browser and the layout adapts to smaller windows.
+
+For a smoother match on slower devices, open **Pause → Controls & accessibility → 3D resolution**. Choose **Auto** to adjust detail during play, or keep a fixed setting of 100% (the default), 85%, 70% or 50%. At 70%, the battlefield uses about 49% of the original pixels. Lower settings soften the scene while keeping the HUD, text, minimap and targeting coordinates at their normal size. **Ctrl+F** shows FPS and the current percentage in Auto mode.
+
+Auto lowers resolution one step after three consecutive half-second samples below 28 FPS. It raises resolution after at least ten consecutive samples at 52 FPS or higher, waiting longer if the last increase caused another slowdown. Pausing clears the samples. Your browser saves your choice. Auto starts at 100% on reload and **Reset defaults** restores a fixed 100%.
 
 Click or tap the gold marker at your team's shopkeeper to browse items. You can also use the HUD gold button or press `P` anywhere; opening the shop doesn't change where you can buy or sell.
 

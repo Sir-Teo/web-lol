@@ -9,16 +9,18 @@ export class FrameRate {
     this.frames = 0;
   }
 
-  record(now: number): void {
+  /** Return each new measurement once. The HUD can still read the last value between samples. */
+  record(now: number): number | null {
     if (this.started === undefined) {
       this.started = now;
-      return;
+      return null;
     }
     this.frames++;
     const elapsed = now - this.started;
-    if (elapsed < 500) return;
+    if (elapsed < 500) return null;
     this.value = (this.frames * 1000) / elapsed;
     this.started = now;
     this.frames = 0;
+    return this.value;
   }
 }
