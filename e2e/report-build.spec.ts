@@ -1,0 +1,143 @@
+import { expect, test } from '@playwright/test';
+import { ITEM_SETS_STORAGE_KEY } from '../src/storage/item-sets';
+
+test('save a final build, reuse an archived opponent build and shop from both', async ({
+  page,
+}, info) => {
+  test.setTimeout(240000);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  const ready = async () => {
+    await page.waitForFunction(() => (window as any).__GAME__?.ready, null, { timeout: 180000 });
+    await page.locator('#loading').waitFor({ state: 'detached' });
+  };
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  const report = page.getByRole('region', { name: 'Match report' });
+  const form = report.getByRole('form', { name: 'Save build as item set' });
+  const input = form.getByRole('textbox', { name: 'Item set name' });
+  const stored = () =>
+    page.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? '[]'), ITEM_SETS_STORAGE_KEY);
+  await page.goto('/');
+  await ready();
+  await page.evaluate(async () => {
+    const game = (window as any).__GAME__;
+    game.setPaused(true);
+    const { createLaneMatch } = await import('/src/simulation/lane-match.ts');
+    const { ensureItemState } = await import('/src/simulation/item-effects.ts');
+    const { TICK_RATE } = await import('/src/content/rules.ts');
+    const world = createLaneMatch(game.world.battlefield, 'vess');
+    world.tick = (60 * 25 + 32) * TICK_RATE;
+    for (const unit of world.units.filter((u: any) => u.kind === 'champion')) {
+      const state = world.championState(unit.id);
+      state.inventory =
+        unit.team === 'red' ? ['boots', 'sword', 'sword', 'health-potion'] : [null, null];
+      if (unit.team === 'red') ensureItemState(state).slotStacks[3] = 2;
+      state.level = 14;
+    }
+    world.player.inventory = ['boots', 'blade', 'sword', 'agility', 'sword', 'sword', 'blade'];
+    world.winner = 'blue';
+    game.hud.setWorld(world);
+    game.hud.update(60);
+  });
+  const player = report.locator('.report-player');
+  await expect(player.getByRole('button')).toHaveCount(0);
+  await button('Final builds').click();
+  await expect(report.locator('table[data-team="blue"]').getByRole('button')).toHaveCount(1);
+  const save = button('Save Vess build as item set');
+  await save.press('Enter');
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue('Vess · 25:32');
+  await input.fill('Discard me');
+  await input.press('Escape');
+  await expect(save).toBeFocused();
+  await expect(form).toHaveCount(0);
+  expect(await stored()).toEqual([]);
+  await save.click();
+  await input.fill('   ');
+  await input.press('Enter');
+  await expect(report.getByRole('status')).toContainText('Enter a name');
+  expect(await stored()).toEqual([]);
+  await input.fill('Vess <carry>');
+  await page.screenshot({ path: info.outputPath('save-build.png') });
+  await button('Save set').click();
+  await expect(report.getByRole('status')).toContainText('Saved “Vess <carry>”');
+  await expect(save).toBeFocused();
+  await expect(player.getByRole('img')).toHaveCount(7);
+  expect(await stored()).toHaveLength(1);
+
+  // This reload returns to the original practice match with its own untouched inventory.
+  await page.reload();
+  await ready();
+  if (!(await page.getByRole('dialog').isVisible())) await page.keyboard.press('Escape');
+  await button('Match history').click();
+  await page.locator('.history-list summary').click();
+  await button('Final builds').click();
+  const opponentRow = report.locator('table[data-team="red"] tbody tr').first();
+  const opponent = opponentRow.getByRole('button');
+  await expect(opponentRow.getByRole('img', { name: 'Health Potion ×2' })).toBeVisible();
+  await expect(opponentRow.locator('.report-stack b')).toHaveText('2');
+  await page.setViewportSize({ width: 320, height: 450 });
+  await page.evaluate(() => document.documentElement.style.setProperty('--text-scale', '1.25'));
+  await opponent.click();
+  await expect(input).toBeFocused();
+  await input.fill('vess <CARRY>');
+  await input.press('Enter');
+  await expect(report.getByRole('status')).toContainText('already exists');
+  expect(await stored()).toHaveLength(1);
+  await input.fill('Opponent starter');
+  await page.screenshot({ path: info.outputPath('save-build-compact.png') });
+  const scroll = page.locator('.match-history .menu-scroll');
+  expect(await scroll.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+  await input.press('Enter');
+  await expect(report.getByRole('status')).toContainText('Saved “Opponent starter”');
+  await expect(opponent).toBeFocused();
+  expect(await stored()).toHaveLength(2);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.evaluate(() => document.documentElement.style.setProperty('--text-scale', '1'));
+  await button('Back to pause menu').click();
+  await button('Item Sets').click();
+  await button('Edit Vess <carry>').click();
+  await expect(page.getByRole('spinbutton', { name: 'Long Sword quantity' })).toHaveValue('3');
+  await button('Cancel editing').click();
+  await button('Close menu').click();
+  await page.locator('#shop-button').click();
+  const shop = page.getByRole('dialog', { name: 'Item shop' });
+  await shop.getByRole('tab', { name: 'Item Sets' }).click();
+  const sets = shop.getByRole('tabpanel', { name: 'Item Sets' });
+  const picker = sets.getByRole('combobox', { name: 'Choose item set' });
+  await expect(picker.locator('option')).toHaveText(['Vess <carry>', 'Opponent starter']);
+  await expect(sets.getByRole('button', { name: 'Long Sword, 3 suggested' })).toBeVisible();
+  await picker.selectOption({ label: 'Opponent starter' });
+  await expect(sets.getByRole('button', { name: 'Long Sword, 2 suggested' })).toBeVisible();
+  const gold = shop.locator('.shop-wallet b');
+  await expect(gold).toHaveText('◆ 500');
+  await sets.getByRole('button', { name: 'Boots', exact: true }).click({ button: 'right' });
+  await expect(gold).toHaveText('◆ 200');
+  await shop.getByRole('button', { name: '↶ Undo' }).click();
+  await expect(gold).toHaveText('◆ 500');
+  const potions = sets.getByRole('button', { name: 'Health Potion, 2 suggested' });
+  await expect(sets.locator('.shop-set-progress')).toHaveText('0/5 owned');
+  await potions.click({ button: 'right' });
+  await expect(potions.locator('.shop-set-count')).toHaveText('1/2');
+  await expect(sets.locator('.shop-set-progress')).toHaveText('1/5 owned');
+  await expect(page.getByRole('tooltip')).toContainText('Owned 1 of 2 suggested');
+  await potions.click({ button: 'right' });
+  await expect(potions.locator('.shop-set-count')).toHaveText('✓2');
+  await expect(sets.locator('.shop-set-progress')).toHaveText('2/5 owned');
+  await shop.getByRole('button', { name: '↶ Undo' }).click();
+  await expect(potions.locator('.shop-set-count')).toHaveText('1/2');
+  await page.screenshot({ path: info.outputPath('reuse-build.png') });
+
+  await button('Close menu').click();
+  await page.locator('#pause-button').click();
+  await button('Item Sets').click();
+  await button('Edit Opponent starter').click();
+  await expect(page.getByRole('spinbutton', { name: 'Health Potion quantity' })).toHaveValue('2');
+  await page.getByRole('textbox', { name: 'Set name' }).fill('My starter');
+  await button('Save item set').click();
+  await button('Close menu').click();
+  await page.locator('#shop-button').click();
+  await expect(picker.locator('option:checked')).toHaveText('My starter');
+  await expect(sets.locator('.shop-set-progress')).toHaveText('1/5 owned');
+  expect(errors).toEqual([]);
+});

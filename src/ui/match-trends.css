@@ -1,0 +1,62 @@
+.match-trends {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 12px;
+  background: #06171c77;
+  border-block: 1px solid #324849;
+  padding: 10px 12px;
+  text-align: left;
+}
+.match-trends :is(span, dt) {
+  color: #abc1c1;
+  font-size: 0.9em;
+}
+.trend-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 5px;
+}
+.trend-form button {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 2px 4px;
+  border: 1px solid #31615d;
+  background: #143a3d;
+  color: #71ddcd;
+  font-size: 0.88em;
+  font-weight: bold;
+}
+.trend-form .trend-loss {
+  border-color: #724046;
+  background: #39262c;
+  color: #f4a297;
+}
+.trend-form button:is(:hover, :focus-visible) {
+  border-color: #ffe5a2;
+  color: #ffe5a2;
+  background: #433c29;
+}
+.match-trends dl {
+  display: grid;
+  grid-template-columns: auto auto auto;
+  gap: 18px;
+  margin: 0;
+}
+.match-trends dd {
+  margin: 5px 0 0;
+  color: #ebdbaf;
+  font-size: 1.1em;
+  font-weight: bold;
+}
+@container (max-width: 640px) {
+  .match-trends {
+    grid-template-columns: 1fr;
+    padding: 8px;
+  }
+  .match-trends dl {
+    justify-content: space-between;
+    gap: 8px;
+  }
+}

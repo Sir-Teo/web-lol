@@ -41,6 +41,8 @@ async function importPasted(manager: Awaited<ReturnType<typeof openManager>>, se
 test('imported sets follow match scope and share the live recipe, purchase, and Undo flow', async ({
   page,
 }, info) => {
+  // Two full game loads can exceed the default timeout on software-rendered WebGL.
+  test.setTimeout(240000);
   await page.goto('/');
   const shop = await openShop(page);
   const sets = shop.getByRole('tab', { name: 'Item Sets' });
@@ -86,11 +88,11 @@ test('imported sets follow match scope and share the live recipe, purchase, and 
   await expect(picker.locator('option')).toHaveText([title, legacySet.title]);
   await expect(view.getByRole('heading')).toHaveText(['First <back>', 'After lane']);
   const first = view.getByRole('region', { name: 'First <back>' });
-  const ruby = first.getByRole('button', { name: 'Ruby Crystal' });
-  const belt = first.getByRole('button', { name: 'Giant’s Belt' });
+  const ruby = first.getByRole('button', { name: 'Ruby Crystal', exact: true });
+  const belt = first.getByRole('button', { name: 'Giant’s Belt', exact: true });
   const otherBelt = view
     .getByRole('region', { name: 'After lane' })
-    .getByRole('button', { name: 'Giant’s Belt' });
+    .getByRole('button', { name: 'Giant’s Belt', exact: true });
   const undo = shop.getByRole('button', { name: '↶ Undo' });
   const gold = shop.locator('.shop-wallet b');
   const boots = view.getByRole('button', { name: 'Boots', exact: true });
@@ -100,11 +102,23 @@ test('imported sets follow match scope and share the live recipe, purchase, and 
   await expect(view.getByRole('button', { name: 'Health Potion, 2 suggested' })).toContainText(
     '×2'
   );
+  const totals = view.locator('.shop-set-progress');
+  const next = first.getByRole('button', { name: /^Next · / });
+  await expect(totals).toHaveText(['0/2 owned', '0/5 owned']);
+  await expect(next).toHaveAccessibleName('Next · Ruby Crystal');
+  await expect(next).toHaveAccessibleDescription(
+    'Inspect next item in First <back> without buying'
+  );
+  await next.press('Enter');
+  await expect(ruby).toHaveAttribute('aria-pressed', 'true');
+  await expect(gold).toHaveText('◆ 500');
   await boots.click({ button: 'right' });
   await expect(gold).toHaveText('◆ 200');
+  await expect(totals).toHaveText(['0/2 owned', '1/5 owned']);
   await expect(boots.locator('.shop-purchase-lock')).toBeVisible();
   await expect(boots.locator('b')).toBeHidden();
   await undo.click();
+  await expect(totals).toHaveText(['0/2 owned', '0/5 owned']);
   await expect(boots.locator('b')).toBeVisible();
   await expect(boots.locator('.shop-purchase-lock')).toBeHidden();
   await belt.focus();
@@ -113,14 +127,20 @@ test('imported sets follow match scope and share the live recipe, purchase, and 
   await expect(tooltip).toContainText('Not enough gold');
   await ruby.click();
   await expect(gold).toHaveText('◆ 500');
-  await expect(view.getByRole('button', { name: 'Ruby Crystal' }).nth(1)).toHaveAttribute(
-    'aria-pressed',
-    'true'
-  );
+  await expect(
+    view.getByRole('button', { name: 'Ruby Crystal', exact: true }).nth(1)
+  ).toHaveAttribute('aria-pressed', 'true');
   await ruby.click({ button: 'right' });
   await expect(gold).toHaveText('◆ 100');
   await expect(belt.locator('b')).toHaveText('◆ 500');
   await expect(otherBelt.locator('b')).toHaveText('◆ 500');
+  await expect(totals).toHaveText(['1/2 owned', '1/5 owned']);
+  await expect(next).toHaveText('Next · Giant’s Belt');
+  await next.click();
+  await expect(belt).toHaveAttribute('aria-pressed', 'true');
+  await expect(gold).toHaveText('◆ 100');
+  await page.screenshot({ path: info.outputPath('item-set-progress.png') });
+  await ruby.click();
   await undo.click();
   await expect(gold).toHaveText('◆ 500');
   await expect(belt.locator('b')).toHaveText('◆ 900');
@@ -129,7 +149,7 @@ test('imported sets follow match scope and share the live recipe, purchase, and 
 
   await picker.selectOption({ label: legacySet.title });
   await expect(view.getByRole('heading')).toHaveText('Mobility');
-  await expect(view.getByRole('button', { name: 'Ruby Crystal' })).toHaveAttribute(
+  await expect(view.getByRole('button', { name: 'Ruby Crystal', exact: true })).toHaveAttribute(
     'aria-pressed',
     'true'
   );
@@ -142,6 +162,7 @@ test('imported sets follow match scope and share the live recipe, purchase, and 
   if (await resume.isVisible()) await resume.click();
   await openShop(page);
   await expect(sets).toHaveAttribute('aria-selected', 'true');
+  await expect(picker.locator('option:checked')).toHaveText(legacySet.title);
   await expect(picker.locator('option')).toHaveText([title, legacySet.title]);
 
   await close.click();
@@ -190,6 +211,7 @@ test('three tabs, set picker and purchase fit at 360 × 350 with 125% shop and t
   await picker.selectOption({ label: legacySet.title });
   const boots = view.getByRole('button', { name: 'Boots', exact: true });
   await expect(picker).toBeInViewport({ ratio: 0.99 });
+  await expect(view.getByRole('button', { name: 'Next · Boots' })).toBeInViewport({ ratio: 0.99 });
   await expect(boots).toBeInViewport({ ratio: 0.99 });
   await boots.click();
   await expect(boots).toHaveAttribute('aria-pressed', 'true');

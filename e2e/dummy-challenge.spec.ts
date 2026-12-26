@@ -28,6 +28,8 @@ test('dummy challenge tracks live attacks, freezes in menus and supports a clean
     w.enqueue({ type: 'order', unit: w.hero.id, order: { type: 'attack', target: dummy.id } });
   });
   await expect(score).toContainText('Dummy ·', { timeout: 30000 });
+  await expect(score).toContainText('First attempt');
+  await expect(score.getByRole('status')).toHaveText('');
   await page.screenshot({ path: info.outputPath('running.png') });
   await tools.click();
   const frozen = await score.textContent();
@@ -35,6 +37,7 @@ test('dummy challenge tracks live attacks, freezes in menus and supports a clean
   await expect(score).toHaveText(frozen!);
   await page.getByRole('button', { name: 'Return to the Rift' }).click();
   await expect(score).toContainText('Challenge complete', { timeout: 90000 });
+  await expect(score.getByRole('status')).toHaveText('First personal best');
   await expect(score).toContainText(/[1-9]\d* damage · \d+\.\d DPS\s+Best [1-9]/);
   await expect(score).toBeInViewport({ ratio: 1 });
   await page.mouse.move(0, 0);
@@ -44,6 +47,7 @@ test('dummy challenge tracks live attacks, freezes in menus and supports a clean
   await tools.click();
   await page.getByRole('button', { name: 'Retry dummy challenge' }).click();
   await expect(score).toContainText('Best');
+  await expect(score.getByRole('status')).toHaveText('');
   await tools.click();
   await page.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(score).toBeHidden();
@@ -91,4 +95,22 @@ test('completed challenges persist across reload and compare recent scores', asy
     0
   );
   await page.screenshot({ path: info.outputPath('history-compact.png') });
+  await page.getByRole('button', { name: 'Start dummy challenge' }).click();
+  const score = page.getByRole('region', { name: 'Dummy challenge' });
+  await page.evaluate(() => {
+    const { hud, world } = (window as Game).__GAME__;
+    hud.toggleModal('practice');
+    const dummy = world.units.find((unit) => unit.kind === 'dummy')!;
+    dummy.hp -= 570;
+    hud.dummyChallenge.sample(world.tick);
+    hud.update(60);
+  });
+  await expect(score).toContainText('105 to tie best');
+  await page.evaluate(() => {
+    const { hud, world } = (window as Game).__GAME__;
+    hud.dummyChallenge.sample(world.tick + 600);
+    hud.update(60);
+  });
+  await expect(score.getByRole('status')).toHaveText('105 below best');
+  await expect(score).toContainText('Best 675');
 });

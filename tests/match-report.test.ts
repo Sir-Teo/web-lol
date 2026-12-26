@@ -55,3 +55,19 @@ test('a match ending immediately has no per-minute rate or participation', () =>
   w.winner = 'red';
   expect(matchReport(w)!.teams[0].rows[0]).toMatchObject({ pace: null, participation: null });
 });
+
+test('final builds capture only remaining stacks in their current slots', () => {
+  const w = fixture();
+  w.matchMode = 'lanes';
+  w.player.gold = 500;
+  for (let i = 0; i < 3; i++) expect(w.buy('health-potion')).toBeNull();
+  for (let i = 0; i < 2; i++) expect(w.buy('control-ward')).toBeNull();
+  expect(w.moveItem(0, 5)).toBeNull();
+  expect(w.sell(1)).toBeNull();
+  w.winner = 'blue';
+  const row = matchReport(w)!.teams[0].rows[0];
+  expect(row.inventory).toEqual([null, 'control-ward', null, null, null, 'health-potion']);
+  w.player.itemState!.slotStacks[5] = 1;
+  expect(row.slotStacks).toEqual({ 5: 3 });
+  expect(matchReport(w)!.teams[0].rows[0]).not.toHaveProperty('slotStacks');
+});

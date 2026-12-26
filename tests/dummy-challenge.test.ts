@@ -54,3 +54,44 @@ test('respawn does not score, and cancelling or retrying preserves only complete
   expect(drill.best).toBe(125);
   expect(drill.damage).toBe(1);
 });
+
+test('compares live damage to the previous best and only awards a record at completion', () => {
+  const drill = new DummyChallenge();
+  const dummy = { hp: 1000 };
+  drill.arm(dummy);
+  expect(drill.comparison).toBe('');
+  dummy.hp -= 150;
+  drill.sample(1);
+  expect(drill.comparison).toBe('First attempt');
+  drill.sample(1 + 10 * TICK_RATE);
+  expect(drill.comparison).toBe('First personal best');
+
+  drill.arm(dummy);
+  dummy.hp -= 50;
+  drill.sample(700);
+  expect(drill.comparison).toBe('100 to tie best');
+  dummy.hp -= 100;
+  drill.sample(701);
+  expect(drill.comparison).toBe('Personal best tied');
+  dummy.hp -= 25;
+  drill.sample(702);
+  expect(drill.comparison).toBe('25 above best');
+  expect(drill.best).toBe(150);
+  drill.sample(700 + 10 * TICK_RATE);
+  expect(drill.comparison).toBe('New best by 25');
+  expect(drill.best).toBe(175);
+
+  drill.arm(dummy);
+  dummy.hp -= 175;
+  drill.sample(1400);
+  drill.sample(1400 + 10 * TICK_RATE);
+  expect(drill.comparison).toBe('Personal best tied');
+  drill.arm(dummy);
+  dummy.hp -= 175.25;
+  drill.sample(2100);
+  drill.sample(2100 + 10 * TICK_RATE);
+  expect(drill.comparison).toBe('New best by <1');
+  expect(drill.best).toBe(175.25);
+  drill.dismiss();
+  expect(drill.comparison).toBe('');
+});

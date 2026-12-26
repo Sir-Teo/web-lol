@@ -6,7 +6,9 @@ import {
 } from './ahri-spells';
 import { activeSpiritRush } from '../simulation/ahri-spirit-rush';
 import { isPlayerFeedback } from './player-feedback';
-import { mountMatchReport } from './match-report';
+import { matchReport, mountMatchReport } from './match-report';
+import { HISTORY_LIMIT, MatchHistory } from '../storage/match-history';
+import { mountMatchHistory } from './match-history';
 import { ScoreboardRows } from './scoreboard-rows';
 import { cameraKeyTarget, teammateCameraTargets } from '../input/camera-targets';
 import { AHRI_R } from '../content/ahri-r';
@@ -34,6 +36,7 @@ import {
   type ShopRecipeSelection,
 } from './shop-recipe';
 import { itemSetApplies, loadItemSets, type ItemSet } from '../storage/item-sets';
+import { readItemSetSelection, writeItemSetSelection } from '../storage/item-set-preference';
 import { ROLE_LABELS } from '../content/bot-roles';
 import { WARD_SOURCE } from '../content/warding-totem';
 import { TRINKETS, ORACLE_SOURCE, type TrinketKind } from '../content/trinkets';
@@ -473,6 +476,7 @@ export class Hud {
   onInstantCast?: () => void;
   onMinimapCast?: (point: { x: number; y: number }) => boolean;
   modal: string | null = null;
+  private readonly matchHistory = new MatchHistory();
   private isPaused = false;
   get paused(): boolean {
     return this.isPaused;
@@ -637,7 +641,7 @@ export class Hud {
       <div class="targeting-mode" role="status">Champions only</div>
       <div class="target-panel" id="target-panel" hidden><span class="target-label">SELECTED TARGET</span><strong id="target-name"></strong><div class="target-health"><i></i></div><span id="target-hp"></span></div>
       <section id="dummy-score" aria-label="Dummy challenge" hidden>
-        <strong></strong><span></span><div><i></i></div>
+        <strong></strong><span></span><small role="status" aria-atomic="true"></small><div><i></i></div>
       </section>
       <div class="practice-corner"><div id="shop-item-ping" role="status" aria-label="Shop ping"></div><button class="quiet-button" id="practice-button">◇ <span>Practice tools</span></button><button class="quiet-button" id="help-button">? <span>Controls</span></button><small>REFERENCE BUILD 0.1</small></div>
       <dl class="advanced-player-stats" aria-label="Advanced player stats" hidden>
@@ -1248,7 +1252,8 @@ export class Hud {
       this.world.player.inventory,
       !!ownedCompanion(this.world, this.world.player.id),
       !!this.world.summonerSlot('smite'),
-      quotes
+      quotes,
+      this.world.player.itemState?.slotStacks
     );
   }
   private updateShopSale(): void {
@@ -1647,6 +1652,14 @@ export class Hud {
   focusModal(): void {
     this.root.querySelector<HTMLElement>('.game-dialog')?.focus();
   }
+  private isResultSubmenu(which: string | null): boolean {
+    return (
+      which === 'match-history' ||
+      (which === 'new-match' &&
+        !!this.world.battlefield.publicRift &&
+        this.world.matchMode === 'lanes')
+    );
+  }
   toggleModal(which: string): void {
     if (this.replacingMatch && which !== 'graphics') return;
     if (this.graphicsState && which !== 'graphics') return;
@@ -1654,6 +1667,7 @@ export class Hud {
       !this.replaying &&
       this.world.winner &&
       which !== 'result' &&
+      !this.isResultSubmenu(which) &&
       which !== 'graphics' &&
       which !== 'replay'
     )
@@ -1686,6 +1700,9 @@ export class Hud {
       : this.world.battlefield.developmentRosterBots
         ? ['ashe', 'lux', 'garen', 'masteryi', 'leona', 'ahri']
         : ['ashe', 'lux'];
+    const historyButton = this.world.battlefield.publicRift
+      ? '<button class="menu-button" data-action="match-history">Match history</button>'
+      : '';
     const currentChampion = this.world.hero.champion;
     let chosenChampion: ChampionIdentity =
       currentChampion && playerChoices.includes(currentChampion) ? currentChampion : 'ashe';
@@ -1765,10 +1782,12 @@ export class Hud {
       title = this.world.winner === 'blue' ? 'Victory' : 'Defeat';
       subtitle =
         this.world.winner === 'blue' ? 'The enemy Nexus has fallen.' : 'Your Nexus has fallen.';
-      content =
-        '<button class="primary-button" data-action="reset">Play again</button><button class="menu-button" data-action="watch-replay">Watch replay</button><button class="menu-button" data-action="export-replay">Download replay</button><button class="menu-button" data-action="export">Download current match</button>';
+      const newMatch = this.isResultSubmenu('new-match')
+        ? '<button class="menu-button" data-action="new-match">New match</button>'
+        : '';
+      content = `<button class="primary-button" data-action="reset">Play again</button>${newMatch}<button class="menu-button" data-action="watch-replay">Watch replay</button><button class="menu-button" data-action="export-replay">Download replay</button><button class="menu-button" data-action="export">Download current match</button>`;
       if (this.world.matchMode === 'lanes')
-        content = `<div class="result-actions">${content}</div><section aria-label="Match report"></section>`;
+        content = `<div class="result-actions">${content}${historyButton}</div><section aria-label="Match report"></section>`;
     } else if (which === 'pause') {
       title = this.replaying ? 'Replay paused' : 'Game paused';
       subtitle = this.replaying
@@ -1776,7 +1795,11 @@ export class Hud {
         : 'A moment of clarity before the next move.';
       content = this.replaying
         ? '<button class="primary-button" data-action="resume">Return to replay</button><button class="menu-button" data-action="replay">Replay files</button><button class="menu-button" data-action="settings">Controls &amp; accessibility</button><button class="menu-button" data-action="audio">Sound & mix</button><button class="menu-button" data-action="reference-audit">Reference &amp; patch 26.18</button><button class="menu-button" data-action="help">Controls & keybindings</button><button class="menu-button" data-action="exit-replay">Exit replay</button>'
-        : `<button class="primary-button" data-action="resume">Return to the Rift</button><button class="menu-button" data-action="save">Save match</button><button class="menu-button" data-action="files">Match files</button><button class="menu-button" data-action="replay">Replay</button><button class="menu-button" data-action="item-sets">Item Sets</button><button class="menu-button" data-action="settings">Controls &amp; accessibility</button><button class="menu-button" data-action="audio">Sound & mix</button><button class="menu-button" data-action="offline">Offline files</button><button class="menu-button" data-action="reference-audit">Reference &amp; patch 26.18</button>${this.world.battlefield.id === 'rift' ? '<button class="menu-button" data-action="new-match">New match</button>' : ''}<button class="menu-button" data-action="help">Controls & keybindings</button><button class="menu-button" data-action="reset">${this.world.matchMode === 'lanes' ? 'Restart 5v5 match' : 'Restart practice'}</button>`;
+        : `<button class="primary-button" data-action="resume">Return to the Rift</button><button class="menu-button" data-action="save">Save match</button><button class="menu-button" data-action="files">Match files</button><button class="menu-button" data-action="replay">Replay</button>${historyButton}<button class="menu-button" data-action="item-sets">Item Sets</button><button class="menu-button" data-action="settings">Controls &amp; accessibility</button><button class="menu-button" data-action="audio">Sound & mix</button><button class="menu-button" data-action="offline">Offline files</button><button class="menu-button" data-action="reference-audit">Reference &amp; patch 26.18</button>${this.world.battlefield.id === 'rift' ? '<button class="menu-button" data-action="new-match">New match</button>' : ''}<button class="menu-button" data-action="help">Controls & keybindings</button><button class="menu-button" data-action="reset">${this.world.matchMode === 'lanes' ? 'Restart 5v5 match' : 'Restart practice'}</button>`;
+    } else if (which === 'match-history') {
+      title = 'Match history';
+      subtitle = `Your last ${HISTORY_LIMIT} completed 5v5 matches in this browser. Select a match to see its report.`;
+      content = `<div class="history-panel"></div><button class="menu-button" data-action="${this.world.winner ? 'result-back' : 'back'}">Back to ${this.world.winner ? 'match result' : 'pause menu'}</button>`;
     } else if (which === 'item-sets') {
       title = 'Item Sets';
       subtitle = 'Create or import a build to use in the shop. Sets are saved only in this browser.';
@@ -1993,7 +2016,7 @@ export class Hud {
         <div class="match-setup-actions">
           <button class="primary-button" data-action="start-lanes" aria-describedby="match-lane-description match-replacement-note">Start 5v5 match</button>
           <button class="menu-button" data-action="start-practice" aria-describedby="match-practice-description match-replacement-note" ${canPractice() ? '' : 'disabled'}>Start practice</button>
-          <button class="menu-button" data-action="back">Back to pause menu</button>
+          <button class="menu-button" data-action="${this.world.winner ? 'result-back' : 'back'}">Back to ${this.world.winner ? 'match result' : 'pause menu'}</button>
         </div>
       </div>`;
     } else if (which === 'offline') {
@@ -2169,8 +2192,20 @@ export class Hud {
       error.textContent = this.importError;
       backdrop.querySelector('.dialog-rule')!.after(error);
     }
-    const report = backdrop.querySelector<HTMLElement>('section[aria-label="Match report"]');
-    if (report) mountMatchReport(report, this.world);
+    if (which === 'match-history') {
+      mountMatchHistory(backdrop.querySelector<HTMLElement>('.history-panel')!, this.matchHistory);
+    }
+    if (which === 'result') {
+      const report = matchReport(this.world);
+      if (report) {
+        if (this.world.battlefield.publicRift && !this.replaying)
+          this.matchHistory.record(report.result);
+        mountMatchReport(
+          backdrop.querySelector<HTMLElement>('section[aria-label="Match report"]')!,
+          report
+        );
+      }
+    }
     if (which === 'result' || which === 'graphics')
       backdrop.querySelector<HTMLButtonElement>('.close-button')!.hidden = true;
     backdrop.querySelector('.close-button')!.addEventListener('click', () => this.closeModal());
@@ -2222,7 +2257,10 @@ export class Hud {
       button.addEventListener('click', () => {
         const action = button.dataset.action;
         if (this.replacingMatch) return;
-        if (action === 'new-match') this.toggleModal('new-match');
+        if (action === 'new-match') {
+          this.importError = '';
+          this.toggleModal('new-match');
+        }
         if (action === 'choose-summoner') {
           const slot = button.dataset.summonerSlot as SummonerSlot,
             spell = button.dataset.spell as SummonerSpell;
@@ -2400,6 +2438,7 @@ export class Hud {
           if (err === null) this.options.repaint?.();
         }
         if (action === 'offline') this.toggleModal('offline');
+        if (action === 'match-history') this.toggleModal('match-history');
         if (action === 'files') this.toggleModal('files');
         if (action === 'item-sets') this.toggleModal('item-sets');
         if (action === 'replay') this.toggleModal('replay');
@@ -3241,12 +3280,13 @@ export class Hud {
         this.currentSettings().shopCatalogTab,
         (tab) => this.saveSettings({ ...this.currentSettings(), shopCatalogTab: tab }),
         shopSets,
-        this.shopItemSetSelection,
+        this.shopItemSetSelection ?? readItemSetSelection(),
         (key) => {
-          this.shopItemSetSelection = key;
+          this.shopItemSetSelection = writeItemSetSelection(key) ? null : key;
           recipe.syncSelection();
           this.updateShopPurchases();
-        }
+        },
+        (id, source) => recipe.inspect(id, source)
       );
       const buy = async (id: string, button: HTMLButtonElement, firstComponent?: string) => {
         if (this.buyingItem) return;
@@ -3412,8 +3452,17 @@ export class Hud {
     }
     if (which === 'item-sets') {
       const dialog = backdrop.querySelector<HTMLElement>('.game-dialog')!;
+      const { inventory, itemState } = this.world.player;
+      const currentBuild =
+        this.world.battlefield.publicRift && inventory.some(Boolean)
+          ? {
+              title: `${championProfile(currentChampion ?? 'ashe').name} build`,
+              inventory,
+              slotStacks: itemState?.slotStacks,
+            }
+          : null;
       if (cachedItemSetManager) {
-        cachedItemSetManager.mountItemSetManager(dialog, setApplies);
+        cachedItemSetManager.mountItemSetManager(dialog, setApplies, currentBuild);
       } else {
         void loadItemSetManagerModule().then(({ itemSetManagerMarkup, mountItemSetManager }) => {
           if (this.modal !== 'item-sets' || !backdrop.isConnected) return;
@@ -3425,7 +3474,7 @@ export class Hud {
             ?.addEventListener('click', () => {
               if (!this.replacingMatch) this.toggleModal('pause');
             });
-          mountItemSetManager(dialog, setApplies);
+          mountItemSetManager(dialog, setApplies, currentBuild);
           dialog.querySelector<HTMLButtonElement>('.primary-button:not([hidden])')?.focus();
         });
       }
@@ -3443,6 +3492,7 @@ export class Hud {
     }
     const initialFocus =
       (which === 'graphics' ||
+      which === 'match-history' ||
       which === 'practice' ||
       which === 'offline' ||
       which === 'new-match' ||
@@ -3527,13 +3577,12 @@ export class Hud {
     return this.minimapPoint(clientX, clientY);
   }
   closeModal(): void {
-    if (
-      this.replacingMatch ||
-      (!this.replaying && this.world.winner) ||
-      this.graphicsState ||
-      document.hidden
-    )
+    if (this.replacingMatch) return;
+    if (!this.replaying && this.world.winner && this.isResultSubmenu(this.modal)) {
+      this.toggleModal('result');
       return;
+    }
+    if ((!this.replaying && this.world.winner) || this.graphicsState || document.hidden) return;
     this.offlineCleanup?.();
     this.offlineCleanup = null;
     this.keybindCleanup?.();
@@ -3774,8 +3823,13 @@ export class Hud {
     const label = score.querySelector('strong')!;
     const value = score.querySelector('span')!;
     if (label.textContent !== heading) label.textContent = heading;
-    const text = drill.best ? `${stats}\nBest ${Math.round(drill.best)}` : stats;
+    let text = drill.best ? `${stats}\nBest ${Math.round(drill.best)}` : stats;
+    // Leave the running countdown and damage changes out of the live region.
+    if (drill.phase === 'running') text += `\n${drill.comparison}`;
     if (value.textContent !== text) value.textContent = text;
+    const status = score.querySelector('small')!;
+    const result = complete ? drill.comparison : '';
+    if (status.textContent !== result) status.textContent = result;
     const fill = score.querySelector('i')!;
     fill.style.transform = `scaleX(${complete ? 1 : remaining / CHALLENGE_SECONDS})`;
   }
@@ -3787,7 +3841,13 @@ export class Hud {
       const value = `${this.world.player.original.hits} / 3`;
       if (originalPassive.textContent !== value) originalPassive.textContent = value;
     }
-    if (!this.replaying && this.world.winner && this.modal !== 'result') this.toggleModal('result');
+    if (
+      !this.replaying &&
+      this.world.winner &&
+      this.modal !== 'result' &&
+      !this.isResultSubmenu(this.modal)
+    )
+      this.toggleModal('result');
     this.updateAllyCameras();
     this.attackStatTooltip.refresh();
     this.floating.hidden = !!this.world.winner;

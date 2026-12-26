@@ -55,3 +55,21 @@ test('ignores invalid stored data and retains attempted scores when writes fail'
   expect(record.recent).toEqual([20, 10, 30]);
   expect(record.best).toBe(30);
 });
+
+test('picks up a new best from another tab before arming and again when saving a run', () => {
+  const store = memory();
+  const drill = new DummyChallenge(new ChallengeRecord('vess', store));
+  const other = new ChallengeRecord('vess', store);
+  other.add(100);
+  const dummy = { hp: 500 };
+  drill.arm(dummy);
+  expect(drill.best).toBe(100);
+  dummy.hp -= 125;
+  drill.sample(1);
+  expect(drill.comparison).toBe('25 above best');
+  other.add(150);
+  drill.sample(1 + 10 * TICK_RATE);
+  expect(drill.best).toBe(150);
+  expect(drill.comparison).toBe('25 below best');
+  expect(new ChallengeRecord('vess', store).recent).toEqual([125, 150, 100]);
+});

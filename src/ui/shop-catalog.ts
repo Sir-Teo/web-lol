@@ -4,7 +4,9 @@ import type { ExpandedItemEntry } from '../content/expanded-items';
 import { companionItemKind } from '../content/companion-items-policy';
 import { getExpandedItem } from '../simulation/item-effects';
 import { localItemSetId, type ItemSet } from '../storage/item-sets';
+import { itemSetSelectionKey } from '../storage/item-set-preference';
 import type { ShopCatalogTab } from '../storage/player-settings';
+import { itemSetProgress } from './item-set-progress';
 import { positionTooltip } from './position-tooltip';
 import type { shopItemQuote } from './shop-queue';
 import { shopPurchaseControls, shopPurchaseItemId, shopPurchaseLock } from './shop-quickbuy';
@@ -341,23 +343,88 @@ export function shopCatalogMarkup(role: MatchRole, hasSets: boolean): string {
   </section>`;
 }
 
+type CatalogQuotes = ReadonlyMap<string, ReturnType<typeof shopItemQuote>>;
+type InspectItem = (id: string, source: HTMLButtonElement) => void;
+
+function mountBlockProgress(
+  bar: HTMLElement,
+  grid: HTMLElement,
+  block: ItemSet['blocks'][number],
+  inspect: InspectItem
+) {
+  const progress = bar.appendChild(document.createElement('span'));
+  progress.className = 'shop-set-progress';
+  const next = bar.appendChild(document.createElement('button'));
+  next.type = 'button';
+  next.className = 'shop-set-next';
+  next.setAttribute('aria-controls', 'shop-details');
+  next.setAttribute('aria-description', `Inspect next item in ${block.type} without buying`);
+  next.append('Next');
+  const label = next.appendChild(document.createElement('span'));
+  let nextId: string | undefined;
+  next.onclick = () => {
+    if (nextId) inspect(nextId, next);
+  };
+
+  const tiles = grid.querySelectorAll<HTMLElement>(':scope > *');
+  return (
+    inventory: readonly (string | null)[],
+    stacks: Readonly<Record<number, number>>,
+    quotes: CatalogQuotes
+  ) => {
+    const { entries, owned, target, unavailable } = itemSetProgress(block, inventory, stacks);
+    progress.textContent = target ? `${owned}/${target} owned` : 'Unavailable';
+    progress.classList.toggle('complete', owned === target && !unavailable);
+    progress.title = unavailable ? `${unavailable} unavailable, excluded from total` : '';
+    nextId = undefined;
+    entries.forEach((entry, index) => {
+      if (!entry) return;
+      const tile = tiles[index];
+      const id = tile.dataset.setBuy!;
+      const { owned, target } = entry;
+      const complete = owned === target;
+      tile.dataset.setProgress = `Owned ${owned} of ${target} suggested`;
+      const badge = tile.querySelector<HTMLElement>('.shop-set-count')!;
+      badge.classList.toggle('complete', complete);
+      if (complete) badge.textContent = target === 1 ? '✓' : `✓${target}`;
+      else if (owned) badge.textContent = `${owned}/${target}`;
+      else badge.textContent = target > 1 ? `×${target}` : '';
+      if (!nextId && !complete && quotes.get(id)?.state !== 'locked') nextId = id;
+    });
+    next.hidden = !nextId;
+    if (nextId) {
+      const name = itemIndex.get(nextId)!.item.name;
+      label.textContent = ` · ${name}`;
+      next.title = `Inspect ${name}`;
+      next.setAttribute('aria-label', `Next · ${name}`);
+    }
+  };
+}
+
 function mountSetView(
   view: HTMLElement,
   sets: readonly ItemSet[],
   selection: string | null,
-  onSelect: (key: string) => void
-): void {
+  onSelect: (key: string) => void,
+  inspect: InspectItem
+) {
   const header = view.querySelector<HTMLElement>('.shop-set-header')!;
   const catalog = view.querySelector<HTMLElement>('.shop-catalog')!;
-  const keys = sets.map((set) => JSON.stringify(set));
+  const keys = sets.map(itemSetSelectionKey);
+  const updates: ReturnType<typeof mountBlockProgress>[] = [];
+  let previous: string | undefined;
   const initial = Math.max(0, selection === null ? -1 : keys.indexOf(selection));
   const render = (set: ItemSet) => {
+    updates.length = 0;
+    previous = undefined;
     catalog.replaceChildren();
     catalog.scrollTop = 0;
     for (const [index, block] of set.blocks.entries()) {
       const section = catalog.appendChild(document.createElement('section'));
       section.className = 'shop-catalog-tier';
-      const heading = section.appendChild(document.createElement('h3'));
+      const bar = section.appendChild(document.createElement('div'));
+      bar.className = 'shop-set-bar';
+      const heading = bar.appendChild(document.createElement('h3'));
       heading.id = `shop-set-block-${index}`;
       heading.dir = 'auto';
       heading.textContent = block.type;
@@ -376,10 +443,11 @@ function mountSetView(
         return itemTile(
           entry.item,
           `data-set-buy="${entry.item.id}"`,
-          count > 1 ? `<span class="shop-set-count" aria-hidden="true">×${count}</span>` : '',
+          '<span class="shop-set-count" aria-hidden="true"></span>',
           count > 1 ? `${entry.item.name}, ${count} suggested` : entry.item.name
         );
       }).join('');
+      updates.push(mountBlockProgress(bar, grid, block, inspect));
     }
   };
   if (sets.length === 1) {
@@ -401,9 +469,19 @@ function mountSetView(
     });
   }
   render(sets[initial]);
+  return (
+    inventory: readonly (string | null)[],
+    quotes: CatalogQuotes,
+    stacks: Readonly<Record<number, number>> = {}
+  ) => {
+    // Gold and range change frequently, but only inventory and locks affect the checklist.
+    let snapshot = inventory.map((id, slot) => `${id}:${stacks[slot] ?? 1}`).join('|');
+    for (const [id, quote] of quotes) if (quote.state === 'locked') snapshot += `/${id}`;
+    if (snapshot === previous) return;
+    previous = snapshot;
+    for (const update of updates) update(inventory, stacks, quotes);
+  };
 }
-
-type RecommendedQuotes = ReadonlyMap<string, ReturnType<typeof shopItemQuote>>;
 
 function mountRecommended(view: HTMLElement) {
   const catalog = view.querySelector<HTMLElement>('.shop-recommendations')!;
@@ -465,7 +543,7 @@ function mountRecommended(view: HTMLElement) {
       inventory: readonly (string | null)[],
       hasCompanion: boolean,
       hasSmite: boolean,
-      quotes: RecommendedQuotes
+      quotes: CatalogQuotes
     ) {
       const starting =
         !hasCompanion &&
@@ -504,7 +582,8 @@ export function mountShopCatalog(
   saveTab: (tab: ShopCatalogTab) => void,
   itemSets: readonly ItemSet[],
   setSelection: string | null,
-  selectSet: (key: string) => void
+  selectSet: (key: string) => void,
+  inspect: InspectItem
 ) {
   const panel = shop.querySelector<HTMLElement>('.shop-catalog-panel')!;
   const content = panel.querySelector<HTMLElement>('.shop-catalog-content')!;
@@ -513,7 +592,9 @@ export function mountShopCatalog(
     return button ? [{ id, button, view: panel.querySelector<HTMLElement>(`#shop-view-${id}`)! }] : [];
   });
   const setView = activeTabs.find(({ id }) => id === 'sets')?.view;
-  if (setView) mountSetView(setView, itemSets, setSelection, selectSet);
+  const refreshSets = setView
+    ? mountSetView(setView, itemSets, setSelection, selectSet, inspect)
+    : null;
   const recommendedView = panel.querySelector<HTMLElement>('#shop-view-recommended')!;
   const recommended = mountRecommended(recommendedView);
   const filters = panel.querySelector<HTMLElement>('[data-shop-filters]')!;
@@ -675,8 +756,10 @@ export function mountShopCatalog(
     inventory: readonly (string | null)[],
     hasCompanion: boolean,
     hasSmite: boolean,
-    quotes: RecommendedQuotes
+    quotes: CatalogQuotes,
+    stacks?: Readonly<Record<number, number>>
   ) => {
+    refreshSets?.(inventory, quotes, stacks);
     recommended.update(inventory, hasCompanion, hasSmite, quotes);
     refreshTooltip();
   };
@@ -735,7 +818,7 @@ function mountCatalogTooltip(shop: HTMLElement, panel: HTMLElement): () => void 
     const reason = owner.dataset.purchaseReason ?? '';
     const featured = owner.closest('.shop-suggestion-grid')
       ? owner.querySelector('.shop-suggestion-reason')!.textContent
-      : '';
+      : owner.dataset.setProgress ?? '';
     if (name.textContent !== item.name) name.textContent = item.name;
     if (price.textContent !== text) price.textContent = text;
     if (effect.textContent !== item.description) effect.textContent = item.description;

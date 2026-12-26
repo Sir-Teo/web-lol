@@ -1,59 +1,34 @@
-import { MATCH_ROLES, ROLE_LABELS } from '../content/bot-roles';
+import { ROLE_LABELS } from '../content/bot-roles';
 import { championProfile } from '../content/champion-profiles';
-import { ITEMS } from '../content/rules';
-import type { Team } from '../simulation/types';
 import type { World } from '../simulation/world';
+import {
+  finalResult,
+  reportFromResult,
+  reportItem,
+  type MatchResult,
+} from '../storage/match-history';
+import { mountBuildSaving } from './report-build';
 
-// Final inventories and CS include information that was hidden during the match.
 export function matchReport(world: World) {
-  if (!world.winner || world.matchMode !== 'lanes') return null;
-  const teamReport = (team: Team) => {
-    const members = world.units
-      .filter((u) => u.kind === 'champion' && u.team === team)
-      .map((u) => {
-        const state = world.championState(u.id)!;
-        return {
-          champion: u.champion!,
-          player: u.id === world.player.id,
-          role: state.role,
-          level: state.level,
-          kills: state.kills,
-          deaths: state.deaths,
-          assists: state.assists,
-          cs: Math.floor(state.cs),
-          inventory: state.inventory.slice(),
-        };
-      })
-      .sort((a, b) => MATCH_ROLES.indexOf(a.role!) - MATCH_ROLES.indexOf(b.role!));
-    const kills = members.reduce((sum, member) => sum + member.kills, 0);
-    const cs = members.reduce((sum, member) => sum + member.cs, 0);
-    const rows = members.map((member) => ({
-      ...member,
-      participation: kills ? Math.round((100 * (member.kills + member.assists)) / kills) : null,
-      pace: world.time > 0 ? ((member.cs * 60) / world.time).toFixed(1) : null,
-    }));
-    return { team, kills, cs, rows };
-  };
-  const minutes = Math.floor(world.time / 60);
-  const seconds = String(Math.floor(world.time % 60)).padStart(2, '0');
-  return { duration: `${minutes}:${seconds}`, teams: [teamReport('blue'), teamReport('red')] };
+  const result = finalResult(world);
+  return result && { result, ...reportFromResult(result) };
 }
 
-function buildIcons(inventory: (string | null)[]): string {
+function buildIcons({ inventory, slotStacks }: MatchResult['blue'][number]): string {
   const icons = inventory
-    .map((id) => {
-      const item = ITEMS.find((i) => i.id === id);
-      return item
-        ? `<img src="assets/icons/${item.icon}.png" alt="${item.name}" title="${item.name}">`
-        : '';
+    .map((id, slot) => {
+      const item = reportItem(id, slotStacks?.[slot]);
+      if (!item) return '';
+      const icon = `<img src="assets/icons/${item.icon}.png" alt="${item.name}" title="${item.name}">`;
+      return item.quantity > 1
+        ? `<span class="report-stack">${icon}<b aria-hidden="true">${item.quantity}</b></span>`
+        : icon;
     })
     .join('');
   return icons || 'No items';
 }
 
-export function mountMatchReport(panel: HTMLElement, world: World) {
-  const report = matchReport(world);
-  if (!report) return;
+export function mountMatchReport(panel: HTMLElement, report: ReturnType<typeof reportFromResult>) {
   panel.className = 'match-report';
   panel.innerHTML = `
     <div class="report-bar"><strong>Match report · ${report.duration}</strong>
@@ -69,6 +44,7 @@ export function mountMatchReport(panel: HTMLElement, world: World) {
           <th scope="col">K / D / A</th><th scope="col">KP</th>
           <th scope="col">CS</th><th scope="col">CS/min</th>
           <th scope="col" class="report-build">Items</th>
+          <th scope="col" class="report-build">Item set</th>
         </tr></thead>
         <tbody>${rows
           .map(
@@ -81,7 +57,8 @@ export function mountMatchReport(panel: HTMLElement, world: World) {
             <td>${row.kills} / ${row.deaths} / ${row.assists}</td>
             <td>${row.participation === null ? '—' : row.participation + '%'}</td>
             <td>${row.cs}</td><td>${row.pace ?? '—'}</td>
-            <td class="report-build"><div>${buildIcons(row.inventory)}</div></td>
+            <td class="report-build"><div>${buildIcons(row)}</div></td>
+            <td class="report-build report-set"></td>
           </tr>`
           )
           .join('')}
@@ -92,7 +69,13 @@ export function mountMatchReport(panel: HTMLElement, world: World) {
     </div>
     <p>K / D / A = kills, deaths and assists. KP is the share of team kills you helped secure.</p>`;
   const toggle = panel.querySelector('button')!;
+  const closeBuildForm = mountBuildSaving(
+    panel,
+    report.teams.flatMap((team) => team.rows),
+    report.duration
+  );
   toggle.addEventListener('click', () => {
+    closeBuildForm();
     toggle.setAttribute('aria-pressed', String(panel.classList.toggle('show-builds')));
   });
 }

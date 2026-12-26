@@ -1,0 +1,89 @@
+.report-stack {
+  display: inline-flex;
+  position: relative;
+}
+.report-stack b {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  padding: 0 2px;
+  border-radius: 3px 0 0;
+  color: #fff2c6;
+  background: #061015ef;
+  font-size: 11px;
+  line-height: 1.1;
+  pointer-events: none;
+}
+.report-teams:has(.report-build-editor) {
+  align-items: start;
+}
+.report-set button,
+.report-build-editor button {
+  padding: 5px 8px;
+  min-height: 28px;
+  border: 1px solid #55716e;
+  color: #bfe1da;
+  background: #122c30;
+}
+.report-set button:is(:hover, [aria-expanded='true']),
+.report-build-editor button[type='submit'],
+.report-build-editor button:hover {
+  border-color: #ceb374;
+  color: #ffe8a6;
+  background: #254044;
+}
+.match-report .report-build-editor td {
+  max-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+  padding: 10px;
+  background: #11282e;
+  box-shadow: inset 2px 0 var(--gold);
+}
+.report-build-editor form:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: end;
+  gap: 7px;
+}
+.report-build-editor label {
+  color: #ebdbaf;
+  font-weight: bold;
+}
+.report-build-editor input {
+  display: block;
+  width: 100%;
+  font: inherit;
+  font-weight: normal;
+  color: #e4eae8;
+  background: #08191e;
+  border: 1px solid #61766d;
+  margin-top: 5px;
+  padding: 5px 7px;
+}
+.report-build-editor input:focus {
+  outline: 1px solid var(--gold);
+}
+.report-build-editor small {
+  grid-column: 1 / -1;
+}
+.report-build-editor [role='status'] {
+  color: #85e2cf;
+}
+.report-build-editor form:not([hidden]) + [role='status']:not(:empty) {
+  display: block;
+  margin-top: 6px;
+  color: #ffc2a8;
+}
+@container (max-width: 435px) {
+  .report-build-editor form:not([hidden]) {
+    grid-template-columns: 1fr 1fr;
+  }
+  .report-build-editor label {
+    grid-column: 1 / -1;
+  }
+  .report-set button {
+    padding-inline: 5px;
+  }
+}

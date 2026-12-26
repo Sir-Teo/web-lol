@@ -50,10 +50,16 @@ export class ChallengeRecord {
     }
   }
 
-  add(damage: number): void {
-    if (!validScore(damage)) return;
+  refresh(): void {
     // Pick up attempts made in another tab, preserving any unsaved session results.
     if (!this.localOnly) this.load();
+  }
+
+  /** Return the best just before this attempt was recorded. */
+  add(damage: number): number {
+    if (!validScore(damage)) return this.high;
+    this.refresh();
+    const previousBest = this.high;
     this.high = Math.max(this.high, damage);
     this.scores = [damage, ...this.scores.slice(0, historyLimit - 1)];
     try {
@@ -65,5 +71,6 @@ export class ChallengeRecord {
     } catch {
       this.localOnly = true;
     }
+    return previousBest;
   }
 }

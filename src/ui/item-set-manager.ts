@@ -1,3 +1,5 @@
+import { buildItemSet, type ReportBuild } from '../storage/report-build';
+import { updateItemSetSelection } from '../storage/item-set-preference';
 import {
   itemSetJSON,
   itemSetUnsupportedCount,
@@ -14,6 +16,7 @@ export const itemSetManagerMarkup = `
   <div class="item-set-manager">
     <div class="item-set-library">
     <button class="primary-button" type="button" data-create-set>Create item set</button>
+    <button class="menu-button" type="button" data-inventory-set hidden>Use current inventory</button>
     <button class="menu-button" type="button" data-import-set-file>Choose JSON file</button>
     <input type="file" accept=".json,application/json" aria-label="Item set file" hidden>
     <label for="item-set-json">Or paste item set JSON</label>
@@ -42,7 +45,11 @@ function downloadItemSet(set: ItemSet) {
   }
 }
 
-export function mountItemSetManager(dialog: HTMLElement, applies: (set: ItemSet) => boolean): void {
+export function mountItemSetManager(
+  dialog: HTMLElement,
+  applies: (set: ItemSet) => boolean,
+  currentBuild: (ReportBuild & { title: string }) | null
+): void {
   const panel = dialog.querySelector<HTMLElement>('.item-set-manager')!;
   const list = panel.querySelector('ul')!;
   const status = panel.querySelector<HTMLElement>('[role="status"]')!;
@@ -96,8 +103,10 @@ export function mountItemSetManager(dialog: HTMLElement, applies: (set: ItemSet)
         );
       if (next.some((entry, i) => i !== index && itemSetJSON(entry) === key))
         throw new Error('This item set is already saved.');
+      const previous = next[index];
       next[index] = { ...set, authored: true };
       saveItemSets(next);
+      if (previous) updateItemSetSelection(previous, set);
       sets = next;
       render();
       returnTo = list.children[index].querySelector<HTMLButtonElement>('[data-edit-set]')!;
@@ -113,7 +122,8 @@ export function mountItemSetManager(dialog: HTMLElement, applies: (set: ItemSet)
   const startEditing = (button: HTMLButtonElement, set?: SavedItemSet) => {
     selection++;
     returnTo = button;
-    editKey = set ? itemSetJSON(set) : null;
+    // Only an existing, locally authored set has a library entry to replace.
+    editKey = set?.authored ? itemSetJSON(set) : null;
     announce('');
     library.hidden = true;
     dialog.scrollTop = 0;
@@ -157,6 +167,7 @@ export function mountItemSetManager(dialog: HTMLElement, applies: (set: ItemSet)
             (entry) => itemSetJSON(entry) !== key || entry.authored !== set.authored
           );
           saveItemSets(next);
+          if (next.length < current.length) updateItemSetSelection(set, null);
           sets = next;
           render();
           const buttons = list.querySelectorAll<HTMLButtonElement>('[data-remove-set]');
@@ -177,6 +188,21 @@ export function mountItemSetManager(dialog: HTMLElement, applies: (set: ItemSet)
     create.disabled = choose.disabled = paste.disabled = text.disabled = true;
     list.hidden = true;
     return;
+  }
+  if (currentBuild) {
+    const fromInventory = panel.querySelector<HTMLButtonElement>('[data-inventory-set]')!;
+    fromInventory.hidden = false;
+    fromInventory.onclick = () => {
+      try {
+        const titles = new Set(sets.map((set) => set.title.toLowerCase()));
+        let title = currentBuild.title;
+        for (let n = 2; titles.has(title.toLowerCase()); n++) title = `${currentBuild.title} ${n}`;
+        startEditing(fromInventory, buildItemSet(title, currentBuild, 'Current inventory'));
+        editor.querySelector<HTMLInputElement>('[data-set-name]')!.select();
+      } catch (error) {
+        report(error);
+      }
+    };
   }
   status.textContent = sets.length ? '' : 'No item sets saved in this browser.';
   render();
